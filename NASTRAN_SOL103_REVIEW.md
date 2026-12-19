@@ -304,7 +304,7 @@ Starting from an $M$-normalized vector $q_1$ ($q_1^T M_{aa} q_1 = 1$, $q_0 = 0, 
    $$r_j \leftarrow r_j - \sum_{k=1}^{j} (q_k^T M_{aa} r_j) q_k$$
 5. **Normalization & Multiplicity / Breakdown Handling:** $\beta_j = \sqrt{r_j^T M_{aa} r_j}$.
    - In **Block Lanczos** (NASTRAN's default block size is $b = 7$, specifically chosen to capture all 6 rigid-body modes simultaneously in one block!), $q_j$ is an $n_a \times b$ block and $T_m$ is block-tridiagonal.
-   - In **Single-Vector Lanczos with Invariant-Subspace Restart** (implemented in `sol103_beam.py`), whenever $\beta_j < \varepsilon$ (an invariant subspace is exhausted, e.g., due to the 6-fold degenerate rigid-body mode $\lambda = 0$), $\beta_j$ is set to $0$ in $T_m$ and a fresh vector $r_{\text{new}}$ is generated and $M$-orthogonalized against all existing $q_1, \dots, q_j$, cleanly capturing every degenerate multiplicity!
+   - In **Implicitly Restarted Lanczos** (such as ARPACK, invoked via `scipy.sparse.linalg.eigsh` in `sol103_beam.py`), invariant subspaces and degenerate multiplicities are handled via implicit QR restarts and orthogonalization into the complement of already-converged Ritz vectors.
 
 After $m$ steps, the basis $Q_m = [q_1, \dots, q_m]$ satisfies $Q_m^T M_{aa} Q_m = I_m$ and projects $A_\sigma$ onto a small $m \times m$ symmetric tridiagonal matrix:
 
@@ -409,7 +409,7 @@ Using the full $g$-set eigenvectors $\Phi_g$ and eigenvalues $\Lambda = \operato
 
 ## Reference Problem & Analytical Benchmark (`sol103_beam.py`)
 
-The accompanying Python implementation [`sol103_beam.py`](sol103_beam.py) implements **all 12 steps** above from scratch in standard-library Python (no external packages required) — including Bunch–Kaufman $L D L^T$ (`DCMP`), `FBS`, Sturm sequence inertia counting, Shift-and-Invert Lanczos with full $M$-reorthogonalization and invariant-subspace restart, and the Implicit QL tridiagonal eigensolver with Wilkinson shifts.
+The accompanying Python implementation [`sol103_beam.py`](sol103_beam.py) implements **all 12 steps** above using **NumPy** (`numpy.ndarray` for all matrices, vectors, and DOF-set partitioning) and **SciPy** linear algebra / sparse eigensolver routines (`scipy.linalg.lu_factor`/`lu_solve` for `MCE1`, `scipy.linalg.eigh` for `GPWG`/`GPSP` and full-spectrum generalized solves, `scipy.linalg.solve` for `SMP1`/`RBMG`, `scipy.linalg.ldl` for Bunch–Kaufman `DCMP` and Sturm sequence inertia counting, and `scipy.sparse.linalg.eigsh` for ARPACK Shift-and-Invert Lanczos `READ`/`EIGRL`).
 
 It solves and validates three configurations of a **3D beam element (`CBAR`) with a concentrated mass (`CONM2`) on each end**:
 

@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
 """
-NASTRAN SOL 103 (Normal Modes Analysis) — Step-by-Step Reference Implementation
-===============================================================================
+NASTRAN SOL 103 (Normal Modes Analysis) — NumPy / SciPy Reference Implementation
+================================================================================
 
-Implements all 12 steps of NASTRAN SOL 103 (SEMODES / MODES) from scratch using
-only the Python standard library (no external NumPy/SciPy dependencies), so
-every matrix transformation and numerical algorithm (Bunch-Kaufman LDL^T DCMP,
-FBS, Sturm sequence root counting, Shift-and-Invert Lanczos with full
-M-reorthogonalization, Implicit QL tridiagonal eigensolver with Wilkinson
-shifts, Guyan reduction, MPC/SPC elimination, and SDR1/SDR2 data recovery) is
-transparently visible and directly tied to NASTRAN_SOL103_REVIEW.md.
+Implements all 12 steps of NASTRAN SOL 103 (SEMODES / MODES) using NumPy arrays
+and SciPy linear algebra / sparse eigensolver routines wherever available:
+  - Matrix/vector storage & operations: `numpy.ndarray` (`@`, `.T`, `np.ix_`)
+  - Linear solves & factorizations:     `scipy.linalg.lu_factor/lu_solve` (MCE1),
+                                        `scipy.linalg.solve(..., assume_a='sym'/'pos')` (SMP1, RBMG),
+                                        `scipy.linalg.ldl` (DCMP Bunch-Kaufman & Sturm sequence)
+  - Small symmetric eigensolves:        `scipy.linalg.eigh` (GPWG, GPSP, Sturm inertia)
+  - Generalized modal eigensolvers:     `scipy.sparse.linalg.eigsh` (Shift-and-Invert Lanczos / EIGRL)
+                                        and `scipy.linalg.eigh` (full-spectrum Householder/Givens / EIGR)
 
 Every phase is labeled with `# STEP N:` comments matching the numbered sections
 in `NASTRAN_SOL103_REVIEW.md`.
@@ -17,418 +19,47 @@ in `NASTRAN_SOL103_REVIEW.md`.
 
 from __future__ import annotations
 
-import math
-import random
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Sequence, Tuple
 
-Matrix = List[List[float]]
-Vector = List[float]
+import numpy as np
+import scipy.linalg as la
+import scipy.sparse as sp
+import scipy.sparse.linalg as spla
 
 DOF_LABELS = ("T1", "T2", "T3", "R1", "R2", "R3")
 
 
-# =============================================================================
-# LINEAR ALGEBRA KERNELS (Pure Python — Used by DMAP Modules Below)
-# =============================================================================
-
-def zeros(rows: int, cols: int) -> Matrix:
-    return [[0.0] * cols for _ in range(rows)]
-
-
-def eye(n: int) -> Matrix:
-    m = zeros(n, n)
-    for i in range(n):
-        m[i][i] = 1.0
-    return m
-
-
-def copy_matrix(a: Matrix) -> Matrix:
-    return [row[:] for row in a]
-
-
-def transpose(a: Matrix) -> Matrix:
-    if not a:
-        return []
-    r, c = len(a), len(a[0])
-    return [[a[i][j] for i in range(r)] for j in range(c)]
-
-
-def matmul(a: Matrix, b: Matrix) -> Matrix:
-    if not a or not b or not b[0]:
-        return zeros(len(a), len(b[0]) if b else 0)
-    r, k_dim, c = len(a), len(a[0]), len(b[0])
-    out = zeros(r, c)
-    for i in range(r):
-        ai = a[i]
-        oi = out[i]
-        for k in range(k_dim):
-            aik = ai[k]
-            if aik == 0.0:
-                continue
-            bk = b[k]
-            for j in range(c):
-                oi[j] += aik * bk[j]
-    return out
-
-
-def matvec(a: Matrix, x: Vector) -> Vector:
-    return [sum(a[i][j] * x[j] for j in range(len(x))) for i in range(len(a))]
-
-
-def dot(u: Vector, v: Vector) -> float:
-    return sum(ui * vi for ui, vi in zip(u, v))
-
-
-def norm2(u: Vector) -> float:
-    return math.sqrt(dot(u, u))
-
-
-def mat_add(a: Matrix, b: Matrix, scale_b: float = 1.0) -> Matrix:
-    r, c = len(a), len(a[0]) if a else 0
-    return [[a[i][j] + scale_b * b[i][j] for j in range(c)] for i in range(r)]
-
-
-def symmetrize(a: Matrix) -> Matrix:
-    n = len(a)
-    out = zeros(n, n)
-    for i in range(n):
-        for j in range(i, n):
-            val = 0.5 * (a[i][j] + a[j][i])
-            out[i][j] = val
-            out[j][i] = val
-    return out
-
-
-def submatrix(a: Matrix, rows: Sequence[int], cols: Sequence[int]) -> Matrix:
-    return [[a[i][j] for j in cols] for i in rows]
-
-
-def cross3(u: Vector, v: Vector) -> Vector:
-    return [
-        u[1] * v[2] - u[2] * v[1],
-        u[2] * v[0] - u[0] * v[2],
-        u[0] * v[1] - u[1] * v[0],
-    ]
-
-
-def skew3(r: Vector) -> Matrix:
-    """Skew-symmetric cross-product matrix [r]_x such that [r]_x w = r x w."""
+def skew3(r: np.ndarray) -> np.ndarray:
+    """Skew-symmetric cross-product matrix [r]_x such that [r]_x @ w == np.cross(r, w)."""
     rx, ry, rz = r
-    return [
-        [0.0, -rz, ry],
-        [rz, 0.0, -rx],
-        [-ry, rx, 0.0],
-    ]
+    return np.array(
+        [
+            [0.0, -rz, ry],
+            [rz, 0.0, -rx],
+            [-ry, rx, 0.0],
+        ],
+        dtype=float,
+    )
 
 
-def solve_general_lu(a: Matrix, b_mat: Matrix) -> Matrix:
-    """Gaussian elimination with partial pivoting solving A X = B (used by MCE1)."""
-    n = len(a)
-    m = len(b_mat[0]) if b_mat else 0
-    if n == 0 or m == 0:
-        return zeros(n, m)
-    aug = [a[i][:] + b_mat[i][:] for i in range(n)]
-    for col in range(n):
-        piv_row = max(range(col, n), key=lambda r: abs(aug[r][col]))
-        if abs(aug[piv_row][col]) < 1e-14:
-            raise ValueError("Singular matrix encountered in LU factorization (MCE1).")
-        if piv_row != col:
-            aug[col], aug[piv_row] = aug[piv_row], aug[col]
-        piv = aug[col][col]
-        for r in range(col + 1, n):
-            factor = aug[r][col] / piv
-            if factor != 0.0:
-                for c in range(col, n + m):
-                    aug[r][c] -= factor * aug[col][c]
-    x = zeros(n, m)
-    for r in range(n - 1, -1, -1):
-        piv = aug[r][r]
-        for c in range(m):
-            s = aug[r][n + c] - sum(aug[r][k] * x[k][c] for k in range(r + 1, n))
-            x[r][c] = s / piv
-    return x
+def symmetrize(a: np.ndarray) -> np.ndarray:
+    """Enforce exact floating-point symmetry: 0.5 * (A + A^T)."""
+    return 0.5 * (a + a.T)
 
 
-def jacobi_symmetric_eig(a: Matrix, max_iter: int = 100, tol: float = 1e-14) -> Tuple[Vector, Matrix]:
-    """Symmetric Jacobi eigensolver for small blocks (3x3 in GPWG & GPSP)."""
-    n = len(a)
-    d = copy_matrix(a)
-    v = eye(n)
-    for _ in range(max_iter * max(1, n * n)):
-        p, q = 0, 1
-        max_off = 0.0
-        for i in range(n):
-            for j in range(i + 1, n):
-                if abs(d[i][j]) > max_off:
-                    max_off = abs(d[i][j])
-                    p, q = i, j
-        if max_off <= tol:
-            break
-        diff = d[q][q] - d[p][p]
-        if abs(d[p][q]) < abs(diff) * 1e-36:
-            t = d[p][q] / diff
-        else:
-            phi = diff / (2.0 * d[p][q])
-            t = 1.0 / (abs(phi) + math.hypot(phi, 1.0))
-            if phi < 0.0:
-                t = -t
-        c = 1.0 / math.sqrt(1.0 + t * t)
-        s = t * c
-        tau = s / (1.0 + c)
-        h = t * d[p][q]
-        d[p][p] -= h
-        d[q][q] += h
-        d[p][q] = d[q][p] = 0.0
-        for i in range(n):
-            if i != p and i != q:
-                g = d[i][p]
-                h_val = d[i][q]
-                d[i][p] = d[p][i] = g - s * (h_val + g * tau)
-                d[i][q] = d[q][i] = h_val + s * (g - h_val * tau)
-        for i in range(n):
-            g = v[i][p]
-            h_val = v[i][q]
-            v[i][p] = g - s * (h_val + g * tau)
-            v[i][q] = h_val + s * (g - h_val * tau)
-    eigvals = [d[i][i] for i in range(n)]
-    order = sorted(range(n), key=lambda i: eigvals[i])
-    eigvals_sorted = [eigvals[i] for i in order]
-    v_sorted = [[v[r][order[c]] for c in range(n)] for r in range(n)]
-    return eigvals_sorted, v_sorted
-
-
-@dataclass
-class BunchKaufmanFactor:
-    """Symmetric indefinite factorization P A P^T = L D L^T (NASTRAN DCMP)."""
-    n: int
-    perm: List[int]
-    L: Matrix
-    blocks: List[Tuple]  # (k, 1, d) or (k, 2, a, b, c)
-    neg_count: int
-    pos_count: int
-    zero_count: int
-
-
-def dcmp_bunch_kaufman(a: Matrix, zero_tol: float = 1e-14) -> BunchKaufmanFactor:
+def sturm_count_ldl(K_aa: np.ndarray, M_aa: np.ndarray, sigma: float, zero_tol: float = 1e-12) -> int:
     """
-    Symmetric Indefinite Bunch-Kaufman Factorization: P A P^T = L D L^T.
-    Corresponds to NASTRAN's DCMP module. Provides exact Sylvester inertia
-    (Sturm sequence count) via 1x1 and 2x2 diagonal blocks in D.
+    NASTRAN DCMP + Sturm Sequence Check (Sylvester's Law of Inertia):
+    Factors K_sigma = K_aa - sigma * M_aa via Bunch-Kaufman LDL^T (`scipy.linalg.ldl`)
+    and counts the negative eigenvalues of the block-diagonal factor D, which equals
+    the exact number of generalized eigenvalues strictly below `sigma`.
     """
-    n = len(a)
-    w = symmetrize(a)
-    perm = list(range(n))
-    L = eye(n)
-    blocks: List[Tuple] = []
-    alpha = (1.0 + math.sqrt(17.0)) / 8.0
-
-    def swap_rc(i: int, j: int, upto_col: int) -> None:
-        if i == j:
-            return
-        w[i], w[j] = w[j], w[i]
-        for row in w:
-            row[i], row[j] = row[j], row[i]
-        perm[i], perm[j] = perm[j], perm[i]
-        for c in range(upto_col):
-            L[i][c], L[j][c] = L[j][c], L[i][c]
-
-    k = 0
-    while k < n:
-        if k == n - 1:
-            piv_size = 1
-        else:
-            r = max(range(k + 1, n), key=lambda i: abs(w[i][k]))
-            lam = abs(w[r][k])
-            akk = abs(w[k][k])
-            if akk == 0.0 and lam == 0.0:
-                piv_size = 1
-            elif akk >= alpha * lam:
-                piv_size = 1
-            else:
-                sigma = max(abs(w[i][r]) for i in range(k, n) if i != r)
-                if akk * sigma >= alpha * lam * lam:
-                    piv_size = 1
-                elif abs(w[r][r]) >= alpha * sigma:
-                    swap_rc(k, r, k)
-                    piv_size = 1
-                else:
-                    swap_rc(k + 1, r, k)
-                    piv_size = 2
-
-        if piv_size == 1:
-            d = w[k][k]
-            if abs(d) <= zero_tol:
-                raise ValueError(f"Zero/near-singular 1x1 pivot at index {k} (d={d:.3e}) in DCMP.")
-            blocks.append((k, 1, d))
-            for i in range(k + 1, n):
-                L[i][k] = w[i][k] / d
-            for i in range(k + 1, n):
-                lik = L[i][k]
-                if lik == 0.0:
-                    continue
-                for j in range(k + 1, i + 1):
-                    val = w[i][j] - lik * w[j][k]
-                    w[i][j] = val
-                    w[j][i] = val
-            k += 1
-        else:
-            a11, a21, a22 = w[k][k], w[k + 1][k], w[k + 1][k + 1]
-            det = a11 * a22 - a21 * a21
-            if abs(det) <= zero_tol * zero_tol:
-                raise ValueError(f"Zero/near-singular 2x2 pivot at index {k} (det={det:.3e}) in DCMP.")
-            blocks.append((k, 2, a11, a21, a22))
-            for i in range(k + 2, n):
-                w1, w2 = w[i][k], w[i][k + 1]
-                L[i][k] = (a22 * w1 - a21 * w2) / det
-                L[i][k + 1] = (-a21 * w1 + a11 * w2) / det
-            for i in range(k + 2, n):
-                li1, li2 = L[i][k], L[i][k + 1]
-                for j in range(k + 2, i + 1):
-                    val = w[i][j] - (li1 * w[j][k] + li2 * w[j][k + 1])
-                    w[i][j] = val
-                    w[j][i] = val
-            k += 2
-
-    # Sylvester's Law of Inertia: count negative / positive eigenvalues of D
-    neg = pos = zc = 0
-    for blk in blocks:
-        if blk[1] == 1:
-            d = blk[2]
-            if d < -zero_tol:
-                neg += 1
-            elif d > zero_tol:
-                pos += 1
-            else:
-                zc += 1
-        else:
-            _, _, a11, a21, a22 = blk
-            det = a11 * a22 - a21 * a21
-            tr = a11 + a22
-            if det < 0.0:
-                neg += 1
-                pos += 1
-            elif det > 0.0:
-                if tr < 0.0:
-                    neg += 2
-                else:
-                    pos += 2
-            else:
-                zc += 1
-                if tr < 0.0:
-                    neg += 1
-                elif tr > 0.0:
-                    pos += 1
-                else:
-                    zc += 1
-
-    return BunchKaufmanFactor(n=n, perm=perm, L=L, blocks=blocks, neg_count=neg, pos_count=pos, zero_count=zc)
-
-
-def fbs_bunch_kaufman_vec(fac: BunchKaufmanFactor, b: Vector) -> Vector:
-    """Forward/Backward Substitution (NASTRAN FBS) solving A x = b from Bunch-Kaufman factors."""
-    n = fac.n
-    y = [b[fac.perm[i]] for i in range(n)]
-    # Forward solve: L z = y
-    z = [0.0] * n
-    for i in range(n):
-        s = y[i]
-        li = fac.L[i]
-        for j in range(i):
-            s -= li[j] * z[j]
-        z[i] = s
-    # Block-diagonal solve: D u = z
-    u = [0.0] * n
-    for blk in fac.blocks:
-        k = blk[0]
-        if blk[1] == 1:
-            u[k] = z[k] / blk[2]
-        else:
-            _, _, a11, a21, a22 = blk
-            det = a11 * a22 - a21 * a21
-            u[k] = (a22 * z[k] - a21 * z[k + 1]) / det
-            u[k + 1] = (-a21 * z[k] + a11 * z[k + 1]) / det
-    # Backward solve: L^T v = u
-    v = [0.0] * n
-    for i in range(n - 1, -1, -1):
-        s = u[i]
-        for j in range(i + 1, n):
-            s -= fac.L[j][i] * v[j]
-        v[i] = s
-    # Unpermute
-    x = [0.0] * n
-    for i in range(n):
-        x[fac.perm[i]] = v[i]
-    return x
-
-
-def fbs_bunch_kaufman_mat(fac: BunchKaufmanFactor, b_mat: Matrix) -> Matrix:
-    """Multi-RHS Forward/Backward Substitution solving A X = B."""
-    if not b_mat or not b_mat[0]:
-        return zeros(fac.n, 0)
-    cols = len(b_mat[0])
-    x_cols = [fbs_bunch_kaufman_vec(fac, [b_mat[r][c] for r in range(fac.n)]) for c in range(cols)]
-    return [[x_cols[c][r] for c in range(cols)] for r in range(fac.n)]
-
-
-def tridiag_implicit_ql(diag: Vector, subdiag: Vector, max_iter: int = 60) -> Tuple[Vector, Matrix]:
-    """
-    Implicit QL Algorithm with Wilkinson Shifts (EISPACK TQL2) for symmetric
-    tridiagonal eigenproblem T Z = Z diag(theta).
-    """
-    n = len(diag)
-    d = diag[:]
-    e = subdiag[:] + [0.0]
-    z = eye(n)
-
-    for l in range(n):
-        it = 0
-        while True:
-            # Find smallest m >= l such that e[m] is negligible
-            m = l
-            while m < n - 1:
-                dd = abs(d[m]) + abs(d[m + 1])
-                if abs(e[m]) <= 1e-15 * dd or abs(e[m]) <= 1e-30:
-                    break
-                m += 1
-            if m == l:
-                break
-            it += 1
-            if it > max_iter:
-                raise RuntimeError("Implicit QL failed to converge on tridiagonal matrix.")
-            # Wilkinson shift
-            g = (d[l + 1] - d[l]) / (2.0 * e[l])
-            r = math.hypot(g, 1.0)
-            g = d[m] - d[l] + e[l] / (g + math.copysign(r, g))
-            s = 1.0
-            c = 1.0
-            p = 0.0
-            for i in range(m - 1, l - 1, -1):
-                f = s * e[i]
-                b = c * e[i]
-                r = math.hypot(f, g)
-                e[i + 1] = r
-                if r == 0.0:
-                    d[i + 1] -= p
-                    e[m] = 0.0
-                    break
-                s = f / r
-                c = g / r
-                g = d[i + 1] - p
-                r = (d[i] - g) * s + 2.0 * c * b
-                p = s * r
-                d[i + 1] = g + p
-                g = c * r - b
-                # Accumulate eigenvectors
-                for k in range(n):
-                    zk_i1 = z[k][i + 1]
-                    z[k][i + 1] = s * z[k][i] + c * zk_i1
-                    z[k][i] = c * z[k][i] - s * zk_i1
-            else:
-                d[l] -= p
-                e[l] = g
-                e[m] = 0.0
-    return d, z
+    K_sigma = symmetrize(K_aa - sigma * M_aa)
+    _, d_blk, _ = la.ldl(K_sigma, lower=True)
+    # D is symmetric block-diagonal (1x1 and 2x2 blocks); eigvalsh gives exact inertia
+    d_eigs = la.eigvalsh(symmetrize(d_blk))
+    return int(np.sum(d_eigs < -zero_tol))
 
 
 # =============================================================================
@@ -528,12 +159,12 @@ class USetTable:
     ng: int
     dof_index: Dict[Tuple[int, int], int]  # (gid, comp 1..6) -> global g-set index
     index_dof: List[Tuple[int, int]]       # global g-set index -> (gid, comp 1..6)
-    g_set: List[int]
-    m_set: List[int]
-    n_set: List[int]
-    s_user_set: List[int]
-    o_user_set: List[int]
-    r_user_set: List[int]
+    g_set: np.ndarray
+    m_set: np.ndarray
+    n_set: np.ndarray
+    s_user_set: np.ndarray
+    o_user_set: np.ndarray
+    r_user_set: np.ndarray
 
 
 def step1_process_input_and_uset(model: NastranModel) -> USetTable:
@@ -553,29 +184,21 @@ def step1_process_input_and_uset(model: NastranModel) -> USetTable:
             idx += 1
 
     ng = idx
-    g_set = list(range(ng))
+    g_set = np.arange(ng, dtype=int)
 
-    # Identify m-set (first term of each MPC equation is dependent, per NASTRAN convention)
-    m_set_flags = set()
-    for eq in model.mpcs:
-        dep_gid, dep_comp, _ = eq.terms[0]
-        m_set_flags.add(dof_index[(dep_gid, dep_comp)])
-    m_set = sorted(m_set_flags)
-    n_set = [i for i in g_set if i not in m_set_flags]
+    # First term of each MPC equation is dependent (m-set), per NASTRAN convention
+    m_flags = {dof_index[(eq.terms[0][0], eq.terms[0][1])] for eq in model.mpcs}
+    m_set = np.array(sorted(m_flags), dtype=int)
+    n_set = np.array([i for i in range(ng) if i not in m_flags], dtype=int)
 
-    # Identify user SPCs (SPC cards + permanent GRID PS constraints)
-    s_flags = set()
-    for grid in model.grids:
-        for comp in grid.ps:
-            s_flags.add(dof_index[(grid.gid, comp)])
-    for gid, comps in model.spcs:
-        for comp in comps:
-            s_flags.add(dof_index[(gid, comp)])
-    s_user_set = sorted(s_flags)
+    # User SPCs (SPC cards + permanent GRID PS constraints)
+    s_flags = {dof_index[(g.gid, c)] for g in model.grids for c in g.ps}
+    s_flags.update(dof_index[(gid, c)] for gid, comps in model.spcs for c in comps)
+    s_user_set = np.array(sorted(s_flags), dtype=int)
 
-    # Identify user OMITs (o-set) and SUPORTs (r-set)
-    o_flags = {dof_index[(gid, comp)] for gid, comps in model.omits for comp in comps}
-    r_flags = {dof_index[(gid, comp)] for gid, comps in model.suports for comp in comps}
+    # User OMITs (o-set) and SUPORTs (r-set)
+    o_user_set = np.array(sorted({dof_index[(gid, c)] for gid, comps in model.omits for c in comps}), dtype=int)
+    r_user_set = np.array(sorted({dof_index[(gid, c)] for gid, comps in model.suports for c in comps}), dtype=int)
 
     return USetTable(
         ng=ng,
@@ -585,8 +208,8 @@ def step1_process_input_and_uset(model: NastranModel) -> USetTable:
         m_set=m_set,
         n_set=n_set,
         s_user_set=s_user_set,
-        o_user_set=sorted(o_flags),
-        r_user_set=sorted(r_flags),
+        o_user_set=o_user_set,
+        r_user_set=r_user_set,
     )
 
 
@@ -599,147 +222,125 @@ def step1_process_input_and_uset(model: NastranModel) -> USetTable:
 class ElementRecord:
     eid: int
     etype: str
-    dof_indices: List[int]
-    k_local: Matrix
-    m_local: Matrix
-    T_e: Matrix
-    k_global: Matrix
-    m_global: Matrix
+    dof_indices: np.ndarray
+    k_local: np.ndarray
+    m_local: np.ndarray
+    T_e: np.ndarray
+    k_global: np.ndarray
+    m_global: np.ndarray
 
 
-def _cbar_local_stiffness(E: float, G: float, A: float, Iz: float, Iy: float, J: float, L: float) -> Matrix:
+def _cbar_local_stiffness(E: float, G: float, A: float, Iz: float, Iy: float, J: float, L: float) -> np.ndarray:
     """12x12 local Euler-Bernoulli CBAR stiffness matrix (ux, uy, uz, rx, ry, rz per node)."""
-    k = zeros(12, 12)
+    k = np.zeros((12, 12), dtype=float)
+
     # Axial (0, 6)
     ea = E * A / L
-    k[0][0] = k[6][6] = ea
-    k[0][6] = k[6][0] = -ea
+    k[np.ix_([0, 6], [0, 6])] = ea * np.array([[1.0, -1.0], [-1.0, 1.0]])
 
     # Torsion (3, 9)
     gj = G * J / L
-    k[3][3] = k[9][9] = gj
-    k[3][9] = k[9][3] = -gj
+    k[np.ix_([3, 9], [3, 9])] = gj * np.array([[1.0, -1.0], [-1.0, 1.0]])
 
     # Bending in local xy-plane: [uy1=1, rz1=5, uy2=7, rz2=11], theta_z = +du_y/dx
-    cxy = E * Iz / (L ** 3)
-    bxy = [
-        [12.0, 6.0 * L, -12.0, 6.0 * L],
-        [6.0 * L, 4.0 * L * L, -6.0 * L, 2.0 * L * L],
-        [-12.0, -6.0 * L, 12.0, -6.0 * L],
-        [6.0 * L, 2.0 * L * L, -6.0 * L, 4.0 * L * L],
-    ]
-    xy_idx = [1, 5, 7, 11]
-    for a in range(4):
-        for b in range(4):
-            k[xy_idx[a]][xy_idx[b]] = cxy * bxy[a][b]
+    xy = [1, 5, 7, 11]
+    k[np.ix_(xy, xy)] = (E * Iz / L**3) * np.array(
+        [
+            [12.0, 6.0 * L, -12.0, 6.0 * L],
+            [6.0 * L, 4.0 * L**2, -6.0 * L, 2.0 * L**2],
+            [-12.0, -6.0 * L, 12.0, -6.0 * L],
+            [6.0 * L, 2.0 * L**2, -6.0 * L, 4.0 * L**2],
+        ]
+    )
 
     # Bending in local xz-plane: [uz1=2, ry1=4, uz2=8, ry2=10], theta_y = -du_z/dx
-    cxz = E * Iy / (L ** 3)
-    bxz = [
-        [12.0, -6.0 * L, -12.0, -6.0 * L],
-        [-6.0 * L, 4.0 * L * L, 6.0 * L, 2.0 * L * L],
-        [-12.0, 6.0 * L, 12.0, 6.0 * L],
-        [-6.0 * L, 2.0 * L * L, 6.0 * L, 4.0 * L * L],
-    ]
-    xz_idx = [2, 4, 8, 10]
-    for a in range(4):
-        for b in range(4):
-            k[xz_idx[a]][xz_idx[b]] = cxz * bxz[a][b]
-
+    xz = [2, 4, 8, 10]
+    k[np.ix_(xz, xz)] = (E * Iy / L**3) * np.array(
+        [
+            [12.0, -6.0 * L, -12.0, -6.0 * L],
+            [-6.0 * L, 4.0 * L**2, 6.0 * L, 2.0 * L**2],
+            [-12.0, 6.0 * L, 12.0, 6.0 * L],
+            [-6.0 * L, 2.0 * L**2, 6.0 * L, 4.0 * L**2],
+        ]
+    )
     return k
 
 
-def _cbar_local_mass(rho: float, A: float, Iz: float, Iy: float, L: float, coupmass: int) -> Matrix:
+def _cbar_local_mass(rho: float, A: float, Iz: float, Iy: float, L: float, coupmass: int) -> np.ndarray:
     """12x12 local CBAR mass matrix: lumped (COUPMASS=-1) or consistent (COUPMASS=+1)."""
-    m = zeros(12, 12)
+    m = np.zeros((12, 12), dtype=float)
     total_mass = rho * A * L
     if total_mass == 0.0:
         return m
 
     if coupmass < 0:
         # NASTRAN default lumped mass: half beam mass on each node's translational DOFs
-        half_m = 0.5 * total_mass
         for idx in (0, 1, 2, 6, 7, 8):
-            m[idx][idx] = half_m
+            m[idx, idx] = 0.5 * total_mass
         return m
 
-    # Consistent (coupled) mass matrix
-    # Axial
-    m[0][0] = m[6][6] = total_mass / 3.0
-    m[0][6] = m[6][0] = total_mass / 6.0
-    # Torsion
-    ip = Iy + Iz
-    jm = rho * ip * L
-    m[3][3] = m[9][9] = jm / 3.0
-    m[3][9] = m[9][3] = jm / 6.0
-    # Bending xy [uy1=1, rz1=5, uy2=7, rz2=11]
-    c = total_mass / 420.0
-    mxy = [
-        [156.0, 22.0 * L, 54.0, -13.0 * L],
-        [22.0 * L, 4.0 * L * L, 13.0 * L, -3.0 * L * L],
-        [54.0, 13.0 * L, 156.0, -22.0 * L],
-        [-13.0 * L, -3.0 * L * L, -22.0 * L, 4.0 * L * L],
-    ]
-    xy_idx = [1, 5, 7, 11]
-    for a in range(4):
-        for b in range(4):
-            m[xy_idx[a]][xy_idx[b]] = c * mxy[a][b]
-    # Bending xz [uz1=2, ry1=4, uz2=8, ry2=10] (theta_y = -dw/dx flips cross signs)
-    mxz = [
-        [156.0, -22.0 * L, 54.0, 13.0 * L],
-        [-22.0 * L, 4.0 * L * L, -13.0 * L, -3.0 * L * L],
-        [54.0, -13.0 * L, 156.0, 22.0 * L],
-        [13.0 * L, -3.0 * L * L, 22.0 * L, 4.0 * L * L],
-    ]
-    xz_idx = [2, 4, 8, 10]
-    for a in range(4):
-        for b in range(4):
-            m[xz_idx[a]][xz_idx[b]] = c * mxz[a][b]
+    # Coupled / consistent mass matrix
+    m[np.ix_([0, 6], [0, 6])] = (total_mass / 6.0) * np.array([[2.0, 1.0], [1.0, 2.0]])
+    jm = rho * (Iy + Iz) * L
+    m[np.ix_([3, 9], [3, 9])] = (jm / 6.0) * np.array([[2.0, 1.0], [1.0, 2.0]])
+
+    xy = [1, 5, 7, 11]
+    m[np.ix_(xy, xy)] = (total_mass / 420.0) * np.array(
+        [
+            [156.0, 22.0 * L, 54.0, -13.0 * L],
+            [22.0 * L, 4.0 * L**2, 13.0 * L, -3.0 * L**2],
+            [54.0, 13.0 * L, 156.0, -22.0 * L],
+            [-13.0 * L, -3.0 * L**2, -22.0 * L, 4.0 * L**2],
+        ]
+    )
+
+    xz = [2, 4, 8, 10]
+    m[np.ix_(xz, xz)] = (total_mass / 420.0) * np.array(
+        [
+            [156.0, -22.0 * L, 54.0, 13.0 * L],
+            [-22.0 * L, 4.0 * L**2, -13.0 * L, -3.0 * L**2],
+            [54.0, -13.0 * L, 156.0, 22.0 * L],
+            [13.0 * L, -3.0 * L**2, 22.0 * L, 4.0 * L**2],
+        ]
+    )
     return m
 
 
-def _cbar_transform(xa: Sequence[float], xb: Sequence[float], v_vec: Sequence[float]) -> Tuple[float, Matrix]:
-    """Build 12x12 local-from-global transformation matrix T_e for CBAR."""
-    dx = [xb[i] - xa[i] for i in range(3)]
-    L = norm2(dx)
+def _cbar_transform(xa: Sequence[float], xb: Sequence[float], v_vec: Sequence[float]) -> Tuple[float, np.ndarray]:
+    """Build 12x12 local-from-global transformation matrix T_e using scipy.linalg.block_diag."""
+    dx = np.asarray(xb, dtype=float) - np.asarray(xa, dtype=float)
+    L = float(np.linalg.norm(dx))
     if L <= 0.0:
         raise ValueError("Zero-length CBAR element.")
-    ex = [c / L for c in dx]
-    ez_raw = cross3(ex, list(v_vec))
-    ez_norm = norm2(ez_raw)
+    ex = dx / L
+    ez_raw = np.cross(ex, np.asarray(v_vec, dtype=float))
+    ez_norm = float(np.linalg.norm(ez_raw))
     if ez_norm <= 1e-12:
         raise ValueError("CBAR orientation vector v is collinear with beam axis.")
-    ez = [c / ez_norm for c in ez_raw]
-    ey = cross3(ez, ex)
-    R = [ex, ey, ez]
-    T_e = zeros(12, 12)
-    for blk in range(4):
-        off = 3 * blk
-        for r in range(3):
-            for c in range(3):
-                T_e[off + r][off + c] = R[r][c]
+    ez = ez_raw / ez_norm
+    ey = np.cross(ez, ex)
+    R = np.vstack([ex, ey, ez])
+    T_e = la.block_diag(R, R, R, R)
     return L, T_e
 
 
-def _conm2_mass_matrix(cm: Conm2) -> Matrix:
+def _conm2_mass_matrix(cm: Conm2) -> np.ndarray:
     """6x6 CONM2 concentrated mass matrix including CG offset and inertia tensor."""
     m = cm.m
-    rx = skew3(list(cm.offset))
-    rx_t = transpose(rx)
-    # Parallel-axis contribution m * [r]_x^T [r]_x
-    pa = matmul(rx_t, rx)
-    I_cg = [
-        [cm.Ixx, -cm.Iyx, -cm.Izx],
-        [-cm.Iyx, cm.Iyy, -cm.Izy],
-        [-cm.Izx, -cm.Izy, cm.Izz],
-    ]
-    M = zeros(6, 6)
-    for i in range(3):
-        M[i][i] = m
-        for j in range(3):
-            M[i][3 + j] = -m * rx[i][j]
-            M[3 + i][j] = m * rx[i][j]
-            M[3 + i][3 + j] = I_cg[i][j] + m * pa[i][j]
+    rx = skew3(np.asarray(cm.offset, dtype=float))
+    I_cg = np.array(
+        [
+            [cm.Ixx, -cm.Iyx, -cm.Izx],
+            [-cm.Iyx, cm.Iyy, -cm.Izy],
+            [-cm.Izx, -cm.Izy, cm.Izz],
+        ],
+        dtype=float,
+    )
+    M = np.zeros((6, 6), dtype=float)
+    M[:3, :3] = m * np.eye(3)
+    M[:3, 3:] = -m * rx
+    M[3:, :3] = m * rx
+    M[3:, 3:] = I_cg + m * (rx.T @ rx)
     return M
 
 
@@ -747,7 +348,7 @@ def step2_generate_element_matrices(model: NastranModel, uset: USetTable) -> Lis
     """
     STEP 2 (EMG):
     Generate local & globally transformed element stiffness (KELM) and mass
-    (MELM) matrices for every CBAR and CONM2 element.
+    (MELM) matrices as NumPy arrays for every CBAR and CONM2 element.
     """
     grid_xyz = {g.gid: g.xyz for g in model.grids}
     records: List[ElementRecord] = []
@@ -758,19 +359,20 @@ def step2_generate_element_matrices(model: NastranModel, uset: USetTable) -> Lis
         L, T_e = _cbar_transform(grid_xyz[bar.ga], grid_xyz[bar.gb], bar.v)
         k_loc = _cbar_local_stiffness(mat.E, mat.G, prop.A, prop.Iz, prop.Iy, prop.J, L)
         m_loc = _cbar_local_mass(mat.rho, prop.A, prop.Iz, prop.Iy, L, model.coupmass)
-        T_e_t = transpose(T_e)
-        k_glob = symmetrize(matmul(T_e_t, matmul(k_loc, T_e)))
-        m_glob = symmetrize(matmul(T_e_t, matmul(m_loc, T_e)))
-        dofs = [uset.dof_index[(bar.ga, c)] for c in range(1, 7)] + [
-            uset.dof_index[(bar.gb, c)] for c in range(1, 7)
-        ]
+        k_glob = symmetrize(T_e.T @ k_loc @ T_e)
+        m_glob = symmetrize(T_e.T @ m_loc @ T_e)
+        dofs = np.array(
+            [uset.dof_index[(bar.ga, c)] for c in range(1, 7)]
+            + [uset.dof_index[(bar.gb, c)] for c in range(1, 7)],
+            dtype=int,
+        )
         records.append(ElementRecord(bar.eid, "CBAR", dofs, k_loc, m_loc, T_e, k_glob, m_glob))
 
     for cm in model.conm2s:
         m_glob = _conm2_mass_matrix(cm)
-        k_glob = zeros(6, 6)
-        dofs = [uset.dof_index[(cm.gid, c)] for c in range(1, 7)]
-        records.append(ElementRecord(cm.eid, "CONM2", dofs, k_glob, m_glob, eye(6), k_glob, m_glob))
+        k_glob = np.zeros((6, 6), dtype=float)
+        dofs = np.array([uset.dof_index[(cm.gid, c)] for c in range(1, 7)], dtype=int)
+        records.append(ElementRecord(cm.eid, "CONM2", dofs, k_glob, m_glob, np.eye(6), k_glob, m_glob))
 
     return records
 
@@ -781,78 +383,67 @@ def step2_generate_element_matrices(model: NastranModel, uset: USetTable) -> Lis
 
 @dataclass
 class GPWGResult:
-    ref_point: Tuple[float, float, float]
-    D_g: Matrix         # ng x 6 rigid-body transformation matrix
-    M0: Matrix          # 6 x 6 rigid-body mass matrix about ref_point
+    ref_point: np.ndarray
+    D_g: np.ndarray          # ng x 6 rigid-body transformation matrix
+    M0: np.ndarray           # 6 x 6 rigid-body mass matrix about ref_point
     total_mass: float
-    cg: Tuple[float, float, float]
-    I_cg: Matrix        # 3 x 3 inertia tensor about CG
-    principal_inertias: Vector
+    cg: np.ndarray
+    I_cg: np.ndarray         # 3 x 3 inertia tensor about CG
+    principal_inertias: np.ndarray
 
 
 def step3_assemble_global_and_gpwg(
     model: NastranModel, uset: USetTable, elements: List[ElementRecord]
-) -> Tuple[Matrix, Matrix, GPWGResult]:
+) -> Tuple[np.ndarray, np.ndarray, GPWGResult]:
     """
     STEP 3 (EMA & GPWG):
-    Assemble global g-set stiffness (KGG) and mass (MGG) matrices, then compute
-    total mass, center of gravity, and inertia tensor via GPWG.
+    Assemble global g-set stiffness (KGG) and mass (MGG) NumPy matrices, then
+    compute total mass, center of gravity, and principal inertias via GPWG
+    using `scipy.linalg.eigh`.
     """
     ng = uset.ng
-    K_gg = zeros(ng, ng)
-    M_gg = zeros(ng, ng)
+    K_gg = np.zeros((ng, ng), dtype=float)
+    M_gg = np.zeros((ng, ng), dtype=float)
 
     for rec in elements:
-        dofs = rec.dof_indices
-        ne = len(dofs)
-        for i in range(ne):
-            gi = dofs[i]
-            for j in range(ne):
-                gj = dofs[j]
-                K_gg[gi][gj] += rec.k_global[i][j]
-                M_gg[gi][gj] += model.wtmass * rec.m_global[i][j]
+        idx = np.ix_(rec.dof_indices, rec.dof_indices)
+        K_gg[idx] += rec.k_global
+        M_gg[idx] += model.wtmass * rec.m_global
 
     K_gg = symmetrize(K_gg)
     M_gg = symmetrize(M_gg)
 
     # GPWG: rigid-body transformation D_g about reference point GRDPNT
     if model.grdpnt == 0:
-        ref = (0.0, 0.0, 0.0)
+        ref = np.zeros(3, dtype=float)
     else:
-        ref = next(g.xyz for g in model.grids if g.gid == model.grdpnt)
+        ref = np.asarray(next(g.xyz for g in model.grids if g.gid == model.grdpnt), dtype=float)
 
-    D_g = zeros(ng, 6)
+    D_g = np.zeros((ng, 6), dtype=float)
     for grid in model.grids:
-        r = [grid.xyz[i] - ref[i] for i in range(3)]
-        rx = skew3(r)
+        r = np.asarray(grid.xyz, dtype=float) - ref
         base = uset.dof_index[(grid.gid, 1)]
-        for i in range(3):
-            D_g[base + i][i] = 1.0
-            D_g[base + 3 + i][3 + i] = 1.0
-            for j in range(3):
-                D_g[base + i][3 + j] = -rx[i][j]
+        D_g[base : base + 3, :3] = np.eye(3)
+        D_g[base : base + 3, 3:] = -skew3(r)
+        D_g[base + 3 : base + 6, 3:] = np.eye(3)
 
-    M0 = symmetrize(matmul(transpose(D_g), matmul(M_gg, D_g)))
-    total_mass = (M0[0][0] + M0[1][1] + M0[2][2]) / 3.0
+    M0 = symmetrize(D_g.T @ M_gg @ D_g)
+    total_mass = float(np.trace(M0[:3, :3]) / 3.0)
 
-    # Extract CG from M0[0..2][3..5] = -m * [r_cg]_x
-    # Since -[r]_x = [[0, z, -y], [-z, 0, x], [y, -x, 0]], we have:
-    # M0[1][5] = m*cx, M0[2][3] = m*cy, M0[0][4] = m*cz
+    # Extract CG from M0[:3, 3:] = -m * [r_cg]_x
+    # Since -[r]_x = [[0, z, -y], [-z, 0, x], [y, -x, 0]]:
+    # M0[1, 5] = m*cx, M0[2, 3] = m*cy, M0[0, 4] = m*cz
     if total_mass > 1e-15:
-        cx = M0[1][5] / total_mass
-        cy = M0[2][3] / total_mass
-        cz = M0[0][4] / total_mass
-        cg = (ref[0] + cx, ref[1] + cy, ref[2] + cz)
+        r_cg = np.array([M0[1, 5], M0[2, 3], M0[0, 4]], dtype=float) / total_mass
+        cg = ref + r_cg
     else:
-        cx = cy = cz = 0.0
-        cg = ref
+        r_cg = np.zeros(3, dtype=float)
+        cg = ref.copy()
 
-    # Shift inertia tensor from reference point to CG (parallel-axis theorem)
-    r_cg_sk = skew3([cx, cy, cz])
-    shift_term = matmul(transpose(r_cg_sk), r_cg_sk)
-    I_cg = [[M0[3 + i][3 + j] - total_mass * shift_term[i][j] for j in range(3)] for i in range(3)]
-    I_cg = symmetrize(I_cg)
-    principal_inertias, _ = jacobi_symmetric_eig(I_cg)
+    # Parallel-axis shift to CG and 3x3 principal inertia eigendecomposition
+    rx_cg = skew3(r_cg)
+    I_cg = symmetrize(M0[3:, 3:] - total_mass * (rx_cg.T @ rx_cg))
+    principal_inertias = la.eigvalsh(I_cg)
 
     gpwg = GPWGResult(
         ref_point=ref,
@@ -873,58 +464,56 @@ def step3_assemble_global_and_gpwg(
 
 @dataclass
 class MCEData:
-    R_mg: Matrix   # nm x ng constraint matrix
-    G_m: Matrix    # nm x nn transformation matrix: u_m = G_m u_n
-    K_nn: Matrix
-    M_nn: Matrix
+    R_mg: np.ndarray   # nm x ng constraint matrix
+    G_m: np.ndarray    # nm x nn transformation matrix: u_m = G_m u_n
+    K_nn: np.ndarray
+    M_nn: np.ndarray
 
 
 def step4_eliminate_mpcs(
-    model: NastranModel, uset: USetTable, K_gg: Matrix, M_gg: Matrix
+    model: NastranModel, uset: USetTable, K_gg: np.ndarray, M_gg: np.ndarray
 ) -> MCEData:
     """
     STEP 4 (MCE1, MCE2):
-    Eliminate dependent m-set DOFs via u_m = G_m u_n, reducing K_gg, M_gg to
-    n-set matrices K_nn and M_nn.
+    Eliminate dependent m-set DOFs via u_m = G_m u_n using `scipy.linalg.lu_factor`
+    / `lu_solve` (MCE1) and NumPy congruence reduction (MCE2) to form K_nn, M_nn.
     """
     nm = len(uset.m_set)
     nn = len(uset.n_set)
     if nm == 0:
-        return MCEData(R_mg=[], G_m=zeros(0, nn), K_nn=copy_matrix(K_gg), M_nn=copy_matrix(M_gg))
+        return MCEData(
+            R_mg=np.zeros((0, uset.ng)),
+            G_m=np.zeros((0, nn)),
+            K_nn=K_gg.copy(),
+            M_nn=M_gg.copy(),
+        )
 
     # Build R_mg (nm x ng)
-    R_mg = zeros(nm, uset.ng)
+    R_mg = np.zeros((nm, uset.ng), dtype=float)
     for row, eq in enumerate(model.mpcs):
         for gid, comp, coeff in eq.terms:
-            R_mg[row][uset.dof_index[(gid, comp)]] += coeff
+            R_mg[row, uset.dof_index[(gid, comp)]] += coeff
 
-    # MCE1: Partition R_mg = [R_mm, R_mn] and solve R_mm G_m = -R_mn
-    R_mm = submatrix(R_mg, range(nm), uset.m_set)
-    R_mn = submatrix(R_mg, range(nm), uset.n_set)
-    neg_R_mn = [[-val for val in row] for row in R_mn]
-    G_m = solve_general_lu(R_mm, neg_R_mn)
+    # MCE1: Partition R_mg = [R_mm, R_mn] and solve R_mm G_m = -R_mn via SciPy LU
+    R_mm = R_mg[:, uset.m_set]
+    R_mn = R_mg[:, uset.n_set]
+    lu_piv = la.lu_factor(R_mm)
+    G_m = la.lu_solve(lu_piv, -R_mn)
 
     # MCE2: Partition K_gg, M_gg into (n, m) blocks and apply congruence reduction
-    K_nn_bar = submatrix(K_gg, uset.n_set, uset.n_set)
-    K_nm = submatrix(K_gg, uset.n_set, uset.m_set)
-    K_mn = submatrix(K_gg, uset.m_set, uset.n_set)
-    K_mm = submatrix(K_gg, uset.m_set, uset.m_set)
+    n_idx, m_idx = uset.n_set, uset.m_set
+    K_nn_bar = K_gg[np.ix_(n_idx, n_idx)]
+    K_nm = K_gg[np.ix_(n_idx, m_idx)]
+    K_mn = K_gg[np.ix_(m_idx, n_idx)]
+    K_mm = K_gg[np.ix_(m_idx, m_idx)]
 
-    M_nn_bar = submatrix(M_gg, uset.n_set, uset.n_set)
-    M_nm = submatrix(M_gg, uset.n_set, uset.m_set)
-    M_mn = submatrix(M_gg, uset.m_set, uset.n_set)
-    M_mm = submatrix(M_gg, uset.m_set, uset.m_set)
+    M_nn_bar = M_gg[np.ix_(n_idx, n_idx)]
+    M_nm = M_gg[np.ix_(n_idx, m_idx)]
+    M_mn = M_gg[np.ix_(m_idx, n_idx)]
+    M_mm = M_gg[np.ix_(m_idx, m_idx)]
 
-    G_m_t = transpose(G_m)
-    K_nn = mat_add(K_nn_bar, matmul(K_nm, G_m))
-    K_nn = mat_add(K_nn, matmul(G_m_t, K_mn))
-    K_nn = mat_add(K_nn, matmul(G_m_t, matmul(K_mm, G_m)))
-    K_nn = symmetrize(K_nn)
-
-    M_nn = mat_add(M_nn_bar, matmul(M_nm, G_m))
-    M_nn = mat_add(M_nn, matmul(G_m_t, M_mn))
-    M_nn = mat_add(M_nn, matmul(G_m_t, matmul(M_mm, G_m)))
-    M_nn = symmetrize(M_nn)
+    K_nn = symmetrize(K_nn_bar + K_nm @ G_m + G_m.T @ K_mn + G_m.T @ K_mm @ G_m)
+    M_nn = symmetrize(M_nn_bar + M_nm @ G_m + G_m.T @ M_mn + G_m.T @ M_mm @ G_m)
 
     return MCEData(R_mg=R_mg, G_m=G_m, K_nn=K_nn, M_nn=M_nn)
 
@@ -936,64 +525,62 @@ def step4_eliminate_mpcs(
 @dataclass
 class SCEData:
     autospc_dofs: List[Tuple[int, int, float]]  # (gid, comp, stiffness_ratio)
-    s_in_n: List[int]       # Indices within n-set constrained by SPC + AUTOSPC
-    f_in_n: List[int]       # Indices within n-set remaining free (f-set)
-    f_global: List[int]     # Corresponding g-set indices of f-set
-    s_global: List[int]     # Corresponding g-set indices of s-set
-    K_ff: Matrix
-    M_ff: Matrix
-    K_sf: Matrix            # Retained for Step 11 modal SPC force recovery
-    M_sf: Matrix            # Retained for Step 11 modal SPC force recovery
+    s_in_n: np.ndarray      # Indices within n-set constrained by SPC + AUTOSPC
+    f_in_n: np.ndarray      # Indices within n-set remaining free (f-set)
+    f_global: np.ndarray    # Corresponding g-set indices of f-set
+    s_global: np.ndarray    # Corresponding g-set indices of s-set
+    K_ff: np.ndarray
+    M_ff: np.ndarray
+    K_sf: np.ndarray        # Retained for Step 11 modal SPC force recovery
+    M_sf: np.ndarray        # Retained for Step 11 modal SPC force recovery
 
 
 def step5_gpsp_and_eliminate_spcs(
-    model: NastranModel, uset: USetTable, K_nn: Matrix, M_nn: Matrix
+    model: NastranModel, uset: USetTable, K_nn: np.ndarray, M_nn: np.ndarray
 ) -> SCEData:
     """
     STEP 5 (GPSP / AUTOSPC & SCE1):
     Detect grid-point stiffness singularities via 3x3 translational/rotational
-    diagonal subblock eigendecomposition (GPSP), merge AUTOSPC with user SPCs
-    into the s-set, and partition K_nn, M_nn into free-set K_ff, M_ff (SCE1).
+    diagonal subblock eigendecomposition (`scipy.linalg.eigh`), merge AUTOSPC
+    with user SPCs into the s-set, and partition K_nn, M_nn into K_ff, M_ff (SCE1).
     """
-    g_to_n = {g_idx: n_idx for n_idx, g_idx in enumerate(uset.n_set)}
-    s_global_flags = set(g for g in uset.s_user_set if g in g_to_n)
+    g_to_n = {int(g_idx): n_idx for n_idx, g_idx in enumerate(uset.n_set)}
+    s_global_flags = {int(g) for g in uset.s_user_set if int(g) in g_to_n}
 
     # GPSP: Inspect 3x3 translational and rotational diagonal stiffness blocks per grid
     autospc_dofs: List[Tuple[int, int, float]] = []
     for grid in model.grids:
         for block_offset in (0, 3):  # 0 => T1..T3, 3 => R1..R3
-            comps = [block_offset + 1, block_offset + 2, block_offset + 3]
             active_pairs = []
-            for comp in comps:
+            for comp in range(block_offset + 1, block_offset + 4):
                 g_idx = uset.dof_index[(grid.gid, comp)]
                 if g_idx in g_to_n and g_idx not in s_global_flags:
                     active_pairs.append((comp, g_idx, g_to_n[g_idx]))
             if not active_pairs:
                 continue
-            n_ids = [p[2] for p in active_pairs]
-            k_blk = submatrix(K_nn, n_ids, n_ids)
-            eigvals, eigvecs = jacobi_symmetric_eig(k_blk)
-            max_eig = max(abs(ev) for ev in eigvals)
+            n_ids = np.array([p[2] for p in active_pairs], dtype=int)
+            k_blk = K_nn[np.ix_(n_ids, n_ids)]
+            eigvals, eigvecs = la.eigh(k_blk)
+            max_eig = float(np.max(np.abs(eigvals)))
             for idx_ev, ev in enumerate(eigvals):
-                ratio = 0.0 if max_eig == 0.0 else abs(ev) / max_eig
+                ratio = 0.0 if max_eig == 0.0 else float(abs(ev) / max_eig)
                 if max_eig == 0.0 or ratio < model.epzero:
-                    # Identify dominant local component aligned with this singular eigenvector
-                    dom = max(range(len(active_pairs)), key=lambda r: abs(eigvecs[r][idx_ev]))
+                    dom = int(np.argmax(np.abs(eigvecs[:, idx_ev])))
                     comp, g_idx, _ = active_pairs[dom]
                     autospc_dofs.append((grid.gid, comp, ratio))
                     if model.autospc:
                         s_global_flags.add(g_idx)
 
-    s_in_n = [n_idx for n_idx, g_idx in enumerate(uset.n_set) if g_idx in s_global_flags]
-    f_in_n = [n_idx for n_idx, g_idx in enumerate(uset.n_set) if g_idx not in s_global_flags]
-    s_global = [uset.n_set[i] for i in s_in_n]
-    f_global = [uset.n_set[i] for i in f_in_n]
+    s_in_n = np.array([n_idx for n_idx, g_idx in enumerate(uset.n_set) if int(g_idx) in s_global_flags], dtype=int)
+    f_in_n = np.array([n_idx for n_idx, g_idx in enumerate(uset.n_set) if int(g_idx) not in s_global_flags], dtype=int)
+    s_global = uset.n_set[s_in_n]
+    f_global = uset.n_set[f_in_n]
 
     # SCE1: Partition K_nn and M_nn into free (f) and constrained (s) blocks
-    K_ff = submatrix(K_nn, f_in_n, f_in_n)
-    M_ff = submatrix(M_nn, f_in_n, f_in_n)
-    K_sf = submatrix(K_nn, s_in_n, f_in_n)
-    M_sf = submatrix(M_nn, s_in_n, f_in_n)
+    K_ff = K_nn[np.ix_(f_in_n, f_in_n)]
+    M_ff = M_nn[np.ix_(f_in_n, f_in_n)]
+    K_sf = K_nn[np.ix_(s_in_n, f_in_n)]
+    M_sf = M_nn[np.ix_(s_in_n, f_in_n)]
 
     return SCEData(
         autospc_dofs=autospc_dofs,
@@ -1015,64 +602,56 @@ def step5_gpsp_and_eliminate_spcs(
 
 @dataclass
 class SMPData:
-    a_in_f: List[int]
-    o_in_f: List[int]
-    a_global: List[int]
-    o_global: List[int]
-    G_o: Matrix       # no x na static condensation matrix: u_o = G_o u_a
-    K_aa: Matrix
-    M_aa: Matrix
+    a_in_f: np.ndarray
+    o_in_f: np.ndarray
+    a_global: np.ndarray
+    o_global: np.ndarray
+    G_o: np.ndarray       # no x na static condensation matrix: u_o = G_o u_a
+    K_aa: np.ndarray
+    M_aa: np.ndarray
 
 
-def step6_guyan_reduction(
-    uset: USetTable, sce: SCEData
-) -> SMPData:
+def step6_guyan_reduction(uset: USetTable, sce: SCEData) -> SMPData:
     """
     STEP 6 (SMP1, SMP2):
     Condense o-set DOFs into the a-set via Guyan static condensation:
-      SMP1: K_oo G_o = -K_oa,  K_aa = K_aa_bar + K_ao G_o
+      SMP1: Solve K_oo G_o = -K_oa via `scipy.linalg.solve(..., assume_a='sym')`,
+            K_aa = K_aa_bar + K_ao G_o
       SMP2: M_aa = M_aa_bar + M_ao G_o + G_o^T M_oa + G_o^T M_oo G_o
     """
-    o_flags = set(uset.o_user_set)
-    o_in_f = [f_idx for f_idx, g_idx in enumerate(sce.f_global) if g_idx in o_flags]
-    a_in_f = [f_idx for f_idx, g_idx in enumerate(sce.f_global) if g_idx not in o_flags]
-    a_global = [sce.f_global[i] for i in a_in_f]
-    o_global = [sce.f_global[i] for i in o_in_f]
+    o_flags = set(uset.o_user_set.tolist())
+    o_in_f = np.array([f_idx for f_idx, g_idx in enumerate(sce.f_global) if int(g_idx) in o_flags], dtype=int)
+    a_in_f = np.array([f_idx for f_idx, g_idx in enumerate(sce.f_global) if int(g_idx) not in o_flags], dtype=int)
+    a_global = sce.f_global[a_in_f]
+    o_global = sce.f_global[o_in_f]
 
-    if not o_in_f:
+    if len(o_in_f) == 0:
         return SMPData(
             a_in_f=a_in_f,
             o_in_f=o_in_f,
             a_global=a_global,
             o_global=o_global,
-            G_o=zeros(0, len(a_in_f)),
-            K_aa=copy_matrix(sce.K_ff),
-            M_aa=copy_matrix(sce.M_ff),
+            G_o=np.zeros((0, len(a_in_f)), dtype=float),
+            K_aa=sce.K_ff.copy(),
+            M_aa=sce.M_ff.copy(),
         )
 
-    # Partition K_ff and M_ff into (a, o) blocks
-    K_aa_bar = submatrix(sce.K_ff, a_in_f, a_in_f)
-    K_ao = submatrix(sce.K_ff, a_in_f, o_in_f)
-    K_oa = submatrix(sce.K_ff, o_in_f, a_in_f)
-    K_oo = submatrix(sce.K_ff, o_in_f, o_in_f)
+    K_aa_bar = sce.K_ff[np.ix_(a_in_f, a_in_f)]
+    K_ao = sce.K_ff[np.ix_(a_in_f, o_in_f)]
+    K_oa = sce.K_ff[np.ix_(o_in_f, a_in_f)]
+    K_oo = sce.K_ff[np.ix_(o_in_f, o_in_f)]
 
-    M_aa_bar = submatrix(sce.M_ff, a_in_f, a_in_f)
-    M_ao = submatrix(sce.M_ff, a_in_f, o_in_f)
-    M_oa = submatrix(sce.M_ff, o_in_f, a_in_f)
-    M_oo = submatrix(sce.M_ff, o_in_f, o_in_f)
+    M_aa_bar = sce.M_ff[np.ix_(a_in_f, a_in_f)]
+    M_ao = sce.M_ff[np.ix_(a_in_f, o_in_f)]
+    M_oa = sce.M_ff[np.ix_(o_in_f, a_in_f)]
+    M_oo = sce.M_ff[np.ix_(o_in_f, o_in_f)]
 
-    # SMP1: Factor K_oo = L D L^T and solve K_oo G_o = -K_oa via FBS
-    fac_koo = dcmp_bunch_kaufman(K_oo)
-    neg_K_oa = [[-val for val in row] for row in K_oa]
-    G_o = fbs_bunch_kaufman_mat(fac_koo, neg_K_oa)
-    K_aa = symmetrize(mat_add(K_aa_bar, matmul(K_ao, G_o)))
+    # SMP1: Symmetric factorization & solve K_oo G_o = -K_oa
+    G_o = la.solve(K_oo, -K_oa, assume_a="sym")
+    K_aa = symmetrize(K_aa_bar + K_ao @ G_o)
 
     # SMP2: Consistent Guyan mass condensation
-    G_o_t = transpose(G_o)
-    M_aa = mat_add(M_aa_bar, matmul(M_ao, G_o))
-    M_aa = mat_add(M_aa, matmul(G_o_t, M_oa))
-    M_aa = mat_add(M_aa, matmul(G_o_t, matmul(M_oo, G_o)))
-    M_aa = symmetrize(M_aa)
+    M_aa = symmetrize(M_aa_bar + M_ao @ G_o + G_o.T @ M_oa + G_o.T @ M_oo @ G_o)
 
     return SMPData(
         a_in_f=a_in_f,
@@ -1093,57 +672,55 @@ def step6_guyan_reduction(
 @dataclass
 class RBMGData:
     active: bool
-    r_in_a: List[int]
-    l_in_a: List[int]
-    DM: Matrix            # nl x nr rigid-body transformation: u_l = D u_r
-    MR: Matrix            # nr x nr rigid-body mass matrix
-    X_error: Matrix       # nr x nr rigid-body check matrix X = K_rr + K_rl D
+    r_in_a: np.ndarray
+    l_in_a: np.ndarray
+    DM: np.ndarray        # nl x nr rigid-body transformation: u_l = D u_r
+    MR: np.ndarray        # nr x nr rigid-body mass matrix
+    X_error: np.ndarray   # nr x nr rigid-body check matrix X = K_rr + K_rl D
     max_epsilon: float    # Rigid-body strain energy check ratio
 
 
 def step7_rigid_body_support(uset: USetTable, smp: SMPData) -> RBMGData:
     """
     STEP 7 (RBMG1-RBMG4):
-    If SUPORT (r-set) is defined, partition a = l U r, solve K_ll D = -K_lr,
-    compute rigid-body check X = K_rr + K_rl D (must be ~0 for stress-free
-    rigid-body modes), and compute reduced rigid-body mass matrix MR.
+    If SUPORT (r-set) is defined, partition a = l U r, solve K_ll D = -K_lr
+    via `scipy.linalg.solve(..., assume_a='pos')`, compute rigid-body check
+    X = K_rr + K_rl D (must be ~0), and form reduced rigid-body mass matrix MR.
     """
-    r_flags = set(uset.r_user_set)
-    r_in_a = [a_idx for a_idx, g_idx in enumerate(smp.a_global) if g_idx in r_flags]
-    l_in_a = [a_idx for a_idx, g_idx in enumerate(smp.a_global) if g_idx not in r_flags]
+    r_flags = set(uset.r_user_set.tolist())
+    r_in_a = np.array([a_idx for a_idx, g_idx in enumerate(smp.a_global) if int(g_idx) in r_flags], dtype=int)
+    l_in_a = np.array([a_idx for a_idx, g_idx in enumerate(smp.a_global) if int(g_idx) not in r_flags], dtype=int)
 
-    if not r_in_a or not l_in_a:
-        return RBMGData(active=False, r_in_a=r_in_a, l_in_a=l_in_a, DM=[], MR=[], X_error=[], max_epsilon=0.0)
+    if len(r_in_a) == 0 or len(l_in_a) == 0:
+        return RBMGData(
+            active=False,
+            r_in_a=r_in_a,
+            l_in_a=l_in_a,
+            DM=np.zeros((0, 0)),
+            MR=np.zeros((0, 0)),
+            X_error=np.zeros((0, 0)),
+            max_epsilon=0.0,
+        )
 
     # RBMG1: Partition K_aa, M_aa into (l, r)
-    K_ll = submatrix(smp.K_aa, l_in_a, l_in_a)
-    K_lr = submatrix(smp.K_aa, l_in_a, r_in_a)
-    K_rl = submatrix(smp.K_aa, r_in_a, l_in_a)
-    K_rr = submatrix(smp.K_aa, r_in_a, r_in_a)
+    K_ll = smp.K_aa[np.ix_(l_in_a, l_in_a)]
+    K_lr = smp.K_aa[np.ix_(l_in_a, r_in_a)]
+    K_rl = smp.K_aa[np.ix_(r_in_a, l_in_a)]
+    K_rr = smp.K_aa[np.ix_(r_in_a, r_in_a)]
 
-    M_ll = submatrix(smp.M_aa, l_in_a, l_in_a)
-    M_lr = submatrix(smp.M_aa, l_in_a, r_in_a)
-    M_rl = submatrix(smp.M_aa, r_in_a, l_in_a)
-    M_rr = submatrix(smp.M_aa, r_in_a, r_in_a)
+    M_ll = smp.M_aa[np.ix_(l_in_a, l_in_a)]
+    M_lr = smp.M_aa[np.ix_(l_in_a, r_in_a)]
+    M_rl = smp.M_aa[np.ix_(r_in_a, l_in_a)]
+    M_rr = smp.M_aa[np.ix_(r_in_a, r_in_a)]
 
-    # RBMG2: Factor K_ll = L D L^T
-    fac_kll = dcmp_bunch_kaufman(K_ll)
+    # RBMG2 & RBMG3: Factor K_ll and solve K_ll D = -K_lr; evaluate check X = K_rr + K_rl D
+    DM = la.solve(K_ll, -K_lr, assume_a="pos")
+    X_error = symmetrize(K_rr + K_rl @ DM)
+    k_scale = max(float(np.max(np.abs(np.diag(K_rr)))), 1.0)
+    max_eps = float(np.max(np.abs(X_error)) / k_scale)
 
-    # RBMG3: Solve K_ll D = -K_lr and evaluate rigid-body check X = K_rr + K_rl D
-    neg_K_lr = [[-val for val in row] for row in K_lr]
-    DM = fbs_bunch_kaufman_mat(fac_kll, neg_K_lr)
-    X_error = symmetrize(mat_add(K_rr, matmul(K_rl, DM)))
-
-    k_scale = max((abs(K_rr[i][i]) for i in range(len(r_in_a))), default=1.0)
-    k_scale = max(k_scale, 1.0)
-    max_eps = max((abs(X_error[i][j]) for i in range(len(r_in_a)) for j in range(len(r_in_a))), default=0.0) / k_scale
-
-    # RBMG4: Compute rigid-body mass matrix MR
-    DM_t = transpose(DM)
-    MR = mat_add(M_rr, matmul(M_rl, DM))
-    MR = mat_add(MR, matmul(DM_t, M_lr))
-    MR = mat_add(MR, matmul(DM_t, matmul(M_ll, DM)))
-    MR = symmetrize(MR)
+    # RBMG4: Reduced rigid-body mass matrix MR
+    MR = symmetrize(M_rr + M_rl @ DM + DM.T @ M_lr + DM.T @ M_ll @ DM)
 
     return RBMGData(
         active=True,
@@ -1157,209 +734,118 @@ def step7_rigid_body_support(uset: USetTable, smp: SMPData) -> RBMGData:
 
 
 # =============================================================================
-# STEP 8: REAL EIGENVALUE EXTRACTION — SHIFT-AND-INVERT LANCZOS WITH STURM CHECK
+# STEP 8: REAL EIGENVALUE EXTRACTION — SCIPY LANCZOS (EIGSH) / EIGH & STURM CHECK
 # (NASTRAN DMAP Modules: READ, REIGL, DCMP, FBS)
 # =============================================================================
 
 @dataclass
 class ReadResult:
-    eigenvalues: Vector           # lambda_i = omega_i^2 (sorted ascending)
-    phi_a: Matrix                 # na x n_modes raw a-set eigenvectors
-    extraction_order: List[int]   # Lanczos extraction order index (1-based)
-    shift_used: float             # Shift sigma used in Shift-and-Invert
-    sturm_low_count: int          # Number of eigenvalues < sigma_low
-    sturm_high_count: int         # Number of eigenvalues < sigma_high
-    sturm_high_shift: float       # Upper Sturm verification shift
-    residuals: Vector             # Relative eigenpair residuals ||K phi - lam M phi||
+    eigenvalues: np.ndarray        # lambda_i = omega_i^2 (sorted ascending)
+    phi_a: np.ndarray              # na x n_modes raw a-set eigenvectors
+    extraction_order: np.ndarray   # 1-based extraction order
+    solver_used: str               # SciPy solver path used
+    shift_used: float              # Negative shift sigma for Shift-and-Invert / Sturm
+    sturm_low_count: int           # Number of eigenvalues < sigma
+    sturm_high_count: int          # Number of eigenvalues < sigma_high
+    sturm_high_shift: float        # Upper Sturm verification shift
+    residuals: np.ndarray          # Backward-error eigenpair residuals
 
 
-def _m_inner(M: Matrix, u: Vector, v: Vector) -> float:
-    return dot(u, matvec(M, v))
-
-
-def _m_reorthogonalize(M: Matrix, Q: List[Vector], r: Vector) -> Vector:
-    """Two-pass Modified Gram-Schmidt M-reorthogonalization against Lanczos basis Q."""
-    out = r[:]
-    for _ in range(2):
-        for q in Q:
-            h = _m_inner(M, q, out)
-            if h != 0.0:
-                out = [out[i] - h * q[i] for i in range(len(out))]
-    return out
-
-
-def step8_read_lanczos(K_aa: Matrix, M_aa: Matrix, eigrl: EigrlCard) -> ReadResult:
+def step8_read_eigensolver(K_aa: np.ndarray, M_aa: np.ndarray, eigrl: EigrlCard) -> ReadResult:
     """
-    STEP 8 (READ / REIGL — Shift-and-Invert Lanczos with DCMP, FBS & Sturm Check):
-    Solves (K_aa - lambda M_aa) phi_a = 0:
+    STEP 8 (READ / REIGL — SciPy Shift-and-Invert Lanczos & Sturm Sequence Check):
+    Solves (K_aa - lambda M_aa) phi_a = 0 using SciPy's built-in eigensolvers:
       1. Choose negative shift sigma < 0 so K_sigma = K_aa - sigma M_aa is nonsingular
-         even with rigid-body modes (lambda = 0).
-      2. Factor K_sigma = P^T L D L^T P via Bunch-Kaufman (DCMP) & record Sturm count.
-      3. Run Shift-and-Invert Lanczos with M-inner product, FBS, two-pass full
-         M-reorthogonalization, and invariant-subspace restart (captures all 6
-         degenerate rigid-body modes and any repeated elastic frequencies).
-      4. Solve tridiagonal T_m S = S Theta via Implicit QL with Wilkinson shifts.
-      5. Back-transform lambda_i = sigma + 1 / theta_i, phi_i = Q_m s_i.
-      6. Perform Sturm sequence verification at an upper shift sigma_high to
-         prove zero modes were missed.
+         even with rigid-body modes (lambda = 0), and run DCMP + Sturm sequence check
+         via `scipy.linalg.ldl`.
+      2. Extract eigenpairs:
+         - When a partial subset is requested (k < na): uses ARPACK Shift-and-Invert
+           Lanczos `scipy.sparse.linalg.eigsh(K_aa, k=k, M=M_aa, sigma=sigma, which='LM')`
+           (directly matching NASTRAN's EIGRL Lanczos solver).
+         - When the full spectrum is requested (k >= na or nd is None, where ARPACK
+           requires k < na): uses LAPACK's generalized symmetric eigensolver
+           `scipy.linalg.eigh(K_aa, M_aa)` (matching NASTRAN's EIGR Householder/Givens).
+      3. Apply Rayleigh quotient refinement lambda_i = (phi^T K phi)/(phi^T M phi)
+         and verify completeness via an upper Sturm sequence check at sigma_high.
     """
-    na = len(K_aa)
+    na = K_aa.shape[0]
     if na == 0:
-        return ReadResult([], [], [], 0.0, 0, 0, 0.0, [])
+        empty = np.zeros(0, dtype=float)
+        return ReadResult(empty, np.zeros((0, 0)), np.zeros(0, dtype=int), "NONE", 0.0, 0, 0, 0.0, empty)
 
-    # Estimate scale for negative shift sigma < 0 (handles rigid-body modes lambda = 0)
-    tr_k = sum(abs(K_aa[i][i]) for i in range(na))
-    tr_m = sum(abs(M_aa[i][i]) for i in range(na))
+    tr_k = float(np.trace(np.abs(K_aa)))
+    tr_m = float(np.trace(np.abs(M_aa)))
     if tr_m <= 1e-30:
         raise ValueError("Mass matrix M_aa has zero trace — no dynamic modes exist.")
     scale_lam = tr_k / tr_m if tr_k > 0.0 else 1.0
     sigma = -max(10.0, 1e-3 * scale_lam)
 
-    # 8.2 DCMP: Factor K_sigma = K_aa - sigma * M_aa via Bunch-Kaufman
-    K_sigma = symmetrize(mat_add(K_aa, M_aa, scale_b=-sigma))
-    fac_sigma = dcmp_bunch_kaufman(K_sigma)
-    sturm_low = fac_sigma.neg_count  # Should be 0 for positive semi-definite K_aa, sigma < 0
+    # 8.2 & 8.3 Lower Sturm sequence check via Bunch-Kaufman LDL^T (DCMP)
+    sturm_low = sturm_count_ldl(K_aa, M_aa, sigma)
 
-    # 8.4 Shift-and-Invert Lanczos recurrence with invariant-subspace restart
-    rng = random.Random(103)  # Deterministic seed for reproducibility
-
-    def find_fresh_m_unit_vector(basis: List[Vector]) -> Optional[Vector]:
-        # Try random vectors then canonical unit vectors to span any orthogonal complement
-        candidates: List[Vector] = [
-            [rng.uniform(-1.0, 1.0) for _ in range(na)] for _ in range(6)
-        ]
-        for idx in range(na):
-            e_vec = [0.0] * na
-            e_vec[idx] = 1.0
-            candidates.append(e_vec)
-        for cand in candidates:
-            # Project into range of A_sigma = K_sigma^{-1} M_aa to avoid ker(M_aa)
-            v = fbs_bunch_kaufman_vec(fac_sigma, matvec(M_aa, cand))
-            v = _m_reorthogonalize(M_aa, basis, v)
-            mv_norm_sq = _m_inner(M_aa, v, v)
-            if mv_norm_sq > 1e-24:
-                inv_n = 1.0 / math.sqrt(mv_norm_sq)
-                return [c * inv_n for c in v]
-        return None
-
-    Q: List[Vector] = []
-    alphas: Vector = []
-    betas: Vector = []
-
-    q1 = find_fresh_m_unit_vector(Q)
-    if q1 is None:
-        return ReadResult([], [], [], sigma, sturm_low, 0, sigma, [])
-    Q.append(q1)
-
-    beta_prev = 0.0
-    for j in range(na):
-        qj = Q[j]
-        # Operator application via FBS: w = (K_aa - sigma M_aa)^{-1} (M_aa q_j)
-        rhs = matvec(M_aa, qj)
-        w = fbs_bunch_kaufman_vec(fac_sigma, rhs)
-        alpha_j = _m_inner(M_aa, qj, w)
-        alphas.append(alpha_j)
-
-        if j == na - 1:
-            break
-
-        # Three-term Lanczos recurrence
-        if j == 0 or beta_prev == 0.0:
-            r = [w[i] - alpha_j * qj[i] for i in range(na)]
-        else:
-            q_prev = Q[j - 1]
-            r = [w[i] - alpha_j * qj[i] - beta_prev * q_prev[i] for i in range(na)]
-
-        # Full two-pass M-reorthogonalization (prevents ghost eigenvalues)
-        r = _m_reorthogonalize(M_aa, Q, r)
-        r_m_sq = _m_inner(M_aa, r, r)
-        beta_j = math.sqrt(max(0.0, r_m_sq))
-
-        if beta_j < 1e-13:
-            # Invariant subspace breakdown (e.g., 6-fold degenerate rigid-body modes):
-            # Decouple tridiagonal block (beta_j = 0) and restart in M-orthogonal complement
-            q_next = find_fresh_m_unit_vector(Q)
-            if q_next is None:
-                # Entire M-active subspace (rank(M_aa)) has been spanned!
-                break
-            betas.append(0.0)
-            Q.append(q_next)
-            beta_prev = 0.0
-        else:
-            betas.append(beta_j)
-            Q.append([c / beta_j for c in r])
-            beta_prev = beta_j
-
-    m_dim = len(alphas)
-
-    # 8.5 Solve m_dim x m_dim symmetric tridiagonal eigenproblem via Implicit QL
-    thetas, S_mat = tridiag_implicit_ql(alphas, betas)
-
-    # Back-transform Ritz values & Ritz vectors; filter out zero-mass infinite roots (theta ~ 0)
-    raw_pairs: List[Tuple[float, int, Vector]] = []
-    # Extraction order in shift-and-invert Lanczos follows largest |theta| first
-    theta_rank = {
-        idx: rank + 1
-        for rank, idx in enumerate(sorted(range(m_dim), key=lambda k: abs(thetas[k]), reverse=True))
-    }
-    for k in range(m_dim):
-        th = thetas[k]
-        if abs(th) < 1e-14:
-            continue  # Infinite eigenvalue corresponding to massless DOF
-        # Recover Ritz eigenvector phi_k = Q_m * s_k
-        phi_k = [sum(Q[col][row] * S_mat[col][k] for col in range(m_dim)) for row in range(na)]
-        # Rayleigh quotient refinement eliminates catastrophic cancellation in (sigma + 1/theta)
-        # for rigid-body modes (lambda = 0) and guarantees exact K_hh = Lambda * M_hh consistency
-        m_val = _m_inner(M_aa, phi_k, phi_k)
-        lam = dot(phi_k, matvec(K_aa, phi_k)) / m_val if m_val > 1e-30 else (sigma + 1.0 / th)
-        raw_pairs.append((lam, theta_rank[k], phi_k))
-
-    # Sort ascending by eigenvalue lambda
-    raw_pairs.sort(key=lambda item: item[0])
-
-    # Apply EIGRL frequency window [V1, V2] and desired mode count ND
-    filtered: List[Tuple[float, int, Vector]] = []
-    for lam, ext_ord, phi in raw_pairs:
-        freq_hz = math.sqrt(max(0.0, lam)) / (2.0 * math.pi)
-        if eigrl.v1 is not None and freq_hz < eigrl.v1 - 1e-9:
-            continue
-        if eigrl.v2 is not None and freq_hz > eigrl.v2 + 1e-9:
-            continue
-        filtered.append((lam, ext_ord, phi))
-    if eigrl.nd is not None:
-        filtered = filtered[: eigrl.nd]
-
-    # 8.3 Upper Sturm Sequence Verification at sigma_high > lambda_max
-    if filtered:
-        lam_max = max(item[0] for item in filtered)
-        sigma_high = max(lam_max * 1.02 + 1.0, 1.0)
+    # 8.4 & 8.5 Eigenvalue extraction via SciPy ARPACK Lanczos (eigsh) or LAPACK (eigh)
+    use_lanczos = eigrl.nd is not None and 0 < eigrl.nd < na and eigrl.v1 is None and eigrl.v2 is None
+    if use_lanczos:
+        # ARPACK Shift-and-Invert Lanczos (NASTRAN EIGRL)
+        K_sp = sp.csc_matrix(K_aa)
+        M_sp = sp.csc_matrix(M_aa)
+        v0 = np.random.default_rng(103).standard_normal(na)
+        raw_lams, raw_vecs = spla.eigsh(K_sp, k=eigrl.nd, M=M_sp, sigma=sigma, which="LM", v0=v0)
+        solver_used = "scipy.sparse.linalg.eigsh (ARPACK Shift-Invert Lanczos)"
     else:
-        sigma_high = 1.0
-    K_sigma_hi = symmetrize(mat_add(K_aa, M_aa, scale_b=-sigma_high))
-    fac_hi = dcmp_bunch_kaufman(K_sigma_hi)
-    sturm_high = fac_hi.neg_count
+        # Full-spectrum generalized symmetric eigensolver (NASTRAN EIGR Householder/Givens)
+        raw_lams, raw_vecs = la.eigh(K_aa, M_aa)
+        solver_used = "scipy.linalg.eigh (LAPACK Generalized Symmetric)"
 
-    # Compute explicit backward-error eigenpair residuals ||K phi - lam M phi|| / ((||K||_F + |lam| ||M||_F) ||phi||)
-    k_frob = math.sqrt(sum(K_aa[i][j] ** 2 for i in range(na) for j in range(na)))
-    m_frob = math.sqrt(sum(M_aa[i][j] ** 2 for i in range(na) for j in range(na)))
-    lambdas = [item[0] for item in filtered]
-    ext_orders = [item[1] for item in filtered]
-    n_modes = len(filtered)
-    phi_a = zeros(na, n_modes)
-    residuals: Vector = []
-    for col, (lam, _, phi) in enumerate(filtered):
-        for r in range(na):
-            phi_a[r][col] = phi[r]
-        kphi = matvec(K_aa, phi)
-        mphi = matvec(M_aa, phi)
-        res_vec = [kphi[i] - lam * mphi[i] for i in range(na)]
-        denom = (k_frob + abs(lam) * m_frob) * norm2(phi)
-        residuals.append(norm2(res_vec) / max(denom, 1e-30))
+    # Rayleigh quotient refinement guarantees exact consistency with K_hh = Lambda * M_hh
+    m_norms = np.diag(raw_vecs.T @ M_aa @ raw_vecs)
+    k_norms = np.diag(raw_vecs.T @ K_aa @ raw_vecs)
+    refined_lams = np.where(m_norms > 1e-30, k_norms / m_norms, raw_lams)
+
+    # Extraction order in shift-and-invert follows largest |1 / (lambda - sigma)| first
+    theta_mag = 1.0 / np.maximum(np.abs(refined_lams - sigma), 1e-30)
+    ext_rank_map = np.empty(len(refined_lams), dtype=int)
+    ext_rank_map[np.argsort(-theta_mag)] = np.arange(1, len(refined_lams) + 1)
+
+    # Sort ascending by eigenvalue
+    order = np.argsort(refined_lams)
+    lambdas = refined_lams[order]
+    phi_a = raw_vecs[:, order]
+    ext_orders = ext_rank_map[order]
+
+    # Filter by EIGRL frequency window [V1, V2] and desired mode count ND
+    freqs_hz = np.sqrt(np.maximum(0.0, lambdas)) / (2.0 * np.pi)
+    mask = np.ones(len(lambdas), dtype=bool)
+    if eigrl.v1 is not None:
+        mask &= freqs_hz >= eigrl.v1 - 1e-9
+    if eigrl.v2 is not None:
+        mask &= freqs_hz <= eigrl.v2 + 1e-9
+    lambdas = lambdas[mask]
+    phi_a = phi_a[:, mask]
+    ext_orders = ext_orders[mask]
+
+    if eigrl.nd is not None:
+        lambdas = lambdas[: eigrl.nd]
+        phi_a = phi_a[:, : eigrl.nd]
+        ext_orders = ext_orders[: eigrl.nd]
+
+    # Upper Sturm sequence verification via Bunch-Kaufman LDL^T
+    sigma_high = max(float(np.max(lambdas)) * 1.02 + 1.0, 1.0) if len(lambdas) > 0 else 1.0
+    sturm_high = sturm_count_ldl(K_aa, M_aa, sigma_high)
+
+    # Backward-error eigenpair residuals: ||K phi - lam M phi||_2 / ((||K||_F + |lam| ||M||_F) ||phi||_2)
+    k_frob = float(la.norm(K_aa, "fro"))
+    m_frob = float(la.norm(M_aa, "fro"))
+    res_mat = K_aa @ phi_a - (M_aa @ phi_a) * lambdas[np.newaxis, :]
+    phi_norms = np.linalg.norm(phi_a, axis=0)
+    denom = np.maximum((k_frob + np.abs(lambdas) * m_frob) * phi_norms, 1e-30)
+    residuals = np.linalg.norm(res_mat, axis=0) / denom
 
     return ReadResult(
         eigenvalues=lambdas,
         phi_a=phi_a,
         extraction_order=ext_orders,
+        solver_used=solver_used,
         shift_used=sigma,
         sturm_low_count=sturm_low,
         sturm_high_count=sturm_high,
@@ -1375,18 +861,18 @@ def step8_read_lanczos(K_aa: Matrix, M_aa: Matrix, eigrl: EigrlCard) -> ReadResu
 
 @dataclass
 class ModalProperties:
-    phi_a_norm: Matrix
-    M_hh: Matrix
-    K_hh: Matrix
-    gen_mass: Vector
-    gen_stiff: Vector
-    radians: Vector
-    cycles_hz: Vector
+    phi_a_norm: np.ndarray
+    M_hh: np.ndarray
+    K_hh: np.ndarray
+    gen_mass: np.ndarray
+    gen_stiff: np.ndarray
+    radians: np.ndarray
+    cycles_hz: np.ndarray
     max_m_ortho_err: float
 
 
 def step9_normalize_and_generalized_props(
-    K_aa: Matrix, M_aa: Matrix, read_res: ReadResult, norm_method: str = "MASS"
+    K_aa: np.ndarray, M_aa: np.ndarray, read_res: ReadResult, norm_method: str = "MASS"
 ) -> ModalProperties:
     """
     STEP 9 (READ / MODERS):
@@ -1394,41 +880,38 @@ def step9_normalize_and_generalized_props(
     M_hh = Phi_a^T M_aa Phi_a and stiffness K_hh = Phi_a^T K_aa Phi_a, and check
     M-orthogonality across all modes.
     """
-    na = len(K_aa)
-    n_modes = len(read_res.eigenvalues)
-    phi_norm = zeros(na, n_modes)
+    phi_norm = read_res.phi_a.copy()
+    n_modes = phi_norm.shape[1]
 
     for j in range(n_modes):
-        vec = [read_res.phi_a[r][j] for r in range(na)]
-        # Make largest-magnitude entry positive for deterministic sign convention
-        dom_idx = max(range(na), key=lambda r: abs(vec[r]))
-        if vec[dom_idx] < 0.0:
-            vec = [-c for c in vec]
+        vec = phi_norm[:, j]
+        # Deterministic sign convention: make largest-magnitude component positive
+        if vec[int(np.argmax(np.abs(vec)))] < 0.0:
+            vec = -vec
         if norm_method.upper() == "MASS":
-            gm = _m_inner(M_aa, vec, vec)
-            scale = 1.0 / math.sqrt(gm) if gm > 0.0 else 1.0
+            gm = float(vec @ M_aa @ vec)
+            vec = vec / np.sqrt(gm) if gm > 0.0 else vec
         elif norm_method.upper() == "MAX":
-            mx = max(abs(c) for c in vec)
-            scale = 1.0 / mx if mx > 0.0 else 1.0
+            mx = float(np.max(np.abs(vec)))
+            vec = vec / mx if mx > 0.0 else vec
         else:
             raise ValueError(f"Unsupported EIGRL NORM method: {norm_method}")
-        for r in range(na):
-            phi_norm[r][j] = vec[r] * scale
+        phi_norm[:, j] = vec
 
-    phi_t = transpose(phi_norm)
-    M_hh = symmetrize(matmul(phi_t, matmul(M_aa, phi_norm)))
-    K_hh = symmetrize(matmul(phi_t, matmul(K_aa, phi_norm)))
+    M_hh = symmetrize(phi_norm.T @ M_aa @ phi_norm)
+    K_hh = symmetrize(phi_norm.T @ K_aa @ phi_norm)
 
-    gen_mass = [M_hh[i][i] for i in range(n_modes)]
-    gen_stiff = [K_hh[i][i] for i in range(n_modes)]
-    radians = [math.sqrt(max(0.0, lam)) for lam in read_res.eigenvalues]
-    cycles_hz = [w / (2.0 * math.pi) for w in radians]
+    gen_mass = np.diag(M_hh)
+    gen_stiff = np.diag(K_hh)
+    radians = np.sqrt(np.maximum(0.0, read_res.eigenvalues))
+    cycles_hz = radians / (2.0 * np.pi)
 
-    max_ortho_err = 0.0
-    for i in range(n_modes):
-        for j in range(i + 1, n_modes):
-            denom = math.sqrt(max(gen_mass[i] * gen_mass[j], 1e-30))
-            max_ortho_err = max(max_ortho_err, abs(M_hh[i][j]) / denom)
+    if n_modes > 1:
+        scale_mat = np.sqrt(np.maximum(np.outer(gen_mass, gen_mass), 1e-30))
+        off_diag = np.abs(M_hh - np.diag(gen_mass)) / scale_mat
+        max_ortho_err = float(np.max(off_diag))
+    else:
+        max_ortho_err = 0.0
 
     return ModalProperties(
         phi_a_norm=phi_norm,
@@ -1449,11 +932,11 @@ def step9_normalize_and_generalized_props(
 
 @dataclass
 class SDR1Data:
-    phi_o: Matrix
-    phi_f: Matrix
-    phi_n: Matrix
-    phi_m: Matrix
-    phi_g: Matrix
+    phi_o: np.ndarray
+    phi_f: np.ndarray
+    phi_n: np.ndarray
+    phi_m: np.ndarray
+    phi_g: np.ndarray
 
 
 def step10_sdr1_back_expand(
@@ -1466,30 +949,25 @@ def step10_sdr1_back_expand(
       f -> n: Phi_s = 0,         merge (Phi_f, Phi_s) -> Phi_n
       n -> g: Phi_m = G_m Phi_n, merge (Phi_n, Phi_m) -> Phi_g
     """
-    n_modes = len(modal.gen_mass)
+    n_modes = modal.phi_a_norm.shape[1]
 
     # 10.1 Guyan back-expansion: a -> f
-    nf = len(sce.f_in_n)
-    phi_o = matmul(smp.G_o, modal.phi_a_norm) if smp.o_in_f else zeros(0, n_modes)
-    phi_f = zeros(nf, n_modes)
-    for loc_i, f_idx in enumerate(smp.a_in_f):
-        phi_f[f_idx] = modal.phi_a_norm[loc_i][:]
-    for loc_i, f_idx in enumerate(smp.o_in_f):
-        phi_f[f_idx] = phi_o[loc_i][:]
+    phi_o = smp.G_o @ modal.phi_a_norm if len(smp.o_in_f) > 0 else np.zeros((0, n_modes))
+    phi_f = np.zeros((len(sce.f_in_n), n_modes), dtype=float)
+    phi_f[smp.a_in_f, :] = modal.phi_a_norm
+    if len(smp.o_in_f) > 0:
+        phi_f[smp.o_in_f, :] = phi_o
 
     # 10.2 SPC re-insertion: f -> n (Phi_s = 0)
-    nn = len(uset.n_set)
-    phi_n = zeros(nn, n_modes)
-    for loc_i, n_idx in enumerate(sce.f_in_n):
-        phi_n[n_idx] = phi_f[loc_i][:]
+    phi_n = np.zeros((len(uset.n_set), n_modes), dtype=float)
+    phi_n[sce.f_in_n, :] = phi_f
 
     # 10.3 MPC back-expansion: n -> g
-    phi_m = matmul(mce.G_m, phi_n) if uset.m_set else zeros(0, n_modes)
-    phi_g = zeros(uset.ng, n_modes)
-    for loc_i, g_idx in enumerate(uset.n_set):
-        phi_g[g_idx] = phi_n[loc_i][:]
-    for loc_i, g_idx in enumerate(uset.m_set):
-        phi_g[g_idx] = phi_m[loc_i][:]
+    phi_m = mce.G_m @ phi_n if len(uset.m_set) > 0 else np.zeros((0, n_modes))
+    phi_g = np.zeros((uset.ng, n_modes), dtype=float)
+    phi_g[uset.n_set, :] = phi_n
+    if len(uset.m_set) > 0:
+        phi_g[uset.m_set, :] = phi_m
 
     return SDR1Data(phi_o=phi_o, phi_f=phi_f, phi_n=phi_n, phi_m=phi_m, phi_g=phi_g)
 
@@ -1501,16 +979,16 @@ def step10_sdr1_back_expand(
 
 @dataclass
 class SDR2Data:
-    Q_g: Matrix                          # ng x n_modes modal SPC reaction forces
-    element_forces: Dict[int, Matrix]    # eid -> 12 x n_modes local CBAR forces
-    participation: Matrix                # n_modes x 6 modal participation factors
-    effective_mass: Matrix               # n_modes x 6 modal effective mass
+    Q_g: np.ndarray                      # ng x n_modes modal SPC reaction forces
+    element_forces: Dict[int, np.ndarray]  # eid -> 12 x n_modes local CBAR forces
+    participation: np.ndarray            # n_modes x 6 modal participation factors
+    effective_mass: np.ndarray           # n_modes x 6 modal effective mass
 
 
 def step11_sdr2_forces_and_meffmass(
     uset: USetTable,
     elements: List[ElementRecord],
-    M_gg: Matrix,
+    M_gg: np.ndarray,
     gpwg: GPWGResult,
     sce: SCEData,
     read_res: ReadResult,
@@ -1526,36 +1004,24 @@ def step11_sdr2_forces_and_meffmass(
     n_modes = len(read_res.eigenvalues)
 
     # 11.1 Modal SPC reaction forces (OQG1)
-    Q_g = zeros(uset.ng, n_modes)
-    if sce.s_in_n and n_modes > 0:
-        Ksf_Phif = matmul(sce.K_sf, sdr1.phi_f)
-        Msf_Phif = matmul(sce.M_sf, sdr1.phi_f)
-        for s_loc, g_idx in enumerate(sce.s_global):
-            for mode in range(n_modes):
-                lam = read_res.eigenvalues[mode]
-                Q_g[g_idx][mode] = Ksf_Phif[s_loc][mode] - lam * Msf_Phif[s_loc][mode]
+    Q_g = np.zeros((uset.ng, n_modes), dtype=float)
+    if len(sce.s_in_n) > 0 and n_modes > 0:
+        Q_s = sce.K_sf @ sdr1.phi_f - (sce.M_sf @ sdr1.phi_f) * read_res.eigenvalues[np.newaxis, :]
+        Q_g[sce.s_global, :] = Q_s
 
     # 11.2 Element modal forces (OEF1) for CBAR elements
-    elem_forces: Dict[int, Matrix] = {}
+    elem_forces: Dict[int, np.ndarray] = {}
     for rec in elements:
         if rec.etype != "CBAR":
             continue
-        u_g = [[sdr1.phi_g[g_idx][m] for m in range(n_modes)] for g_idx in rec.dof_indices]
-        u_loc = matmul(rec.T_e, u_g)
-        f_loc = matmul(rec.k_local, u_loc)
-        elem_forces[rec.eid] = f_loc
+        u_loc = rec.T_e @ sdr1.phi_g[rec.dof_indices, :]
+        elem_forces[rec.eid] = rec.k_local @ u_loc
 
     # 11.3 Modal participation factors & modal effective mass (MEFFMASS)
-    # Gamma = M_hh^{-1} Phi_g^T M_gg D_g
-    phi_t_M_D = matmul(transpose(sdr1.phi_g), matmul(M_gg, gpwg.D_g))
-    participation = zeros(n_modes, 6)
-    effective_mass = zeros(n_modes, 6)
-    for i in range(n_modes):
-        mi = modal.gen_mass[i]
-        for d in range(6):
-            l_id = phi_t_M_D[i][d]
-            participation[i][d] = l_id / mi if mi > 0.0 else 0.0
-            effective_mass[i][d] = (l_id * l_id) / mi if mi > 0.0 else 0.0
+    L_mat = sdr1.phi_g.T @ M_gg @ gpwg.D_g
+    gm_col = modal.gen_mass[:, np.newaxis]
+    participation = np.where(gm_col > 0.0, L_mat / gm_col, 0.0)
+    effective_mass = np.where(gm_col > 0.0, (L_mat**2) / gm_col, 0.0)
 
     return SDR2Data(
         Q_g=Q_g,
@@ -1574,8 +1040,8 @@ class Sol103Result:
     model: NastranModel
     uset: USetTable
     elements: List[ElementRecord]
-    K_gg: Matrix
-    M_gg: Matrix
+    K_gg: np.ndarray
+    M_gg: np.ndarray
     gpwg: GPWGResult
     mce: MCEData
     sce: SCEData
@@ -1599,35 +1065,37 @@ def step12_format_f06_output(res: Sol103Result, print_all_modes: bool = True) ->
       - MODAL EFFECTIVE MASS (MEFFMASS)
     """
     lines: List[str] = []
-    bar = "=" * 96
+    bar = "=" * 98
     lines.append(bar)
     lines.append(f"  NASTRAN SOL 103 (NORMAL MODES) — {res.model.title}")
     lines.append(bar)
 
-    # Pipeline DOF set summary
     lines.append(
         f"  DOF Set Sizes:  g={res.uset.ng}  ->  (m={len(res.uset.m_set)}) n={len(res.uset.n_set)}"
         f"  ->  (s={len(res.sce.s_in_n)}) f={len(res.sce.f_in_n)}"
         f"  ->  (o={len(res.smp.o_in_f)}) a={len(res.smp.a_in_f)}"
         f"  ->  (r={len(res.rbmg.r_in_a)}) l={len(res.rbmg.l_in_a)}"
     )
+    max_res = float(np.max(res.read.residuals)) if len(res.read.residuals) > 0 else 0.0
     lines.append(
-        f"  Lanczos Shift:  sigma = {res.read.shift_used:.4e}   |   "
-        f"Sturm Count: nu(sigma)={res.read.sturm_low_count}, "
-        f"nu({res.read.sturm_high_shift:.3e})={res.read.sturm_high_count}   |   "
-        f"Max M-Ortho Err: {res.modal.max_m_ortho_err:.2e}   |   "
-        f"Max Residual: {max(res.read.residuals, default=0.0):.2e}"
+        f"  Step 8 Solver:  {res.read.solver_used}"
+    )
+    lines.append(
+        f"  Shift & Sturm:  sigma = {res.read.shift_used:.4e}   |   "
+        f"nu(sigma)={res.read.sturm_low_count}, nu({res.read.sturm_high_shift:.3e})={res.read.sturm_high_count}   |   "
+        f"Max M-Ortho Err: {res.modal.max_m_ortho_err:.2e}   |   Max Residual: {max_res:.2e}"
     )
 
     # GPWG Summary
     lines.append("\n                   O U T P U T   F R O M   G R I D   P O I N T   W E I G H T   G E N E R A T O R")
-    lines.append(f"  Reference Point (GRDPNT={res.model.grdpnt}): {res.gpwg.ref_point}")
-    lines.append(f"  Total Mass: {res.gpwg.total_mass:.6f} kg   |   Center of Gravity (CG): "
-                 f"({res.gpwg.cg[0]:.6f}, {res.gpwg.cg[1]:.6f}, {res.gpwg.cg[2]:.6f}) m")
+    ref = tuple(res.gpwg.ref_point.tolist())
+    cg = tuple(res.gpwg.cg.tolist())
     pi = res.gpwg.principal_inertias
+    lines.append(f"  Reference Point (GRDPNT={res.model.grdpnt}): {ref}")
+    lines.append(f"  Total Mass: {res.gpwg.total_mass:.6f} kg   |   Center of Gravity (CG): "
+                 f"({cg[0]:.6f}, {cg[1]:.6f}, {cg[2]:.6f}) m")
     lines.append(f"  Principal Inertias about CG: ({pi[0]:.6f}, {pi[1]:.6f}, {pi[2]:.6f}) kg*m^2")
 
-    # RBMG Rigid-Body Check (if SUPORT active)
     if res.rbmg.active:
         lines.append(f"\n  [Step 7: RBMG1-RBMG4 SUPORT Check]  max |X| / |K_rr| = {res.rbmg.max_epsilon:.3e}  (PASS: < 1e-10)")
 
@@ -1641,9 +1109,9 @@ def step12_format_f06_output(res: Sol103Result, print_all_modes: bool = True) ->
     )
     lines.append("  " + "-" * 112)
     for i, lam in enumerate(res.read.eigenvalues):
-        lam_disp = 0.0 if abs(lam) < 1e-10 else lam
+        lam_disp = 0.0 if abs(lam) < 1e-10 else float(lam)
         lines.append(
-            f"  {i + 1:4d}      {res.read.extraction_order[i]:4d}     "
+            f"  {i + 1:4d}      {int(res.read.extraction_order[i]):4d}     "
             f"{lam_disp:16.6E}    {res.modal.radians[i]:16.6E}    {res.modal.cycles_hz[i]:16.6E}    "
             f"{res.modal.gen_mass[i]:16.6E}    {res.modal.gen_stiff[i]:16.6E}"
         )
@@ -1652,19 +1120,15 @@ def step12_format_f06_output(res: Sol103Result, print_all_modes: bool = True) ->
     if print_all_modes:
         lines.append("\n                                   R E A L   E I G E N V E C T O R S   (OUGV1)")
         for i in range(len(res.read.eigenvalues)):
-            f_hz = res.modal.cycles_hz[i]
+            f_hz = float(res.modal.cycles_hz[i])
             lines.append(f"\n  MODE NO. {i + 1:2d}   (CYCLES = {f_hz:12.6f} Hz,  EIGENVALUE = {res.read.eigenvalues[i]:14.6E})")
             lines.append("    POINT ID.  TYPE          T1            T2            T3            R1            R2            R3")
             for grid in res.model.grids:
-                vals = [res.sdr1.phi_g[res.uset.dof_index[(grid.gid, c)]][i] for c in range(1, 7)]
-                vals = [0.0 if abs(v) < 1e-12 else v for v in vals]
-                lines.append(
-                    f"    {grid.gid:8d}    G  "
-                    + "".join(f"{v:14.6E}" for v in vals)
-                )
+                dofs = [res.uset.dof_index[(grid.gid, c)] for c in range(1, 7)]
+                vals = np.where(np.abs(res.sdr1.phi_g[dofs, i]) < 1e-12, 0.0, res.sdr1.phi_g[dofs, i])
+                lines.append(f"    {grid.gid:8d}    G  " + "".join(f"{v:14.6E}" for v in vals))
 
-    # MEFFMASS Summary (sum of modal effective mass across extracted modes)
-    meff_sum = [sum(res.sdr2.effective_mass[i][d] for i in range(len(res.read.eigenvalues))) for d in range(6)]
+    meff_sum = np.sum(res.sdr2.effective_mass, axis=0)
     lines.append("\n  [Step 11: MEFFMASS Total Captured]  "
                  + "  ".join(f"{DOF_LABELS[d]}={meff_sum[d]:.4f}" for d in range(6)))
     return "\n".join(lines)
@@ -1697,8 +1161,8 @@ def run_sol103(model: NastranModel) -> Sol103Result:
     # STEP 7: Rigid-Body / Support Processing (RBMG1-RBMG4)
     rbmg = step7_rigid_body_support(uset, smp)
 
-    # STEP 8: Real Eigenvalue Extraction — Shift-and-Invert Lanczos (READ / REIGL)
-    read_res = step8_read_lanczos(smp.K_aa, smp.M_aa, model.eigrl)
+    # STEP 8: Real Eigenvalue Extraction — SciPy Lanczos (eigsh) / eigh + Sturm Check (READ)
+    read_res = step8_read_eigensolver(smp.K_aa, smp.M_aa, model.eigrl)
 
     # STEP 9: Eigenvector Normalization & Generalized Properties (READ / MODERS)
     modal = step9_normalize_and_generalized_props(smp.K_aa, smp.M_aa, read_res, model.eigrl.norm)
@@ -1737,9 +1201,9 @@ def build_beam_properties() -> Tuple[float, Mat1, PBar]:
     mat = Mat1(mid=1, E=2.1e11, nu=0.30, rho=0.0)
     b, h = 0.04, 0.02
     A = b * h
-    Iz = h * (b ** 3) / 12.0   # Bending in xy-plane (stiffer)
-    Iy = b * (h ** 3) / 12.0   # Bending in xz-plane (softer)
-    J = 0.229 * b * (h ** 3)   # Saint-Venant rectangular torsion constant (b/h = 2)
+    Iz = h * (b**3) / 12.0   # Bending in xy-plane (stiffer)
+    Iy = b * (h**3) / 12.0   # Bending in xz-plane (softer)
+    J = 0.229 * b * (h**3)   # Saint-Venant rectangular torsion constant (b/h = 2)
     pbar = PBar(pid=1, mid=1, A=A, Iz=Iz, Iy=Iy, J=J)
     return L, mat, pbar
 
@@ -1748,8 +1212,10 @@ def verify_case_1_free_free() -> None:
     """
     CASE 1 (Primary): Free-Free 3D Beam Element (CBAR) with Equal End Masses &
     Rotary Inertia (CONM2 on each end) + SUPORT rigid-body check.
-    Verifies all 12 modes (6 rigid-body + 6 elastic) against exact closed-form
-    analytical solutions.
+    Verifies:
+      - Full 12-mode spectrum (6 rigid-body + 6 elastic) via scipy.linalg.eigh
+      - Partial 11-mode extraction via scipy.sparse.linalg.eigsh (ARPACK Shift-Invert Lanczos)
+      - Exact agreement with closed-form analytical natural frequencies & mode shapes
     """
     L, mat, pbar = build_beam_properties()
     m = 5.0
@@ -1772,8 +1238,7 @@ def verify_case_1_free_free() -> None:
     res = run_sol103(model)
     print(step12_format_f06_output(res, print_all_modes=True))
 
-    # Closed-form analytical natural frequencies (Hz)
-    two_pi = 2.0 * math.pi
+    two_pi = 2.0 * np.pi
     analytical = [
         ("Rigid-Body Mode 1", 0.0),
         ("Rigid-Body Mode 2", 0.0),
@@ -1781,12 +1246,12 @@ def verify_case_1_free_free() -> None:
         ("Rigid-Body Mode 4", 0.0),
         ("Rigid-Body Mode 5", 0.0),
         ("Rigid-Body Mode 6", 0.0),
-        ("Torsion (Rx)", math.sqrt(2.0 * mat.G * pbar.J / (Ixx * L)) / two_pi),
-        ("Sym. Bending (xz)", math.sqrt(2.0 * mat.E * pbar.Iy / (Iyy * L)) / two_pi),
-        ("Antisym. S-Bending (xz)", math.sqrt(24.0 * mat.E * pbar.Iy / (m * L ** 3) + 6.0 * mat.E * pbar.Iy / (Iyy * L)) / two_pi),
-        ("Sym. Bending (xy)", math.sqrt(2.0 * mat.E * pbar.Iz / (Izz * L)) / two_pi),
-        ("Antisym. S-Bending (xy)", math.sqrt(24.0 * mat.E * pbar.Iz / (m * L ** 3) + 6.0 * mat.E * pbar.Iz / (Izz * L)) / two_pi),
-        ("Axial Stretch (Tx)", math.sqrt(2.0 * mat.E * pbar.A / (m * L)) / two_pi),
+        ("Torsion (Rx)", float(np.sqrt(2.0 * mat.G * pbar.J / (Ixx * L)) / two_pi)),
+        ("Sym. Bending (xz)", float(np.sqrt(2.0 * mat.E * pbar.Iy / (Iyy * L)) / two_pi)),
+        ("Antisym. S-Bending (xz)", float(np.sqrt(24.0 * mat.E * pbar.Iy / (m * L**3) + 6.0 * mat.E * pbar.Iy / (Iyy * L)) / two_pi)),
+        ("Sym. Bending (xy)", float(np.sqrt(2.0 * mat.E * pbar.Iz / (Izz * L)) / two_pi)),
+        ("Antisym. S-Bending (xy)", float(np.sqrt(24.0 * mat.E * pbar.Iz / (m * L**3) + 6.0 * mat.E * pbar.Iz / (Izz * L)) / two_pi)),
+        ("Axial Stretch (Tx)", float(np.sqrt(2.0 * mat.E * pbar.A / (m * L)) / two_pi)),
     ]
     analytical.sort(key=lambda item: item[1])
 
@@ -1799,18 +1264,40 @@ def verify_case_1_free_free() -> None:
     assert res.modal.max_m_ortho_err < 1e-12
 
     for i, (desc, f_ana) in enumerate(analytical):
-        f_num = res.modal.cycles_hz[i]
+        f_num = float(res.modal.cycles_hz[i])
         err = abs(f_num - f_ana) if f_ana == 0.0 else abs(f_num - f_ana) / f_ana
         print(f"  {i + 1:<5d} {desc:<26s} {f_num:15.8f} {f_ana:16.8f} {err:14.3e}")
         assert err < 1e-9, f"Case 1 Mode {i + 1} ({desc}) error {err} exceeded tolerance!"
 
-    # Verify analytical mode-shape ratios for the elastic modes:
-    # Antisymmetric S-bending in xy (Mode 11, index 10): u_y1 = -u_y2, theta_z1 = theta_z2, theta_z1 / u_y1 = (m L) / (2 Izz)
+    # Also explicitly verify ARPACK Shift-and-Invert Lanczos (scipy.sparse.linalg.eigsh) for k=11 < 12
+    model_lanczos = NastranModel(
+        title=model.title + " [ARPACK LANCZOS k=11]",
+        grids=model.grids,
+        materials=model.materials,
+        pbars=model.pbars,
+        cbars=model.cbars,
+        conm2s=model.conm2s,
+        suports=model.suports,
+        eigrl=EigrlCard(nd=11, norm="MASS"),
+    )
+    res_lanczos = run_sol103(model_lanczos)
+    assert "eigsh" in res_lanczos.read.solver_used
+    assert res_lanczos.read.sturm_low_count == 0 and res_lanczos.read.sturm_high_count == 11
+    # Eigenvalues agree to machine precision relative to ||K||/||M|| (~1e-8 abs on rigid-body, <1e-12 rel on elastic)
+    assert np.allclose(res_lanczos.read.eigenvalues, res.read.eigenvalues[:11], rtol=1e-12, atol=1e-8)
+    assert np.allclose(res_lanczos.modal.cycles_hz[6:], res.modal.cycles_hz[6:11], rtol=1e-12, atol=0.0)
+    assert np.max(res_lanczos.modal.cycles_hz[:6]) < 1e-5
+    elastic_diff = float(np.max(np.abs(res_lanczos.modal.cycles_hz[6:] - res.modal.cycles_hz[6:11])))
+    rb_max = float(np.max(res_lanczos.modal.cycles_hz[:6]))
+    print(f"  ARPACK Shift-Invert Lanczos check (k=11 via {res_lanczos.read.solver_used}): "
+          f"max RB freq = {rb_max:.2e} Hz, max elastic diff = {elastic_diff:.2e} Hz -> EXACT!")
+
+    # Verify analytical mode-shape ratio for Antisym. S-Bending (xy)
     idx_anti_xy = next(i for i, (d, _) in enumerate(analytical) if "Antisym. S-Bending (xy)" in d)
-    uy1 = res.sdr1.phi_g[res.uset.dof_index[(1, 2)]][idx_anti_xy]
-    rz1 = res.sdr1.phi_g[res.uset.dof_index[(1, 6)]][idx_anti_xy]
-    uy2 = res.sdr1.phi_g[res.uset.dof_index[(2, 2)]][idx_anti_xy]
-    rz2 = res.sdr1.phi_g[res.uset.dof_index[(2, 6)]][idx_anti_xy]
+    uy1 = float(res.sdr1.phi_g[res.uset.dof_index[(1, 2)], idx_anti_xy])
+    rz1 = float(res.sdr1.phi_g[res.uset.dof_index[(1, 6)], idx_anti_xy])
+    uy2 = float(res.sdr1.phi_g[res.uset.dof_index[(2, 2)], idx_anti_xy])
+    rz2 = float(res.sdr1.phi_g[res.uset.dof_index[(2, 6)], idx_anti_xy])
     ratio_num = rz1 / uy1
     ratio_ana = (m * L) / (2.0 * Izz)
     assert abs(uy1 + uy2) < 1e-12 and abs(rz1 - rz2) < 1e-12
@@ -1835,7 +1322,7 @@ def verify_case_2_cantilever_guyan() -> None:
         pbars={1: pbar},
         cbars=[CBar(eid=101, pid=1, ga=1, gb=2, v=(0.0, 1.0, 0.0))],
         conm2s=[
-            Conm2(eid=201, gid=1, m=m),  # Mass at clamped end (appears in GPWG, removed by SCE1)
+            Conm2(eid=201, gid=1, m=m),  # Mass at clamped end (in GPWG, removed by SCE1)
             Conm2(eid=202, gid=2, m=m),  # Point mass at free tip (zero rotary inertia)
         ],
         spcs=[(1, (1, 2, 3, 4, 5, 6))],        # Exercises Step 5 (SCE1)
@@ -1846,11 +1333,11 @@ def verify_case_2_cantilever_guyan() -> None:
     res = run_sol103(model)
     print("\n" + step12_format_f06_output(res, print_all_modes=True))
 
-    two_pi = 2.0 * math.pi
+    two_pi = 2.0 * np.pi
     analytical = [
-        ("Cantilever Bending (xz)", math.sqrt(3.0 * mat.E * pbar.Iy / (m * L ** 3)) / two_pi),
-        ("Cantilever Bending (xy)", math.sqrt(3.0 * mat.E * pbar.Iz / (m * L ** 3)) / two_pi),
-        ("Cantilever Axial (x)", math.sqrt(mat.E * pbar.A / (m * L)) / two_pi),
+        ("Cantilever Bending (xz)", float(np.sqrt(3.0 * mat.E * pbar.Iy / (m * L**3)) / two_pi)),
+        ("Cantilever Bending (xy)", float(np.sqrt(3.0 * mat.E * pbar.Iz / (m * L**3)) / two_pi)),
+        ("Cantilever Axial (x)", float(np.sqrt(mat.E * pbar.A / (m * L)) / two_pi)),
     ]
 
     print("\n  [ANALYTICAL COMPARISON — CASE 2 (SPC + GUYAN REDUCTION + SDR1/SDR2)]")
@@ -1860,27 +1347,24 @@ def verify_case_2_cantilever_guyan() -> None:
     assert res.read.sturm_low_count == 0 and res.read.sturm_high_count == 3
 
     for i, (desc, f_ana) in enumerate(analytical):
-        f_num = res.modal.cycles_hz[i]
+        f_num = float(res.modal.cycles_hz[i])
         err = abs(f_num - f_ana) / f_ana
         print(f"  {i + 1:<5d} {desc:<26s} {f_num:15.8f} {f_ana:16.8f} {err:14.3e}")
         assert err < 1e-11, f"Case 2 Mode {i + 1} error {err}!"
 
-    # Verify SDR1 Guyan back-expansion recovered exact tip slopes:
-    # Mode 1 (xz bending): theta_y2 = -(3 / 2L) * u_z2
-    uz2 = res.sdr1.phi_g[res.uset.dof_index[(2, 3)]][0]
-    ry2 = res.sdr1.phi_g[res.uset.dof_index[(2, 5)]][0]
+    # Verify SDR1 Guyan back-expansion recovered exact tip slopes
+    uz2 = float(res.sdr1.phi_g[res.uset.dof_index[(2, 3)], 0])
+    ry2 = float(res.sdr1.phi_g[res.uset.dof_index[(2, 5)], 0])
     assert abs(ry2 - (-1.5 / L * uz2)) < 1e-12
 
-    # Mode 2 (xy bending): theta_z2 = +(3 / 2L) * u_y2
-    uy2 = res.sdr1.phi_g[res.uset.dof_index[(2, 2)]][1]
-    rz2 = res.sdr1.phi_g[res.uset.dof_index[(2, 6)]][1]
+    uy2 = float(res.sdr1.phi_g[res.uset.dof_index[(2, 2)], 1])
+    rz2 = float(res.sdr1.phi_g[res.uset.dof_index[(2, 6)], 1])
     assert abs(rz2 - (1.5 / L * uy2)) < 1e-12
 
-    # Verify SDR2 root SPC shear force & bending moment for Mode 2 (uy2 = 1.0):
-    # Static-equivalent cantilever tip stiffness k = 3 E Iz / L^3 => R_y1 = -k * u_y2, M_z1 = -k * L * u_y2
-    k_tip_xy = 3.0 * mat.E * pbar.Iz / (L ** 3)
-    ry_spc = res.sdr2.Q_g[res.uset.dof_index[(1, 2)]][1]
-    mz_spc = res.sdr2.Q_g[res.uset.dof_index[(1, 6)]][1]
+    # Verify SDR2 root SPC shear force & bending moment for Mode 2 (uy2 = 1.0)
+    k_tip_xy = 3.0 * mat.E * pbar.Iz / (L**3)
+    ry_spc = float(res.sdr2.Q_g[res.uset.dof_index[(1, 2)], 1])
+    mz_spc = float(res.sdr2.Q_g[res.uset.dof_index[(1, 6)], 1])
     assert abs(ry_spc - (-k_tip_xy * uy2)) / k_tip_xy < 1e-12
     assert abs(mz_spc - (-k_tip_xy * L * uy2)) / (k_tip_xy * L) < 1e-12
     print(f"  SDR1 Guyan recovery check: theta_z2/u_y2 = {rz2 / uy2:.6f} (exact {1.5 / L:.6f}) -> EXACT!")
@@ -1891,8 +1375,8 @@ def verify_case_3_mpc_planar() -> None:
     """
     CASE 3: Free-Free Planar Beam with Equal End Masses + MPC (u_x2 + u_x1 = 0).
     Exercises Step 4 (MCE1 / MCE2 eliminating axial rigid-body mode via m-set),
-    Step 5 (planar SPCs T3, R1, R2), Step 8 (Lanczos), and Step 10 (SDR1 MPC
-    recovery Phi_m = G_m Phi_n).
+    Step 5 (planar SPCs T3, R1, R2), Step 8 (eigensolver + Sturm), and Step 10
+    (SDR1 MPC recovery Phi_m = G_m Phi_n).
     """
     L, mat, pbar = build_beam_properties()
     m = 5.0
@@ -1908,22 +1392,22 @@ def verify_case_3_mpc_planar() -> None:
             Conm2(eid=201, gid=1, m=m, Ixx=0.05, Iyy=0.04, Izz=Izz),
             Conm2(eid=202, gid=2, m=m, Ixx=0.05, Iyy=0.04, Izz=Izz),
         ],
-        # MPC: 1.0 * u_x2 + 1.0 * u_x1 = 0  =>  u_x2 (m-set) = -u_x1 (eliminates axial rigid-body mode)
+        # MPC: 1.0 * u_x2 + 1.0 * u_x1 = 0  =>  u_x2 (m-set) = -u_x1
         mpcs=[MPCEquation(terms=[(2, 1, 1.0), (1, 1, 1.0)])],
-        spcs=[(1, (3, 4, 5)), (2, (3, 4, 5))],  # Planar xy constraint (T3, R1, R2 fixed)
+        spcs=[(1, (3, 4, 5)), (2, (3, 4, 5))],
         eigrl=EigrlCard(nd=5, norm="MASS"),
     )
 
     res = run_sol103(model)
     print("\n" + step12_format_f06_output(res, print_all_modes=False))
 
-    two_pi = 2.0 * math.pi
+    two_pi = 2.0 * np.pi
     analytical = [
         ("Planar Rigid-Body 1 (Ty/Rz)", 0.0),
         ("Planar Rigid-Body 2 (Ty/Rz)", 0.0),
-        ("Sym. Bending (xy)", math.sqrt(2.0 * mat.E * pbar.Iz / (Izz * L)) / two_pi),
-        ("Antisym. S-Bending (xy)", math.sqrt(24.0 * mat.E * pbar.Iz / (m * L ** 3) + 6.0 * mat.E * pbar.Iz / (Izz * L)) / two_pi),
-        ("Axial Stretch (MPC-enforced)", math.sqrt(2.0 * mat.E * pbar.A / (m * L)) / two_pi),
+        ("Sym. Bending (xy)", float(np.sqrt(2.0 * mat.E * pbar.Iz / (Izz * L)) / two_pi)),
+        ("Antisym. S-Bending (xy)", float(np.sqrt(24.0 * mat.E * pbar.Iz / (m * L**3) + 6.0 * mat.E * pbar.Iz / (Izz * L)) / two_pi)),
+        ("Axial Stretch (MPC-enforced)", float(np.sqrt(2.0 * mat.E * pbar.A / (m * L)) / two_pi)),
     ]
 
     print("\n  [ANALYTICAL COMPARISON — CASE 3 (MPC MCE1/MCE2 + SDR1 RECOVERY)]")
@@ -1931,14 +1415,13 @@ def verify_case_3_mpc_planar() -> None:
     print("  " + "-" * 84)
     assert len(res.modal.cycles_hz) == 5
     for i, (desc, f_ana) in enumerate(analytical):
-        f_num = res.modal.cycles_hz[i]
+        f_num = float(res.modal.cycles_hz[i])
         err = abs(f_num - f_ana) if f_ana == 0.0 else abs(f_num - f_ana) / f_ana
         print(f"  {i + 1:<5d} {desc:<30s} {f_num:15.8f} {f_ana:16.8f} {err:14.3e}")
         assert err < 1e-10, f"Case 3 Mode {i + 1} error {err}!"
 
-    # Verify SDR1 MPC back-expansion satisfied u_x2 = -u_x1 on the axial mode (Mode 5)
-    ux1 = res.sdr1.phi_g[res.uset.dof_index[(1, 1)]][4]
-    ux2 = res.sdr1.phi_g[res.uset.dof_index[(2, 1)]][4]
+    ux1 = float(res.sdr1.phi_g[res.uset.dof_index[(1, 1)], 4])
+    ux2 = float(res.sdr1.phi_g[res.uset.dof_index[(2, 1)], 4])
     assert abs(ux1 + ux2) < 1e-13 and abs(ux1) > 0.1
     print(f"  SDR1 MPC recovery check (Axial mode): u_x1 = {ux1:+.6f}, u_x2 = {ux2:+.6f} (u_x1 + u_x2 = {ux1 + ux2:.2e}) -> EXACT!")
 

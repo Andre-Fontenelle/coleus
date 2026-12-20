@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NASTRAN SOL 103 — Interactive Normal Modes Explorer</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/vendor/three.module.min.js",
+        "three/addons/": "/vendor/"
+      }
+    }
+  </script>
+</head>
+<body>
+  <!-- TOP HEADER BAR -->
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-badge">SOL 103</div>
+      <div>
+        <h1>NASTRAN Normal Modes Explorer</h1>
+        <p class="subtitle">Interactive 12-Step DMAP Pipeline, Matrix Inspector &amp; 3D Mode Visualizer</p>
+      </div>
+    </div>
+
+    <div class="header-controls">
+      <label class="preset-label">
+        <span>Preset:</span>
+        <select id="preset-select"></select>
+      </label>
+      <button id="btn-solve" class="btn-primary">▶ Run SOL 103</button>
+      <div id="solve-status" class="status-pill">Ready</div>
+    </div>
+  </header>
+
+  <!-- LIVE 12-STEP PIPELINE & DOF SET FUNNEL BAR -->
+  <section class="pipeline-bar">
+    <div id="step-nav" class="step-nav" role="tablist" aria-label="SOL 103 Steps"></div>
+    <div id="dof-funnel" class="dof-funnel"></div>
+  </section>
+
+  <!-- MAIN WORKSPACE -->
+  <main class="workspace">
+    <!-- LEFT PANEL: CONFIGURABLE PARAMETERS -->
+    <aside class="config-sidebar" id="config-sidebar">
+      <div class="panel-header">
+        <h2>Model &amp; Solver Parameters</h2>
+        <button id="btn-solve-side" class="btn-small-primary">Solve</button>
+      </div>
+      <div id="config-form-container" class="config-scroll"></div>
+    </aside>
+
+    <!-- RIGHT WORKSPACE: 3D VISUALIZER + INSPECTOR / RESULTS -->
+    <section class="main-stage">
+      <!-- 3D MODEL & MODE SHAPE VISUALIZER -->
+      <div class="viewer-card">
+        <div class="viewer-toolbar">
+          <div class="viewer-group">
+            <button id="btn-prev-mode" class="btn-icon" title="Previous Mode">◀</button>
+            <select id="mode-select" class="mode-select"></select>
+            <button id="btn-next-mode" class="btn-icon" title="Next Mode">▶</button>
+            <button id="btn-play-pause" class="btn-toggle active" title="Play / Pause Animation">⏸ Pause</button>
+          </div>
+
+          <div class="viewer-group">
+            <label class="chk-pill"><input type="checkbox" id="chk-undeformed" checked /> Undeformed</label>
+            <label class="chk-pill"><input type="checkbox" id="chk-deformed" checked /> Deformed</label>
+            <label class="slider-pill">
+              <span>Amp</span>
+              <input type="range" id="amp-slider" min="0.02" max="0.50" step="0.01" value="0.18" />
+            </label>
+            <label class="slider-pill">
+              <span>Speed</span>
+              <input type="range" id="speed-slider" min="0.2" max="3.0" step="0.1" value="1.2" />
+            </label>
+          </div>
+
+          <div class="viewer-group cam-buttons">
+            <button class="btn-cam" data-cam="iso">Iso</button>
+            <button class="btn-cam" data-cam="xy">XY</button>
+            <button class="btn-cam" data-cam="xz">XZ</button>
+            <button class="btn-cam" data-cam="yz">YZ</button>
+          </div>
+        </div>
+
+        <div class="viewer-canvas-wrap">
+          <div id="three-container" class="three-container"></div>
+          <div id="viewer-hud" class="viewer-hud"></div>
+          <div class="viewer-legend">
+            <span><i class="dot dot-beam"></i>Deformed Beam</span>
+            <span><i class="dot dot-ghost"></i>Undeformed</span>
+            <span><i class="dot dot-mass"></i>CONM2 Mass</span>
+            <span><i class="dot dot-spc"></i>SPC</span>
+            <span><i class="dot dot-suport"></i>SUPORT</span>
+            <span><i class="dot dot-omit"></i>OMIT</span>
+            <span><i class="dot dot-mpc"></i>MPC</span>
+          </div>
+        </div>
+      </div>
+
+      <!-- LOWER SPLIT: STEP INSPECTOR & FINAL OUTPUTS -->
+      <div class="inspector-card">
+        <div class="tab-bar">
+          <button class="tab-btn active" data-tab="steps">Step-by-Step Pipeline &amp; Matrices</button>
+          <button class="tab-btn" data-tab="results">Final Outputs: Frequencies &amp; Mode Shapes</button>
+        </div>
+
+        <div id="tab-steps" class="tab-pane active">
+          <div id="step-detail-container"></div>
+        </div>
+
+        <div id="tab-results" class="tab-pane">
+          <div id="results-container"></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- SHARED FLOATING INFO BUBBLE POPOVER -->
+  <div id="info-popover" class="info-popover hidden" role="tooltip">
+    <div class="info-popover-header">
+      <span id="info-pop-title"></span>
+      <span id="info-pop-set" class="set-badge"></span>
+    </div>
+    <p id="info-pop-body"></p>
+    <div id="info-pop-formula" class="info-pop-formula hidden"></div>
+  </div>
+
+  <!-- ERROR TOAST -->
+  <div id="error-toast" class="error-toast hidden"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>

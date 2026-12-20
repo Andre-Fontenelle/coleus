@@ -187,7 +187,16 @@ def step1_process_input_and_uset(model: NastranModel) -> USetTable:
     g_set = np.arange(ng, dtype=int)
 
     # First term of each MPC equation is dependent (m-set), per NASTRAN convention
-    m_flags = {dof_index[(eq.terms[0][0], eq.terms[0][1])] for eq in model.mpcs}
+    m_flags: set[int] = set()
+    for eq_idx, eq in enumerate(model.mpcs):
+        dep_gid, dep_comp, _ = eq.terms[0]
+        dep_idx = dof_index[(dep_gid, dep_comp)]
+        if dep_idx in m_flags:
+            raise ValueError(
+                f"USER FATAL MESSAGE 2101 (GP4): DOF G{dep_gid}:{DOF_LABELS[dep_comp - 1]} "
+                f"is listed as dependent (m-set) in multiple MPC equations (MPC #{eq_idx + 1})."
+            )
+        m_flags.add(dep_idx)
     m_set = np.array(sorted(m_flags), dtype=int)
     n_set = np.array([i for i in range(ng) if i not in m_flags], dtype=int)
 
@@ -197,8 +206,33 @@ def step1_process_input_and_uset(model: NastranModel) -> USetTable:
     s_user_set = np.array(sorted(s_flags), dtype=int)
 
     # User OMITs (o-set) and SUPORTs (r-set)
-    o_user_set = np.array(sorted({dof_index[(gid, c)] for gid, comps in model.omits for c in comps}), dtype=int)
-    r_user_set = np.array(sorted({dof_index[(gid, c)] for gid, comps in model.suports for c in comps}), dtype=int)
+    o_flags = {dof_index[(gid, c)] for gid, comps in model.omits for c in comps}
+    r_flags = {dof_index[(gid, c)] for gid, comps in model.suports for c in comps}
+    o_user_set = np.array(sorted(o_flags), dtype=int)
+    r_user_set = np.array(sorted(r_flags), dtype=int)
+
+    # Enforce NASTRAN GP4 mutual exclusivity among leaf sets (m, s, o, r)
+    def _fmt_dofs(indices: set[int]) -> str:
+        return ", ".join(
+            f"G{index_dof[i][0]}:{DOF_LABELS[index_dof[i][1] - 1]}" for i in sorted(indices)
+        )
+
+    set_pairs = [
+        (m_flags, "m-set (MPC dependent)", s_flags, "s-set (SPC)"),
+        (m_flags, "m-set (MPC dependent)", o_flags, "o-set (OMIT)"),
+        (m_flags, "m-set (MPC dependent)", r_flags, "r-set (SUPORT)"),
+        (s_flags, "s-set (SPC)", o_flags, "o-set (OMIT)"),
+        (s_flags, "s-set (SPC)", r_flags, "r-set (SUPORT)"),
+        (o_flags, "o-set (OMIT)", r_flags, "r-set (SUPORT)"),
+    ]
+    for set_a, name_a, set_b, name_b in set_pairs:
+        overlap = set_a & set_b
+        if overlap:
+            raise ValueError(
+                f"USER FATAL MESSAGE 2101 (GP4): DOF(s) {_fmt_dofs(overlap)} appear in both "
+                f"{name_a} and {name_b}. In NASTRAN, mutually exclusive sets (m, s, o, r) "
+                f"cannot overlap — remove the conflicting constraint or MPC equation."
+            )
 
     return USetTable(
         ng=ng,
@@ -606,6 +640,7 @@ class SMPData:
     o_in_f: np.ndarray
     a_global: np.ndarray
     o_global: np.ndarray
+    K_oo: np.ndarray      # no x no omitted stiffness partition
     G_o: np.ndarray       # no x na static condensation matrix: u_o = G_o u_a
     K_aa: np.ndarray
     M_aa: np.ndarray
@@ -631,6 +666,7 @@ def step6_guyan_reduction(uset: USetTable, sce: SCEData) -> SMPData:
             o_in_f=o_in_f,
             a_global=a_global,
             o_global=o_global,
+            K_oo=np.zeros((0, 0), dtype=float),
             G_o=np.zeros((0, len(a_in_f)), dtype=float),
             K_aa=sce.K_ff.copy(),
             M_aa=sce.M_ff.copy(),
@@ -658,6 +694,7 @@ def step6_guyan_reduction(uset: USetTable, sce: SCEData) -> SMPData:
         o_in_f=o_in_f,
         a_global=a_global,
         o_global=o_global,
+        K_oo=K_oo,
         G_o=G_o,
         K_aa=K_aa,
         M_aa=M_aa,
@@ -674,6 +711,9 @@ class RBMGData:
     active: bool
     r_in_a: np.ndarray
     l_in_a: np.ndarray
+    K_ll: np.ndarray      # nl x nl supported elastic stiffness partition
+    K_lr: np.ndarray      # nl x nr coupling partition
+    K_rr: np.ndarray      # nr x nr support partition
     DM: np.ndarray        # nl x nr rigid-body transformation: u_l = D u_r
     MR: np.ndarray        # nr x nr rigid-body mass matrix
     X_error: np.ndarray   # nr x nr rigid-body check matrix X = K_rr + K_rl D
@@ -696,6 +736,9 @@ def step7_rigid_body_support(uset: USetTable, smp: SMPData) -> RBMGData:
             active=False,
             r_in_a=r_in_a,
             l_in_a=l_in_a,
+            K_ll=np.zeros((0, 0)),
+            K_lr=np.zeros((0, 0)),
+            K_rr=np.zeros((0, 0)),
             DM=np.zeros((0, 0)),
             MR=np.zeros((0, 0)),
             X_error=np.zeros((0, 0)),
@@ -714,7 +757,7 @@ def step7_rigid_body_support(uset: USetTable, smp: SMPData) -> RBMGData:
     M_rr = smp.M_aa[np.ix_(r_in_a, r_in_a)]
 
     # RBMG2 & RBMG3: Factor K_ll and solve K_ll D = -K_lr; evaluate check X = K_rr + K_rl D
-    DM = la.solve(K_ll, -K_lr, assume_a="pos")
+    DM = la.solve(K_ll, -K_lr, assume_a="sym")
     X_error = symmetrize(K_rr + K_rl @ DM)
     k_scale = max(float(np.max(np.abs(np.diag(K_rr)))), 1.0)
     max_eps = float(np.max(np.abs(X_error)) / k_scale)
@@ -726,6 +769,9 @@ def step7_rigid_body_support(uset: USetTable, smp: SMPData) -> RBMGData:
         active=True,
         r_in_a=r_in_a,
         l_in_a=l_in_a,
+        K_ll=K_ll,
+        K_lr=K_lr,
+        K_rr=K_rr,
         DM=DM,
         MR=MR,
         X_error=X_error,
@@ -745,6 +791,9 @@ class ReadResult:
     extraction_order: np.ndarray   # 1-based extraction order
     solver_used: str               # SciPy solver path used
     shift_used: float              # Negative shift sigma for Shift-and-Invert / Sturm
+    K_sigma: np.ndarray            # Shifted matrix K_aa - sigma M_aa
+    L_factor: np.ndarray           # Bunch-Kaufman permuted lower factor L from DCMP
+    D_factor: np.ndarray           # Bunch-Kaufman block-diagonal factor D from DCMP
     sturm_low_count: int           # Number of eigenvalues < sigma
     sturm_high_count: int          # Number of eigenvalues < sigma_high
     sturm_high_shift: float        # Upper Sturm verification shift
@@ -755,23 +804,24 @@ def step8_read_eigensolver(K_aa: np.ndarray, M_aa: np.ndarray, eigrl: EigrlCard)
     """
     STEP 8 (READ / REIGL — SciPy Shift-and-Invert Lanczos & Sturm Sequence Check):
     Solves (K_aa - lambda M_aa) phi_a = 0 using SciPy's built-in eigensolvers:
-      1. Choose negative shift sigma < 0 so K_sigma = K_aa - sigma M_aa is nonsingular
-         even with rigid-body modes (lambda = 0), and run DCMP + Sturm sequence check
-         via `scipy.linalg.ldl`.
+      1. Choose negative shift sigma < 0 so K_sigma = K_aa - sigma M_aa is SPD even
+         with rigid-body modes (lambda = 0) and massless DOFs, and run DCMP + Sturm
+         sequence check via `scipy.linalg.ldl`.
       2. Extract eigenpairs:
-         - When a partial subset is requested (k < na): uses ARPACK Shift-and-Invert
+         - When a partial subset is requested (k < rank(M_aa)): uses ARPACK Shift-and-Invert
            Lanczos `scipy.sparse.linalg.eigsh(K_aa, k=k, M=M_aa, sigma=sigma, which='LM')`
            (directly matching NASTRAN's EIGRL Lanczos solver).
-         - When the full spectrum is requested (k >= na or nd is None, where ARPACK
-           requires k < na): uses LAPACK's generalized symmetric eigensolver
-           `scipy.linalg.eigh(K_aa, M_aa)` (matching NASTRAN's EIGR Householder/Givens).
+         - Otherwise (full spectrum or frequency window): uses LAPACK's generalized
+           symmetric eigensolver `scipy.linalg.eigh(M_aa, K_sigma)` on the shift-and-invert
+           pencil (handles both rigid-body modes AND massless DOFs seamlessly!).
       3. Apply Rayleigh quotient refinement lambda_i = (phi^T K phi)/(phi^T M phi)
          and verify completeness via an upper Sturm sequence check at sigma_high.
     """
     na = K_aa.shape[0]
     if na == 0:
         empty = np.zeros(0, dtype=float)
-        return ReadResult(empty, np.zeros((0, 0)), np.zeros(0, dtype=int), "NONE", 0.0, 0, 0, 0.0, empty)
+        empty2 = np.zeros((0, 0), dtype=float)
+        return ReadResult(empty, empty2, np.zeros(0, dtype=int), "NONE", 0.0, empty2, empty2, empty2, 0, 0, 0.0, empty)
 
     tr_k = float(np.trace(np.abs(K_aa)))
     tr_m = float(np.trace(np.abs(M_aa)))
@@ -781,10 +831,23 @@ def step8_read_eigensolver(K_aa: np.ndarray, M_aa: np.ndarray, eigrl: EigrlCard)
     sigma = -max(10.0, 1e-3 * scale_lam)
 
     # 8.2 & 8.3 Lower Sturm sequence check via Bunch-Kaufman LDL^T (DCMP)
-    sturm_low = sturm_count_ldl(K_aa, M_aa, sigma)
+    K_sigma = symmetrize(K_aa - sigma * M_aa)
+    L_fac, D_fac, _ = la.ldl(K_sigma, lower=True)
+    d_eigs = la.eigvalsh(symmetrize(D_fac))
+    sturm_low = int(np.sum(d_eigs < -1e-12))
 
-    # 8.4 & 8.5 Eigenvalue extraction via SciPy ARPACK Lanczos (eigsh) or LAPACK (eigh)
-    use_lanczos = eigrl.nd is not None and 0 < eigrl.nd < na and eigrl.v1 is None and eigrl.v2 is None
+    # Determine numerical rank of M_aa (handles massless DOFs if not Guyan-condensed)
+    m_eigs = la.eigvalsh(M_aa)
+    m_max = float(np.max(np.abs(m_eigs)))
+    m_rank = int(np.sum(m_eigs > 1e-12 * m_max))
+
+    # 8.4 & 8.5 Eigenvalue extraction via SciPy ARPACK Lanczos (eigsh) or Shift-Invert eigh
+    use_lanczos = (
+        eigrl.nd is not None
+        and 0 < eigrl.nd < min(na, m_rank)
+        and eigrl.v1 is None
+        and eigrl.v2 is None
+    )
     if use_lanczos:
         # ARPACK Shift-and-Invert Lanczos (NASTRAN EIGRL)
         K_sp = sp.csc_matrix(K_aa)
@@ -792,10 +855,17 @@ def step8_read_eigensolver(K_aa: np.ndarray, M_aa: np.ndarray, eigrl: EigrlCard)
         v0 = np.random.default_rng(103).standard_normal(na)
         raw_lams, raw_vecs = spla.eigsh(K_sp, k=eigrl.nd, M=M_sp, sigma=sigma, which="LM", v0=v0)
         solver_used = "scipy.sparse.linalg.eigsh (ARPACK Shift-Invert Lanczos)"
-    else:
+    elif m_rank == na:
         # Full-spectrum generalized symmetric eigensolver (NASTRAN EIGR Householder/Givens)
         raw_lams, raw_vecs = la.eigh(K_aa, M_aa)
         solver_used = "scipy.linalg.eigh (LAPACK Generalized Symmetric)"
+    else:
+        # Shift-and-Invert generalized symmetric solve handling singular/massless M_aa
+        thetas, vecs_all = la.eigh(M_aa, K_sigma)
+        valid = thetas > 1e-13 * float(np.max(np.abs(thetas)))
+        raw_lams = sigma + 1.0 / thetas[valid]
+        raw_vecs = vecs_all[:, valid]
+        solver_used = "scipy.linalg.eigh (Shift-Invert Pencil for Semi-Definite M_aa)"
 
     # Rayleigh quotient refinement guarantees exact consistency with K_hh = Lambda * M_hh
     m_norms = np.diag(raw_vecs.T @ M_aa @ raw_vecs)
@@ -847,6 +917,9 @@ def step8_read_eigensolver(K_aa: np.ndarray, M_aa: np.ndarray, eigrl: EigrlCard)
         extraction_order=ext_orders,
         solver_used=solver_used,
         shift_used=sigma,
+        K_sigma=K_sigma,
+        L_factor=L_fac,
+        D_factor=D_fac,
         sturm_low_count=sturm_low,
         sturm_high_count=sturm_high,
         sturm_high_shift=sigma_high,

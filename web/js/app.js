@@ -109,7 +109,18 @@ async function runSolve(keepCamera = false) {
     });
     const data = await resp.json();
     if (!resp.ok) {
-      throw new Error(data.detail || `HTTP ${resp.status}`);
+      let errMsg = `HTTP ${resp.status}`;
+      if (typeof data.detail === "string") {
+        errMsg = data.detail;
+      } else if (Array.isArray(data.detail)) {
+        errMsg = data.detail
+          .map((d) => {
+            const loc = Array.isArray(d.loc) ? d.loc.slice(1).join(".") : "";
+            return loc ? `${loc}: ${d.msg}` : d.msg;
+          })
+          .join(" | ");
+      }
+      throw new Error(errMsg);
     }
     const ms = Math.round(performance.now() - t0);
     latestRun = data;

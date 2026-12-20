@@ -111,7 +111,7 @@ With local nodal DOF ordering $u_e^{\text{local}} = [u_{x1}, u_{y1}, u_{z1}, \th
 
 For the **beam element mass matrix**, NASTRAN supports two formulations controlled by `PARAM,COUPMASS`:
 - **Lumped Mass (`COUPMASS = -1`, NASTRAN default):** Places $\frac{1}{2}\rho A L$ on each translational DOF ($u_x, u_y, u_z$) at both ends (zero rotational mass unless rotary inertia is explicitly requested).
-- **Coupled / Consistent Mass (`COUPMASS = 1`):** Derived from the same linear (axial/torsion) and cubic Hermite (bending) shape functions $\int_0^L \rho A N^T N\,dx$, producing coupled translational and rotational inertia blocks (e.g., $\frac{\rho A L}{420}[156, 22L, \dots]$ for bending).
+- **Coupled / Consistent Mass (`COUPMASS = 1`):** Derived from the same linear (axial/torsion) and cubic Hermite (bending) shape functions $\int_0^L \rho A N^T N\,dx$, producing coupled translational and rotational inertia blocks (e.g., $\frac{\rho A L}{420}[156, 22L, \dots]$ for bending). *(Note: In MSC Nastran, `CBAR` omits torsional rotary inertia even with `COUPMASS=1`, whereas `CBEAM` includes the polar torsional mass $\frac{\rho(I_y + I_z)L}{6}\begin{bmatrix}2 & 1 \\ 1 & 2\end{bmatrix}$; `sol103_beam.py` includes this exact `CBEAM` torsional inertia term.)*
 
 ### 2. Concentrated Mass Element (`CONM2`)
 A `CONM2` at Grid $G$ defines translational mass $m$, CG offset vector $\mathbf{r} = [x_1, x_2, x_3]^T$ from Grid $G$ to the mass center of gravity, and inertia tensor $\mathbf{I}_{CG}$ about the CG. Using the skew-symmetric cross-product matrix $[\mathbf{r}]_\times$, the $6 \times 6$ grid-point mass matrix is:
@@ -142,8 +142,8 @@ where $w_m$ is `PARAM,WTMASS` (default $1.0$; set to $1/g$ when inputs are in we
 When `PARAM,GRDPNT` is set (e.g., `GRDPNT,0` for basic origin), `GPWG` computes the model's rigid-body mass properties directly from `MGG`:
 1. Constructs the $n_g \times 6$ rigid-body kinematic transformation matrix $D_g$, whose $6 \times 6$ block for Grid $i$ at offset $\mathbf{r}_i = \mathbf{x}_i - \mathbf{x}_{\text{ref}}$ from the reference point is:
    $$D_{g,i} = \begin{bmatrix} I_3 & -[\mathbf{r}_i]_\times \\ 0 & I_3 \end{bmatrix}$$
-2. Computes the $6 \times 6$ rigid-body mass matrix about the reference point:
-   $$M_0 = D_g^T M_{gg} D_g = \begin{bmatrix} M_{tt} & M_{tr} \\ M_{rt} & M_{rr} \end{bmatrix}$$
+2. Computes the $6 \times 6$ rigid-body mass/weight matrix about the reference point in original input units (dividing out `PARAM,WTMASS`, matching MSC Nastran `GPWG`):
+   $$M_0 = D_g^T \left(\frac{M_{gg}}{w_m}\right) D_g = \begin{bmatrix} M_{tt} & M_{tr} \\ M_{rt} & M_{rr} \end{bmatrix}$$
 3. Solves for the total mass, principal mass axes $S$ (via $3 \times 3$ eigendecomposition of $M_{tt}$), center of gravity $\mathbf{x}_{CG}$ from the off-diagonal $M_{tr}$ static moments, shifts $M_{rr}$ to the CG via the parallel-axis theorem to obtain $I(S)$, and diagonalizes $I(S)$ to obtain principal inertias $I(Q)$ and principal axes $Q$.
 
 **Intermediate Matrices Produced:** `KGG` ($K_{gg}$), `MGG` ($M_{gg}$), and `GPWG` $6 \times 6$ rigid-body mass tensor $M_0$.
@@ -250,7 +250,7 @@ When the user supplies a statically determinate support set (`SUPORT` / `SUPORT1
 4. **`RBMG4`:** Computes the reduced $n_r \times n_r$ **rigid-body mass matrix** $m_r$ (`MR`):
    $$m_r = M_{rr} + M_{rl} D + D^T M_{lr} + D^T M_{ll} D$$
 
-With the modern Lanczos eigensolver (`EIGRL`), `SUPORT` is optional because Lanczos extracts rigid-body modes directly via negative frequency shifting. However, `SUPORT` remains valuable for rigid-body grounding diagnostics (`X`) and inertia-relief / Craig–Bampton workflows.
+With the modern Lanczos eigensolver (`EIGRL`), `SUPORT` is optional and acts as a **diagnostic grounding/strain-energy check** (`X ≈ 0`) rather than overwriting Lanczos's numerically extracted rigid-body eigenvectors (legacy `GIV`/`INV` solvers used `DM` to deflate and replace rigid-body modes directly). `SUPORT` also remains essential for inertia-relief and Craig–Bampton workflows.
 
 **Intermediate Matrices Produced:** `KLL`, `KLR`, `KRR`, `DM` ($D$), `MR` ($m_r$), `X`.
 
@@ -388,7 +388,7 @@ Using the full $g$-set eigenvectors $\Phi_g$ and eigenvalues $\Lambda = \operato
 3. **Modal Participation Factors & Modal Effective Mass (`MEFFMASS`):**
    Using the rigid-body transformation $D_g$ from Step 3, computes the $n_{\text{modes}} \times 6$ modal participation factor matrix $\Gamma$ and **Modal Effective Mass** for each mode $i$ and rigid-body direction $d \in \{T1, T2, T3, R1, R2, R3\}$:
    $$\Gamma_{i,d} = \frac{\phi_{g,i}^T M_{gg} d_{g,d}}{m_i}, \qquad M_{\text{eff}, i, d} = \frac{\bigl(\phi_{g,i}^T M_{gg} d_{g,d}\bigr)^2}{m_i}$$
-   The sum of modal effective masses across all modes in a direction equals the total unconstrained structural mass/inertia in that direction (completeness check).
+   The sum of modal effective masses across **all** dynamic modes in a direction equals the total unconstrained structural mass/inertia in that direction (for truncated modal bases with `ND` modes, the ratio of captured effective mass to total unconstrained mass serves as a dynamic completeness check).
 
 **Intermediate Matrices Produced:** `QG` (`OQG1`), `OEF1`, `OES1`, `MEFFMASS`.
 
@@ -409,7 +409,7 @@ Using the full $g$-set eigenvectors $\Phi_g$ and eigenvalues $\Lambda = \operato
 
 ## Reference Problem & Analytical Benchmark (`sol103_beam.py`)
 
-The accompanying Python implementation [`sol103_beam.py`](sol103_beam.py) implements **all 12 steps** above using **NumPy** (`numpy.ndarray` for all matrices, vectors, and DOF-set partitioning) and **SciPy** linear algebra / sparse eigensolver routines (`scipy.linalg.lu_factor`/`lu_solve` for `MCE1`, `scipy.linalg.eigh` for `GPWG`/`GPSP` and full-spectrum generalized solves, `scipy.linalg.solve` for `SMP1`/`RBMG`, `scipy.linalg.ldl` for Bunch–Kaufman `DCMP` and Sturm sequence inertia counting, and `scipy.sparse.linalg.eigsh` for ARPACK Shift-and-Invert Lanczos `READ`/`EIGRL`).
+The accompanying Python implementation [`sol103_beam.py`](sol103_beam.py) implements the **core 12-step SOL 103 pipeline** for 3D beam (`CBAR`/`CBEAM`) and concentrated-mass (`CONM2`) models using **NumPy** (`numpy.ndarray` for all matrices, vectors, and DOF-set partitioning) and **SciPy** (`scipy.linalg.lu_factor`/`lu_solve` for `MCE1`, `scipy.linalg.eigh` for `GPWG`/`GPSP` and full-spectrum generalized solves, `scipy.linalg.solve` for `SMP1`/`RBMG`, `scipy.linalg.ldl` for Bunch–Kaufman `DCMP` and Sturm sequence band verification, and `scipy.sparse.linalg.eigsh` for ARPACK Shift-and-Invert Lanczos — noting that ARPACK uses SuperLU internally for shift-invert solves while `scipy.linalg.ldl` performs the Sturm sequence check). Advanced commercial NASTRAN features discussed in the review for completeness (`CORD2x`, `SPOINT`, Timoshenko shear, `OES1`, `QMG`/`GPF`, `NORM=POINT`, and binary `.op2`/`.h5` writers) are intentionally left out of the compact beam solver.
 
 It solves and validates three configurations of a **3D beam element (`CBAR`) with a concentrated mass (`CONM2`) on each end**:
 

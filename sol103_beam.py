@@ -48,18 +48,30 @@ def symmetrize(a: np.ndarray) -> np.ndarray:
     return 0.5 * (a + a.T)
 
 
-def sturm_count_ldl(K_aa: np.ndarray, M_aa: np.ndarray, sigma: float, zero_tol: float = 1e-12) -> int:
+def rectangular_torsion_J(b: float, h: float) -> float:
+    """
+    Roark's rectangular Saint-Venant torsion constant J (symmetric in b, h).
+    For b/h = 2 (r = 0.5), yields J = 0.2288802 * b * h^3 (within 0.09% of
+    the exact Saint-Venant infinite series 0.22868 * b * h^3).
+    """
+    long_s, short_s = max(b, h), min(b, h)
+    r = short_s / long_s
+    return float(long_s * (short_s**3) * (1.0 / 3.0 - 0.21 * r * (1.0 - (r**4) / 12.0)))
+
+
+def sturm_count_ldl(K_aa: np.ndarray, M_aa: np.ndarray, sigma: float, rel_tol: float = 1e-12) -> int:
     """
     NASTRAN DCMP + Sturm Sequence Check (Sylvester's Law of Inertia):
     Factors K_sigma = K_aa - sigma * M_aa via Bunch-Kaufman LDL^T (`scipy.linalg.ldl`)
-    and counts the negative eigenvalues of the block-diagonal factor D, which equals
-    the exact number of generalized eigenvalues strictly below `sigma`.
+    and counts negative eigenvalues of the block-diagonal factor D using a scale-invariant
+    relative pivot tolerance, yielding the exact number of eigenvalues strictly below `sigma`.
     """
     K_sigma = symmetrize(K_aa - sigma * M_aa)
     _, d_blk, _ = la.ldl(K_sigma, lower=True)
     # D is symmetric block-diagonal (1x1 and 2x2 blocks); eigvalsh gives exact inertia
     d_eigs = la.eigvalsh(symmetrize(d_blk))
-    return int(np.sum(d_eigs < -zero_tol))
+    d_scale = max(float(np.max(np.abs(d_eigs))), 1e-300) if d_eigs.size > 0 else 1.0
+    return int(np.sum(d_eigs < -rel_tol * d_scale))
 
 
 # =============================================================================
@@ -170,10 +182,25 @@ class USetTable:
 def step1_process_input_and_uset(model: NastranModel) -> USetTable:
     """
     STEP 1 (IFP, GP1-GP4, TA1):
-    Build internal grid ordering, DOF index mapping (g-set), and initial USET
-    classifications for m-set (MPC), user s-set (SPC + GRID PS), o-set (OMIT),
-    and r-set (SUPORT).
+    Validate core model parameters, build internal grid ordering and DOF index
+    mapping (g-set), and enforce NASTRAN GP4 mutual exclusivity among leaf sets
+    m-set (MPC), s-set (SPC + GRID PS), o-set (OMIT), and r-set (SUPORT).
     """
+    if model.wtmass <= 0.0:
+        raise ValueError(f"PARAM,WTMASS must be > 0 (got {model.wtmass}).")
+    if not (0.0 < model.epzero < 1.0):
+        raise ValueError(f"PARAM,EPZERO must lie in (0, 1) (got {model.epzero}).")
+    if model.eigrl.nd is not None and model.eigrl.nd < 1:
+        raise ValueError(f"EIGRL ND must be >= 1 (got {model.eigrl.nd}).")
+    if (
+        model.eigrl.v1 is not None
+        and model.eigrl.v2 is not None
+        and model.eigrl.v1 >= model.eigrl.v2
+    ):
+        raise ValueError(
+            f"EIGRL frequency range invalid: V1 ({model.eigrl.v1}) must be strictly less than V2 ({model.eigrl.v2})."
+        )
+
     dof_index: Dict[Tuple[int, int], int] = {}
     index_dof: List[Tuple[int, int]] = []
     idx = 0
@@ -189,7 +216,22 @@ def step1_process_input_and_uset(model: NastranModel) -> USetTable:
     # First term of each MPC equation is dependent (m-set), per NASTRAN convention
     m_flags: set[int] = set()
     for eq_idx, eq in enumerate(model.mpcs):
-        dep_gid, dep_comp, _ = eq.terms[0]
+        if not eq.terms:
+            raise ValueError(f"USER FATAL MESSAGE (IFP): MPC #{eq_idx + 1} has no terms.")
+        dep_gid, dep_comp, dep_coeff = eq.terms[0]
+        if abs(dep_coeff) == 0.0:
+            raise ValueError(
+                f"USER FATAL MESSAGE (IFP): MPC #{eq_idx + 1} dependent term "
+                f"G{dep_gid}:{DOF_LABELS[dep_comp - 1]} has zero coefficient."
+            )
+        seen_in_eq: set[Tuple[int, int]] = set()
+        for gid, comp, _ in eq.terms:
+            if (gid, comp) in seen_in_eq:
+                raise ValueError(
+                    f"USER FATAL MESSAGE (IFP): MPC #{eq_idx + 1} references DOF "
+                    f"G{gid}:{DOF_LABELS[comp - 1]} more than once."
+                )
+            seen_in_eq.add((gid, comp))
         dep_idx = dof_index[(dep_gid, dep_comp)]
         if dep_idx in m_flags:
             raise ValueError(
@@ -448,10 +490,16 @@ def step3_assemble_global_and_gpwg(
     M_gg = symmetrize(M_gg)
 
     # GPWG: rigid-body transformation D_g about reference point GRDPNT
-    if model.grdpnt == 0:
+    # Validate GRDPNT (0 = basic origin, -1 = GPWG skipped, or existing grid ID)
+    if model.grdpnt in (0, -1):
         ref = np.zeros(3, dtype=float)
     else:
-        ref = np.asarray(next(g.xyz for g in model.grids if g.gid == model.grdpnt), dtype=float)
+        grid_match = next((g.xyz for g in model.grids if g.gid == model.grdpnt), None)
+        if grid_match is None:
+            raise ValueError(
+                f"USER FATAL MESSAGE (GPWG): PARAM,GRDPNT={model.grdpnt} does not match any GRID ID (use 0 for basic origin)."
+            )
+        ref = np.asarray(grid_match, dtype=float)
 
     D_g = np.zeros((ng, 6), dtype=float)
     for grid in model.grids:
@@ -461,7 +509,9 @@ def step3_assemble_global_and_gpwg(
         D_g[base : base + 3, 3:] = -skew3(r)
         D_g[base + 3 : base + 6, 3:] = np.eye(3)
 
-    M0 = symmetrize(D_g.T @ M_gg @ D_g)
+    # MSC Nastran GPWG reports weight/mass in original input units (dividing out PARAM,WTMASS)
+    M_gpwg = M_gg / model.wtmass
+    M0 = symmetrize(D_g.T @ M_gpwg @ D_g)
     total_mass = float(np.trace(M0[:3, :3]) / 3.0)
 
     # Extract CG from M0[:3, 3:] = -m * [r_cg]_x
@@ -531,8 +581,14 @@ def step4_eliminate_mpcs(
     # MCE1: Partition R_mg = [R_mm, R_mn] and solve R_mm G_m = -R_mn via SciPy LU
     R_mm = R_mg[:, uset.m_set]
     R_mn = R_mg[:, uset.n_set]
-    lu_piv = la.lu_factor(R_mm)
-    G_m = la.lu_solve(lu_piv, -R_mn)
+    lu_mat, piv = la.lu_factor(R_mm)
+    u_diag = np.abs(np.diag(lu_mat))
+    if np.any(u_diag <= 1e-12 * max(float(np.max(u_diag)), 1.0)) or float(np.linalg.cond(R_mm)) > 1e12:
+        raise ValueError(
+            "USER FATAL MESSAGE 2101 (MCE1): MPC dependent coefficient matrix R_mm is singular "
+            "or linearly dependent — check for redundant or conflicting MPC equations."
+        )
+    G_m = la.lu_solve((lu_mat, piv), -R_mn)
 
     # MCE2: Partition K_gg, M_gg into (n, m) blocks and apply congruence reduction
     n_idx, m_idx = uset.n_set, uset.m_set
@@ -559,6 +615,7 @@ def step4_eliminate_mpcs(
 @dataclass
 class SCEData:
     autospc_dofs: List[Tuple[int, int, float]]  # (gid, comp, stiffness_ratio)
+    autospc_warnings: List[str]                 # Explicit notices if AUTOSPC reclassifies o-set DOFs
     s_in_n: np.ndarray      # Indices within n-set constrained by SPC + AUTOSPC
     f_in_n: np.ndarray      # Indices within n-set remaining free (f-set)
     f_global: np.ndarray    # Corresponding g-set indices of f-set
@@ -575,14 +632,19 @@ def step5_gpsp_and_eliminate_spcs(
     """
     STEP 5 (GPSP / AUTOSPC & SCE1):
     Detect grid-point stiffness singularities via 3x3 translational/rotational
-    diagonal subblock eigendecomposition (`scipy.linalg.eigh`), merge AUTOSPC
-    with user SPCs into the s-set, and partition K_nn, M_nn into K_ff, M_ff (SCE1).
+    diagonal subblock eigendecomposition (`scipy.linalg.eigh`), enforce set
+    precedence (never silently overriding SUPORT r-set; explicitly logging any
+    o-set reclassification), merge AUTOSPC with user SPCs into the s-set, and
+    partition K_nn, M_nn into K_ff, M_ff (SCE1).
     """
     g_to_n = {int(g_idx): n_idx for n_idx, g_idx in enumerate(uset.n_set)}
     s_global_flags = {int(g) for g in uset.s_user_set if int(g) in g_to_n}
+    o_user_flags = set(uset.o_user_set.tolist())
+    r_user_flags = set(uset.r_user_set.tolist())
 
     # GPSP: Inspect 3x3 translational and rotational diagonal stiffness blocks per grid
     autospc_dofs: List[Tuple[int, int, float]] = []
+    autospc_warnings: List[str] = []
     for grid in model.grids:
         for block_offset in (0, 3):  # 0 => T1..T3, 3 => R1..R3
             active_pairs = []
@@ -603,6 +665,17 @@ def step5_gpsp_and_eliminate_spcs(
                     comp, g_idx, _ = active_pairs[dom]
                     autospc_dofs.append((grid.gid, comp, ratio))
                     if model.autospc:
+                        if g_idx in r_user_flags:
+                            raise ValueError(
+                                f"USER FATAL MESSAGE (GPSP/AUTOSPC): DOF G{grid.gid}:{DOF_LABELS[comp - 1]} "
+                                f"is assigned to SUPORT (r-set) but is singular (stiffness ratio {ratio:.2e} < EPZERO={model.epzero:.1e}). "
+                                f"AUTOSPC cannot silently override SUPORT — remove the singular DOF from SUPORT or fix model stiffness."
+                            )
+                        if g_idx in o_user_flags:
+                            autospc_warnings.append(
+                                f"USER INFORMATION (GPSP/AUTOSPC): Singular OMIT (o-set) DOF "
+                                f"G{grid.gid}:{DOF_LABELS[comp - 1]} (ratio {ratio:.2e}) was reclassified into s-set."
+                            )
                         s_global_flags.add(g_idx)
 
     s_in_n = np.array([n_idx for n_idx, g_idx in enumerate(uset.n_set) if int(g_idx) in s_global_flags], dtype=int)
@@ -618,6 +691,7 @@ def step5_gpsp_and_eliminate_spcs(
 
     return SCEData(
         autospc_dofs=autospc_dofs,
+        autospc_warnings=autospc_warnings,
         s_in_n=s_in_n,
         f_in_n=f_in_n,
         f_global=f_global,
@@ -709,6 +783,8 @@ def step6_guyan_reduction(uset: USetTable, sce: SCEData) -> SMPData:
 @dataclass
 class RBMGData:
     active: bool
+    passed: bool
+    status_msg: str
     r_in_a: np.ndarray
     l_in_a: np.ndarray
     K_ll: np.ndarray      # nl x nl supported elastic stiffness partition
@@ -723,17 +799,38 @@ class RBMGData:
 def step7_rigid_body_support(uset: USetTable, smp: SMPData) -> RBMGData:
     """
     STEP 7 (RBMG1-RBMG4):
-    If SUPORT (r-set) is defined, partition a = l U r, solve K_ll D = -K_lr
-    via `scipy.linalg.solve(..., assume_a='pos')`, compute rigid-body check
-    X = K_rr + K_rl D (must be ~0), and form reduced rigid-body mass matrix MR.
+    If SUPORT (r-set) is defined, partition a = l U r, check K_ll nonsingularity,
+    solve K_ll D = -K_lr via `scipy.linalg.solve(..., assume_a='sym')`, evaluate
+    the rigid-body strain-energy check X = K_rr + K_rl D (must be ~0 for valid
+    stress-free rigid-body modes), and form the reduced rigid-body mass matrix MR.
+    Note: With modern EIGRL (Lanczos), SUPORT is a diagnostic grounding check and
+    does not overwrite the numerically extracted Lanczos eigenvectors.
     """
     r_flags = set(uset.r_user_set.tolist())
     r_in_a = np.array([a_idx for a_idx, g_idx in enumerate(smp.a_global) if int(g_idx) in r_flags], dtype=int)
     l_in_a = np.array([a_idx for a_idx, g_idx in enumerate(smp.a_global) if int(g_idx) not in r_flags], dtype=int)
 
-    if len(r_in_a) == 0 or len(l_in_a) == 0:
+    if len(r_in_a) == 0:
         return RBMGData(
             active=False,
+            passed=True,
+            status_msg="Inactive (no SUPORT DOFs; a-set = l-set)",
+            r_in_a=r_in_a,
+            l_in_a=l_in_a,
+            K_ll=np.zeros((0, 0)),
+            K_lr=np.zeros((0, 0)),
+            K_rr=np.zeros((0, 0)),
+            DM=np.zeros((0, 0)),
+            MR=np.zeros((0, 0)),
+            X_error=np.zeros((0, 0)),
+            max_epsilon=0.0,
+        )
+
+    if len(l_in_a) == 0:
+        return RBMGData(
+            active=False,
+            passed=False,
+            status_msg="WARNING: l-set is empty (all a-set DOFs are in SUPORT — RBMG skipped)",
             r_in_a=r_in_a,
             l_in_a=l_in_a,
             K_ll=np.zeros((0, 0)),
@@ -756,17 +853,38 @@ def step7_rigid_body_support(uset: USetTable, smp: SMPData) -> RBMGData:
     M_rl = smp.M_aa[np.ix_(r_in_a, l_in_a)]
     M_rr = smp.M_aa[np.ix_(r_in_a, r_in_a)]
 
-    # RBMG2 & RBMG3: Factor K_ll and solve K_ll D = -K_lr; evaluate check X = K_rr + K_rl D
+    # RBMG2: Check K_ll nonsingularity before solving (catches under-determined SUPORT)
+    kll_eigs = la.eigvalsh(symmetrize(K_ll))
+    kll_scale = max(float(np.max(np.abs(kll_eigs))), 1e-30)
+    if float(np.min(np.abs(kll_eigs))) <= 1e-11 * kll_scale:
+        raise ValueError(
+            "USER FATAL MESSAGE (RBMG2): Supported elastic stiffness K_ll is singular — "
+            "SUPORT (r-set) is under-determined and does not restrain all rigid-body motions."
+        )
+
+    # RBMG3: Solve K_ll D = -K_lr and evaluate check X = K_rr + K_rl D
     DM = la.solve(K_ll, -K_lr, assume_a="sym")
     X_error = symmetrize(K_rr + K_rl @ DM)
-    k_scale = max(float(np.max(np.abs(np.diag(K_rr)))), 1.0)
+    k_scale = max(float(np.max(np.abs(np.diag(K_rr)))), 1e-30)
     max_eps = float(np.max(np.abs(X_error)) / k_scale)
+
+    if len(r_in_a) > 6:
+        passed = False
+        status_msg = f"FAIL (redundant SUPORT: {len(r_in_a)} > 6 DOFs; ε = {max_eps:.3e})"
+    elif max_eps < 1e-10:
+        passed = True
+        status_msg = f"PASS (ε = {max_eps:.3e} < 1e-10 — stress-free rigid-body modes)"
+    else:
+        passed = False
+        status_msg = f"FAIL (ε = {max_eps:.3e} >= 1e-10 — over-constrained or grounded!)"
 
     # RBMG4: Reduced rigid-body mass matrix MR
     MR = symmetrize(M_rr + M_rl @ DM + DM.T @ M_lr + DM.T @ M_ll @ DM)
 
     return RBMGData(
         active=True,
+        passed=passed,
+        status_msg=status_msg,
         r_in_a=r_in_a,
         l_in_a=l_in_a,
         K_ll=K_ll,
@@ -794,83 +912,145 @@ class ReadResult:
     K_sigma: np.ndarray            # Shifted matrix K_aa - sigma M_aa
     L_factor: np.ndarray           # Bunch-Kaufman permuted lower factor L from DCMP
     D_factor: np.ndarray           # Bunch-Kaufman block-diagonal factor D from DCMP
-    sturm_low_count: int           # Number of eigenvalues < sigma
+    sturm_low_count: int           # Number of eigenvalues < sigma (negative shift check)
+    sturm_band_low_shift: float    # Lower shift of the requested frequency band
+    sturm_band_low_count: int      # Number of eigenvalues < sturm_band_low_shift
     sturm_high_count: int          # Number of eigenvalues < sigma_high
     sturm_high_shift: float        # Upper Sturm verification shift
+    sturm_expected_count: int      # Expected roots in (sturm_band_low_shift, sturm_high_shift)
+    sturm_verified: bool           # True iff Sturm count matches extracted mode count
+    sturm_status: str              # Human-readable Sturm verification verdict
+    is_rigid_body: np.ndarray      # Boolean mask for rigid-body modes (|lam| <= rb_tol)
+    is_negative_eig: np.ndarray    # Boolean mask for genuinely negative eigenvalues (lam < -rb_tol)
+    negative_mode_count: int       # Count of genuinely negative eigenvalues
     residuals: np.ndarray          # Backward-error eigenpair residuals
 
 
-def step8_read_eigensolver(K_aa: np.ndarray, M_aa: np.ndarray, eigrl: EigrlCard) -> ReadResult:
+def step8_read_eigensolver(
+    K_aa: np.ndarray,
+    M_aa: np.ndarray,
+    eigrl: EigrlCard,
+    a_dof_labels: Optional[List[str]] = None,
+) -> ReadResult:
     """
     STEP 8 (READ / REIGL — SciPy Shift-and-Invert Lanczos & Sturm Sequence Check):
     Solves (K_aa - lambda M_aa) phi_a = 0 using SciPy's built-in eigensolvers:
-      1. Choose negative shift sigma < 0 so K_sigma = K_aa - sigma M_aa is SPD even
-         with rigid-body modes (lambda = 0) and massless DOFs, and run DCMP + Sturm
-         sequence check via `scipy.linalg.ldl`.
+      1. Choose negative shift sigma < 0 so K_sigma = K_aa - sigma M_aa is nonsingular
+         for rigid-body modes (null(K) outside null(M)), factor via Bunch-Kaufman
+         `scipy.linalg.ldl` (DCMP), and diagnose massless mechanisms (null(K) ∩ null(M)).
       2. Extract eigenpairs:
          - When a partial subset is requested (k < rank(M_aa)): uses ARPACK Shift-and-Invert
-           Lanczos `scipy.sparse.linalg.eigsh(K_aa, k=k, M=M_aa, sigma=sigma, which='LM')`
-           (directly matching NASTRAN's EIGRL Lanczos solver).
-         - Otherwise (full spectrum or frequency window): uses LAPACK's generalized
-           symmetric eigensolver `scipy.linalg.eigh(M_aa, K_sigma)` on the shift-and-invert
-           pencil (handles both rigid-body modes AND massless DOFs seamlessly!).
-      3. Apply Rayleigh quotient refinement lambda_i = (phi^T K phi)/(phi^T M phi)
-         and verify completeness via an upper Sturm sequence check at sigma_high.
+           Lanczos `scipy.sparse.linalg.eigsh` (which uses SuperLU internally for solves),
+           with `ncv` capped to `rank(M_aa)` and safe fallback to `eigh(M_aa, K_sigma)` on
+           ARPACK breakdown for small semi-definite models.
+         - When full spectrum or a frequency window [V1, V2] is requested: uses LAPACK
+           `scipy.linalg.eigh(K_aa, M_aa)` (SPD M_aa) or `scipy.linalg.eigh(M_aa, K_sigma)`
+           (semi-definite M_aa with massless DOFs, provided no massless mechanism exists).
+      3. Apply Rayleigh quotient refinement, flag negative eigenvalues explicitly, and
+         verify root completeness via Sturm sequence counts across the requested band.
     """
+    if eigrl.nd is not None and eigrl.nd < 1:
+        raise ValueError(f"EIGRL ND must be >= 1 (got {eigrl.nd}).")
+    if eigrl.v1 is not None and eigrl.v2 is not None and eigrl.v1 >= eigrl.v2:
+        raise ValueError(f"EIGRL V1 ({eigrl.v1}) must be strictly less than V2 ({eigrl.v2}).")
+
     na = K_aa.shape[0]
     if na == 0:
         empty = np.zeros(0, dtype=float)
+        empty_b = np.zeros(0, dtype=bool)
         empty2 = np.zeros((0, 0), dtype=float)
-        return ReadResult(empty, empty2, np.zeros(0, dtype=int), "NONE", 0.0, empty2, empty2, empty2, 0, 0, 0.0, empty)
+        return ReadResult(
+            empty, empty2, np.zeros(0, dtype=int), "NONE", 0.0, empty2, empty2, empty2,
+            0, 0.0, 0, 0, 0.0, 0, True, "VERIFIED (0 DOFs)", empty_b, empty_b, 0, empty,
+        )
 
     tr_k = float(np.trace(np.abs(K_aa)))
     tr_m = float(np.trace(np.abs(M_aa)))
     if tr_m <= 1e-30:
         raise ValueError("Mass matrix M_aa has zero trace — no dynamic modes exist.")
     scale_lam = tr_k / tr_m if tr_k > 0.0 else 1.0
-    sigma = -max(10.0, 1e-3 * scale_lam)
+    sigma = -max(1e-3 * scale_lam, 1e-6)
 
     # 8.2 & 8.3 Lower Sturm sequence check via Bunch-Kaufman LDL^T (DCMP)
     K_sigma = symmetrize(K_aa - sigma * M_aa)
     L_fac, D_fac, _ = la.ldl(K_sigma, lower=True)
     d_eigs = la.eigvalsh(symmetrize(D_fac))
-    sturm_low = int(np.sum(d_eigs < -1e-12))
+    d_scale = max(float(np.max(np.abs(d_eigs))), 1e-300)
+    sturm_low = int(np.sum(d_eigs < -1e-12 * d_scale))
+
+    # Detect massless mechanisms: null(K_aa) ∩ null(M_aa) makes K_sigma singular for every shift!
+    ks_eigs, ks_vecs = la.eigh(K_sigma)
+    ks_scale = max(float(np.max(np.abs(ks_eigs))), 1e-300)
+    null_mask = np.abs(ks_eigs) <= 1e-11 * ks_scale
+    if np.any(null_mask):
+        null_vecs = ks_vecs[:, null_mask]
+        dom_dofs = set()
+        for col in range(null_vecs.shape[1]):
+            v = np.abs(null_vecs[:, col])
+            v_max = float(np.max(v))
+            for idx in np.where(v >= 0.25 * v_max)[0]:
+                lbl = a_dof_labels[idx] if a_dof_labels and idx < len(a_dof_labels) else f"a[{idx}]"
+                dom_dofs.add(lbl)
+        dof_str = ", ".join(sorted(dom_dofs)[:8])
+        raise ValueError(
+            f"USER FATAL MESSAGE 9137 (READ): Massless mechanism detected in null(K) ∩ null(M) "
+            f"(DOFs: {dof_str}) — shifted matrix K_σ = K_aa - σ M_aa is singular for every shift σ. "
+            f"Add rotary inertia (CONM2 Ixx/Iyy/Izz), switch to consistent mass (COUPMASS=+1), "
+            f"or constrain/omit the massless mechanism DOFs."
+        )
 
     # Determine numerical rank of M_aa (handles massless DOFs if not Guyan-condensed)
     m_eigs = la.eigvalsh(M_aa)
     m_max = float(np.max(np.abs(m_eigs)))
-    m_rank = int(np.sum(m_eigs > 1e-12 * m_max))
+    m_rank = int(np.sum(np.abs(m_eigs) > 1e-12 * m_max))
+    m_is_pd = bool(np.min(m_eigs) > 1e-12 * m_max)
 
-    # 8.4 & 8.5 Eigenvalue extraction via SciPy ARPACK Lanczos (eigsh) or Shift-Invert eigh
-    use_lanczos = (
+    # 8.4 & 8.5 Eigenvalue extraction via SciPy ARPACK Lanczos (eigsh) or dense LAPACK eigh
+    # ARPACK needs k < ncv <= rank(M_aa) when M_aa is singular; fall back safely on breakdown
+    can_use_lanczos = (
         eigrl.nd is not None
         and 0 < eigrl.nd < min(na, m_rank)
+        and (m_is_pd or eigrl.nd + 2 <= m_rank)
         and eigrl.v1 is None
         and eigrl.v2 is None
+        and sturm_low == 0
     )
-    if use_lanczos:
-        # ARPACK Shift-and-Invert Lanczos (NASTRAN EIGRL)
+
+    raw_lams = None
+    raw_vecs = None
+    solver_used = ""
+    if can_use_lanczos:
         K_sp = sp.csc_matrix(K_aa)
         M_sp = sp.csc_matrix(M_aa)
         v0 = np.random.default_rng(103).standard_normal(na)
-        raw_lams, raw_vecs = spla.eigsh(K_sp, k=eigrl.nd, M=M_sp, sigma=sigma, which="LM", v0=v0)
-        solver_used = "scipy.sparse.linalg.eigsh (ARPACK Shift-Invert Lanczos)"
-    elif m_rank == na:
-        # Full-spectrum generalized symmetric eigensolver (NASTRAN EIGR Householder/Givens)
-        raw_lams, raw_vecs = la.eigh(K_aa, M_aa)
-        solver_used = "scipy.linalg.eigh (LAPACK Generalized Symmetric)"
-    else:
-        # Shift-and-Invert generalized symmetric solve handling singular/massless M_aa
-        thetas, vecs_all = la.eigh(M_aa, K_sigma)
-        valid = thetas > 1e-13 * float(np.max(np.abs(thetas)))
-        raw_lams = sigma + 1.0 / thetas[valid]
-        raw_vecs = vecs_all[:, valid]
-        solver_used = "scipy.linalg.eigh (Shift-Invert Pencil for Semi-Definite M_aa)"
+        ncv = min(m_rank, max(2 * eigrl.nd + 1, 20)) if not m_is_pd else None
+        try:
+            raw_lams, raw_vecs = spla.eigsh(
+                K_sp, k=eigrl.nd, M=M_sp, sigma=sigma, which="LM", v0=v0, ncv=ncv
+            )
+            solver_used = "scipy.sparse.linalg.eigsh (ARPACK Shift-Invert Lanczos, SuperLU)"
+        except (spla.ArpackError, spla.ArpackNoConvergence):
+            if na > 500:
+                raise
+            raw_lams = None
+
+    if raw_lams is None:
+        if m_is_pd:
+            raw_lams, raw_vecs = la.eigh(K_aa, M_aa)
+            solver_used = "scipy.linalg.eigh (LAPACK Generalized Symmetric)"
+        else:
+            # Shift-and-Invert generalized symmetric solve handling semi-definite M_aa (massless DOFs)
+            thetas, vecs_all = la.eigh(M_aa, K_sigma)
+            # Filter out zero-mass infinite eigenvalues (|theta| ~ 0), preserving negative eigenvalues
+            valid = np.abs(thetas) > 1e-13 * float(np.max(np.abs(thetas)))
+            raw_lams = sigma + 1.0 / thetas[valid]
+            raw_vecs = vecs_all[:, valid]
+            solver_used = "scipy.linalg.eigh (Shift-Invert Pencil for Semi-Definite M_aa)"
 
     # Rayleigh quotient refinement guarantees exact consistency with K_hh = Lambda * M_hh
     m_norms = np.diag(raw_vecs.T @ M_aa @ raw_vecs)
     k_norms = np.diag(raw_vecs.T @ K_aa @ raw_vecs)
-    refined_lams = np.where(m_norms > 1e-30, k_norms / m_norms, raw_lams)
+    refined_lams = np.where(np.abs(m_norms) > 1e-30, k_norms / m_norms, raw_lams)
 
     # Extraction order in shift-and-invert follows largest |1 / (lambda - sigma)| first
     theta_mag = 1.0 / np.maximum(np.abs(refined_lams - sigma), 1e-30)
@@ -883,25 +1063,65 @@ def step8_read_eigensolver(K_aa: np.ndarray, M_aa: np.ndarray, eigrl: EigrlCard)
     phi_a = raw_vecs[:, order]
     ext_orders = ext_rank_map[order]
 
+    # Classify rigid-body roundoff vs genuinely negative eigenvalues before window filtering
+    lam_ref_scale = max(float(np.max(np.abs(lambdas))) if len(lambdas) else 0.0, scale_lam, 1.0)
+    rb_tol = 1e-8 * lam_ref_scale
+
     # Filter by EIGRL frequency window [V1, V2] and desired mode count ND
-    freqs_hz = np.sqrt(np.maximum(0.0, lambdas)) / (2.0 * np.pi)
+    # Signed frequency: negative eigenvalues map to -sqrt(|lam|)/(2pi) so V1>=0 excludes them cleanly
+    signed_freqs_hz = np.where(
+        lambdas < -rb_tol,
+        -np.sqrt(np.abs(lambdas)) / (2.0 * np.pi),
+        np.sqrt(np.maximum(0.0, lambdas)) / (2.0 * np.pi),
+    )
     mask = np.ones(len(lambdas), dtype=bool)
     if eigrl.v1 is not None:
-        mask &= freqs_hz >= eigrl.v1 - 1e-9
+        mask &= signed_freqs_hz >= eigrl.v1 - 1e-9
     if eigrl.v2 is not None:
-        mask &= freqs_hz <= eigrl.v2 + 1e-9
+        mask &= signed_freqs_hz <= eigrl.v2 + 1e-9
     lambdas = lambdas[mask]
     phi_a = phi_a[:, mask]
     ext_orders = ext_orders[mask]
 
+    nd_truncated = eigrl.nd is not None and len(lambdas) > eigrl.nd
     if eigrl.nd is not None:
         lambdas = lambdas[: eigrl.nd]
         phi_a = phi_a[:, : eigrl.nd]
         ext_orders = ext_orders[: eigrl.nd]
 
-    # Upper Sturm sequence verification via Bunch-Kaufman LDL^T
-    sigma_high = max(float(np.max(lambdas)) * 1.02 + 1.0, 1.0) if len(lambdas) > 0 else 1.0
+    is_rigid_body = np.abs(lambdas) <= rb_tol
+    is_negative_eig = lambdas < -rb_tol
+    negative_mode_count = int(np.sum(is_negative_eig))
+
+    # Sturm sequence verification across the ACTUAL extracted band [sigma_band_low, sigma_high]
+    if eigrl.v1 is not None:
+        sigma_band_low = (
+            -((2.0 * np.pi * eigrl.v1) ** 2) if eigrl.v1 < 0.0 else (2.0 * np.pi * eigrl.v1) ** 2 * (1.0 - 1e-6) - 1e-9 * lam_ref_scale
+        )
+        sturm_band_low = sturm_count_ldl(K_aa, M_aa, sigma_band_low)
+    else:
+        sigma_band_low = sigma
+        sturm_band_low = sturm_low
+
+    if eigrl.v2 is not None and not nd_truncated:
+        sigma_high = (2.0 * np.pi * eigrl.v2) ** 2 * (1.0 + 1e-6) + 1e-9 * lam_ref_scale
+    elif len(lambdas) > 0:
+        lam_max = float(np.max(lambdas))
+        sigma_high = max(lam_max * 1.02 + 1e-6 * lam_ref_scale, 1e-6 * lam_ref_scale)
+    else:
+        sigma_high = 1e-6 * lam_ref_scale
+
     sturm_high = sturm_count_ldl(K_aa, M_aa, sigma_high)
+    sturm_expected = max(0, sturm_high - sturm_band_low)
+    if sturm_expected == len(lambdas):
+        sturm_verified = True
+        sturm_status = f"VERIFIED ({len(lambdas)}/{sturm_expected} modes in band; 0 missed)"
+    elif eigrl.nd is not None and len(lambdas) == eigrl.nd and sturm_expected > eigrl.nd:
+        sturm_verified = True
+        sturm_status = f"TRUNCATED BY ND ({len(lambdas)} returned; {sturm_expected} exist below σ_high)"
+    else:
+        sturm_verified = False
+        sturm_status = f"MISMATCH ({len(lambdas)} extracted vs {sturm_expected} Sturm count in band)"
 
     # Backward-error eigenpair residuals: ||K phi - lam M phi||_2 / ((||K||_F + |lam| ||M||_F) ||phi||_2)
     k_frob = float(la.norm(K_aa, "fro"))
@@ -921,8 +1141,16 @@ def step8_read_eigensolver(K_aa: np.ndarray, M_aa: np.ndarray, eigrl: EigrlCard)
         L_factor=L_fac,
         D_factor=D_fac,
         sturm_low_count=sturm_low,
+        sturm_band_low_shift=sigma_band_low,
+        sturm_band_low_count=sturm_band_low,
         sturm_high_count=sturm_high,
         sturm_high_shift=sigma_high,
+        sturm_expected_count=sturm_expected,
+        sturm_verified=sturm_verified,
+        sturm_status=sturm_status,
+        is_rigid_body=is_rigid_body,
+        is_negative_eig=is_negative_eig,
+        negative_mode_count=negative_mode_count,
         residuals=residuals,
     )
 
@@ -1156,21 +1384,27 @@ def step12_format_f06_output(res: Sol103Result, print_all_modes: bool = True) ->
     lines.append(
         f"  Shift & Sturm:  sigma = {res.read.shift_used:.4e}   |   "
         f"nu(sigma)={res.read.sturm_low_count}, nu({res.read.sturm_high_shift:.3e})={res.read.sturm_high_count}   |   "
-        f"Max M-Ortho Err: {res.modal.max_m_ortho_err:.2e}   |   Max Residual: {max_res:.2e}"
+        f"{res.read.sturm_status}"
     )
+    lines.append(
+        f"  Quality Checks: Max M-Ortho Err: {res.modal.max_m_ortho_err:.2e}   |   Max Residual: {max_res:.2e}"
+    )
+    for warn in res.sce.autospc_warnings:
+        lines.append(f"  {warn}")
 
-    # GPWG Summary
-    lines.append("\n                   O U T P U T   F R O M   G R I D   P O I N T   W E I G H T   G E N E R A T O R")
-    ref = tuple(res.gpwg.ref_point.tolist())
-    cg = tuple(res.gpwg.cg.tolist())
-    pi = res.gpwg.principal_inertias
-    lines.append(f"  Reference Point (GRDPNT={res.model.grdpnt}): {ref}")
-    lines.append(f"  Total Mass: {res.gpwg.total_mass:.6f} kg   |   Center of Gravity (CG): "
-                 f"({cg[0]:.6f}, {cg[1]:.6f}, {cg[2]:.6f}) m")
-    lines.append(f"  Principal Inertias about CG: ({pi[0]:.6f}, {pi[1]:.6f}, {pi[2]:.6f}) kg*m^2")
+    # GPWG Summary (input weight/mass units, WTMASS divided out per MSC Nastran GPWG)
+    if res.model.grdpnt != -1:
+        lines.append("\n                   O U T P U T   F R O M   G R I D   P O I N T   W E I G H T   G E N E R A T O R")
+        ref = tuple(res.gpwg.ref_point.tolist())
+        cg = tuple(res.gpwg.cg.tolist())
+        pi = res.gpwg.principal_inertias
+        lines.append(f"  Reference Point (GRDPNT={res.model.grdpnt}): {ref}   (input units; PARAM,WTMASS={res.model.wtmass:g})")
+        lines.append(f"  Total Weight/Mass: {res.gpwg.total_mass:.6f}   |   Center of Gravity (CG): "
+                     f"({cg[0]:.6f}, {cg[1]:.6f}, {cg[2]:.6f})")
+        lines.append(f"  Principal Inertias about CG: ({pi[0]:.6f}, {pi[1]:.6f}, {pi[2]:.6f})")
 
-    if res.rbmg.active:
-        lines.append(f"\n  [Step 7: RBMG1-RBMG4 SUPORT Check]  max |X| / |K_rr| = {res.rbmg.max_epsilon:.3e}  (PASS: < 1e-10)")
+    if res.rbmg.active or len(res.rbmg.r_in_a) > 0:
+        lines.append(f"\n  [Step 7: RBMG1-RBMG4 SUPORT Check]  {res.rbmg.status_msg}")
 
     # LAMA — Real Eigenvalues Table
     lines.append("\n                                         R E A L   E I G E N V A L U E S")
@@ -1182,11 +1416,14 @@ def step12_format_f06_output(res: Sol103Result, print_all_modes: bool = True) ->
     )
     lines.append("  " + "-" * 112)
     for i, lam in enumerate(res.read.eigenvalues):
-        lam_disp = 0.0 if abs(lam) < 1e-10 else float(lam)
+        is_neg = bool(res.read.is_negative_eig[i])
+        is_rb = bool(res.read.is_rigid_body[i])
+        lam_disp = 0.0 if is_rb else float(lam)
+        neg_tag = "  [NEG EIG]" if is_neg else ""
         lines.append(
             f"  {i + 1:4d}      {int(res.read.extraction_order[i]):4d}     "
             f"{lam_disp:16.6E}    {res.modal.radians[i]:16.6E}    {res.modal.cycles_hz[i]:16.6E}    "
-            f"{res.modal.gen_mass[i]:16.6E}    {res.modal.gen_stiff[i]:16.6E}"
+            f"{res.modal.gen_mass[i]:16.6E}    {res.modal.gen_stiff[i]:16.6E}{neg_tag}"
         )
 
     # OUGV1 — Real Eigenvectors
@@ -1235,7 +1472,11 @@ def run_sol103(model: NastranModel) -> Sol103Result:
     rbmg = step7_rigid_body_support(uset, smp)
 
     # STEP 8: Real Eigenvalue Extraction — SciPy Lanczos (eigsh) / eigh + Sturm Check (READ)
-    read_res = step8_read_eigensolver(smp.K_aa, smp.M_aa, model.eigrl)
+    a_dof_labels = [
+        f"G{uset.index_dof[int(g)][0]}:{DOF_LABELS[uset.index_dof[int(g)][1] - 1]}"
+        for g in smp.a_global
+    ]
+    read_res = step8_read_eigensolver(smp.K_aa, smp.M_aa, model.eigrl, a_dof_labels=a_dof_labels)
 
     # STEP 9: Eigenvector Normalization & Generalized Properties (READ / MODERS)
     modal = step9_normalize_and_generalized_props(smp.K_aa, smp.M_aa, read_res, model.eigrl.norm)
@@ -1276,7 +1517,7 @@ def build_beam_properties() -> Tuple[float, Mat1, PBar]:
     A = b * h
     Iz = h * (b**3) / 12.0   # Bending in xy-plane (stiffer)
     Iy = b * (h**3) / 12.0   # Bending in xz-plane (softer)
-    J = 0.229 * b * (h**3)   # Saint-Venant rectangular torsion constant (b/h = 2)
+    J = rectangular_torsion_J(b, h)
     pbar = PBar(pid=1, mid=1, A=A, Iz=Iz, Iy=Iy, J=J)
     return L, mat, pbar
 

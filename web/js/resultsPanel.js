@@ -84,7 +84,9 @@ export class ResultsPanel {
     modes.forEach((m, idx) => {
       const tr = document.createElement("tr");
       tr.className = `mode-row ${idx === this.selectedModeIdx ? "selected" : ""}`;
-      const badge = m.is_rigid_body
+      const badge = m.is_negative_eig
+        ? `<span style="color:#f87171;font-size:10px;font-weight:700"> (NEG λ)</span>`
+        : m.is_rigid_body
         ? `<span style="color:#94a3b8;font-size:10px"> (RB)</span>`
         : m.analytical_desc
         ? `<span style="color:#34d399;font-size:10px"> · ${m.analytical_desc}</span>`

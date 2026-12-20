@@ -20,10 +20,12 @@ import uuid
 
 import numpy as np
 import scipy.linalg as la
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+import math
 import uvicorn
 
 import sol103_beam as sol
@@ -34,68 +36,141 @@ WEB_DIR = APP_DIR / "web"
 app = FastAPI(title="NASTRAN SOL 103 Interactive Educational Explorer")
 
 
+def _sanitize_for_json(obj: Any) -> Any:
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return str(obj)
+    if isinstance(obj, Exception):
+        return str(obj)
+    if isinstance(obj, dict):
+        return {k: _sanitize_for_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_for_json(v) for v in obj]
+    return obj
+
+
+@app.exception_handler(RequestValidationError)
+async def validation_exception_handler(_request: Request, exc: RequestValidationError) -> JSONResponse:
+    return JSONResponse(status_code=422, content={"detail": _sanitize_for_json(exc.errors())})
+
+
 # =============================================================================
 # REQUEST SCHEMAS (Exposes ALL Configurable Parameters from sol103_beam.py)
 # =============================================================================
 
 class MassConfig(BaseModel):
-    m: float = 5.0
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    m: float = Field(5.0, ge=0.0, le=1e30)
     offset: Tuple[float, float, float] = (0.0, 0.0, 0.0)
-    Ixx: float = 0.05
-    Iyy: float = 0.04
-    Izz: float = 0.03
-    Iyx: float = 0.0
-    Izx: float = 0.0
-    Izy: float = 0.0
+    Ixx: float = Field(0.05, ge=0.0, le=1e30)
+    Iyy: float = Field(0.04, ge=0.0, le=1e30)
+    Izz: float = Field(0.03, ge=0.0, le=1e30)
+    Iyx: float = Field(0.0, ge=-1e30, le=1e30)
+    Izx: float = Field(0.0, ge=-1e30, le=1e30)
+    Izy: float = Field(0.0, ge=-1e30, le=1e30)
+
+    @model_validator(mode="after")
+    def _validate_inertia_psd(self) -> "MassConfig":
+        I_cg = np.array(
+            [
+                [self.Ixx, -self.Iyx, -self.Izx],
+                [-self.Iyx, self.Iyy, -self.Izy],
+                [-self.Izx, -self.Izy, self.Izz],
+            ],
+            dtype=float,
+        )
+        eigs = la.eigvalsh(I_cg)
+        scale = max(float(np.max(np.abs(eigs))), 1.0)
+        if float(np.min(eigs)) < -1e-12 * scale:
+            raise ValueError(
+                f"CONM2 inertia tensor is not positive semi-definite (min eigenvalue = {float(np.min(eigs)):.3e})."
+            )
+        return self
 
 
 class MaterialConfig(BaseModel):
-    E: float = 2.1e11
-    nu: float = 0.30
-    rho: float = 0.0
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    E: float = Field(2.1e11, gt=0.0, le=1e30)
+    nu: float = Field(0.30, gt=-1.0, lt=0.5)
+    rho: float = Field(0.0, ge=0.0, le=1e30)
 
 
 class DofSelection(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     gid: int
     comps: List[int] = Field(default_factory=list)
 
+    @model_validator(mode="after")
+    def _validate_comps(self) -> "DofSelection":
+        bad = [c for c in self.comps if c < 1 or c > 6]
+        if bad:
+            raise ValueError(f"Invalid DOF component(s) {bad} on grid {self.gid}; must be in 1..6.")
+        return self
+
 
 class MPCTermConfig(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     gid: int
-    comp: int
-    coeff: float
+    comp: int = Field(..., ge=1, le=6)
+    coeff: float = Field(..., ge=-1e30, le=1e30)
 
 
 class MPCEquationConfig(BaseModel):
-    terms: List[MPCTermConfig]
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    terms: List[MPCTermConfig] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_dependent_coeff(self) -> "MPCEquationConfig":
+        if abs(self.terms[0].coeff) == 0.0:
+            raise ValueError(
+                f"MPC dependent term (first term, grid {self.terms[0].gid} comp {self.terms[0].comp}) "
+                f"must have a non-zero coefficient."
+            )
+        return self
 
 
 class EigrlConfig(BaseModel):
-    v1: Optional[float] = None
-    v2: Optional[float] = None
-    nd: Optional[int] = 12
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    v1: Optional[float] = Field(None, ge=-1e12, le=1e12)
+    v2: Optional[float] = Field(None, ge=-1e12, le=1e12)
+    nd: Optional[int] = Field(12, ge=1, le=1000)
     norm: Literal["MASS", "MAX"] = "MASS"
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> "EigrlConfig":
+        if self.v1 is not None and self.v2 is not None and self.v1 >= self.v2:
+            raise ValueError(f"EIGRL V1 ({self.v1}) must be strictly less than V2 ({self.v2}).")
+        return self
 
 
 class ParamConfig(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     coupmass: Literal[-1, 1] = -1
-    wtmass: float = 1.0
+    wtmass: float = Field(1.0, gt=0.0, le=1e30)
     autospc: bool = True
-    epzero: float = 1e-8
+    epzero: float = Field(1e-8, gt=0.0, lt=1.0)
     grdpnt: int = 0
 
 
 class SolveRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
     title: str = "Custom SOL 103 Beam Model"
-    length: float = Field(1.0, gt=0.0)
+    length: float = Field(1.0, gt=0.0, le=1e12)
     num_elements: int = Field(1, ge=1, le=40)
     section_mode: Literal["rect", "custom"] = "rect"
-    width_b: float = Field(0.04, gt=0.0)
-    height_h: float = Field(0.02, gt=0.0)
-    A: float = Field(8.0e-4, gt=0.0)
-    Iz: float = Field(1.0666666667e-7, gt=0.0)
-    Iy: float = Field(2.6666666667e-8, gt=0.0)
-    J: float = Field(7.328e-8, gt=0.0)
+    width_b: float = Field(0.04, gt=0.0, le=1e8)
+    height_h: float = Field(0.02, gt=0.0, le=1e8)
+    A: float = Field(8.0e-4, gt=0.0, le=1e16)
+    Iz: float = Field(1.0666666667e-7, gt=0.0, le=1e30)
+    Iy: float = Field(2.6666666667e-8, gt=0.0, le=1e30)
+    J: float = Field(7.3241666667e-8, gt=0.0, le=1e30)
     orientation: Tuple[float, float, float] = (0.0, 1.0, 0.0)
     material: MaterialConfig = Field(default_factory=MaterialConfig)
     mass_start: MassConfig = Field(default_factory=MassConfig)
@@ -107,6 +182,46 @@ class SolveRequest(BaseModel):
     suports: List[DofSelection] = Field(default_factory=list)
     eigrl: EigrlConfig = Field(default_factory=EigrlConfig)
     params: ParamConfig = Field(default_factory=ParamConfig)
+
+    @model_validator(mode="after")
+    def _validate_topology_and_refs(self) -> "SolveRequest":
+        end_gid = self.num_elements + 1
+        valid_gids = set(range(1, end_gid + 1))
+
+        # Orientation vector must not be collinear with beam axis (1, 0, 0)
+        v = np.asarray(self.orientation, dtype=float)
+        if float(np.linalg.norm(np.cross(np.array([1.0, 0.0, 0.0]), v))) <= 1e-12:
+            raise ValueError("CBAR orientation vector v is zero or collinear with the beam X-axis.")
+
+        def check_gid(gid: int, context: str) -> int:
+            resolved = end_gid if gid == -1 else gid
+            if resolved not in valid_gids:
+                raise ValueError(
+                    f"Invalid Grid ID {gid} in {context}; valid grid IDs for {self.num_elements} element(s) are 1..{end_gid} (or -1 for end grid)."
+                )
+            return resolved
+
+        for item in self.spcs:
+            check_gid(item.gid, "SPC")
+        for item in self.omits:
+            check_gid(item.gid, "OMIT")
+        for item in self.suports:
+            check_gid(item.gid, "SUPORT")
+        for eq_idx, eq in enumerate(self.mpcs):
+            seen = set()
+            for t in eq.terms:
+                rgid = check_gid(t.gid, f"MPC #{eq_idx + 1}")
+                if (rgid, t.comp) in seen:
+                    raise ValueError(
+                        f"MPC #{eq_idx + 1} references Grid {rgid} comp {t.comp} more than once."
+                    )
+                seen.add((rgid, t.comp))
+
+        if self.params.grdpnt not in (-1, 0) and self.params.grdpnt not in valid_gids:
+            raise ValueError(
+                f"Invalid PARAM,GRDPNT={self.params.grdpnt}; must be 0 (origin), -1 (off), or a valid grid ID 1..{end_gid}."
+            )
+        return self
 
 
 # =============================================================================
@@ -210,10 +325,7 @@ def build_nastran_model(req: SolveRequest) -> Tuple[sol.NastranModel, float, flo
         A = b * h
         Iz = h * (b**3) / 12.0
         Iy = b * (h**3) / 12.0
-        # Roark's rectangular torsion approximation (exact 0.229 for b/h=2, symmetric in b,h)
-        long_s, short_s = max(b, h), min(b, h)
-        r = short_s / long_s
-        J = long_s * (short_s**3) * (1.0 / 3.0 - 0.21 * r * (1.0 - (r**4) / 12.0))
+        J = sol.rectangular_torsion_J(b, h)
     else:
         b, h = req.width_b, req.height_h
         A, Iz, Iy, J = req.A, req.Iz, req.Iy, req.J
@@ -262,37 +374,20 @@ def build_nastran_model(req: SolveRequest) -> Tuple[sol.NastranModel, float, flo
             )
         )
 
-    valid_gids = {g.gid for g in grids}
-    spcs = [
-        (_resolve_gid(item.gid, end_gid), sorted(set(c for c in item.comps if 1 <= c <= 6)))
-        for item in req.spcs
-        if item.comps and _resolve_gid(item.gid, end_gid) in valid_gids
-    ]
-    omits = [
-        (_resolve_gid(item.gid, end_gid), sorted(set(c for c in item.comps if 1 <= c <= 6)))
-        for item in req.omits
-        if item.comps and _resolve_gid(item.gid, end_gid) in valid_gids
-    ]
+    # All grid IDs, components, MPC terms, and GRDPNT are strictly validated by Pydantic (no silent filtering!)
+    spcs = [(_resolve_gid(item.gid, end_gid), sorted(set(item.comps))) for item in req.spcs if item.comps]
+    omits = [(_resolve_gid(item.gid, end_gid), sorted(set(item.comps))) for item in req.omits if item.comps]
     if req.omit_interior_rotations and n_elem > 1:
         for gid in range(2, end_gid):
             omits.append((gid, [4, 5, 6]))
 
-    suports = [
-        (_resolve_gid(item.gid, end_gid), sorted(set(c for c in item.comps if 1 <= c <= 6)))
-        for item in req.suports
-        if item.comps and _resolve_gid(item.gid, end_gid) in valid_gids
+    suports = [(_resolve_gid(item.gid, end_gid), sorted(set(item.comps))) for item in req.suports if item.comps]
+    mpcs = [
+        sol.MPCEquation(terms=[(_resolve_gid(t.gid, end_gid), t.comp, t.coeff) for t in eq.terms])
+        for eq in req.mpcs
     ]
-    mpcs = []
-    for eq in req.mpcs:
-        terms = [
-            (_resolve_gid(t.gid, end_gid), t.comp, t.coeff)
-            for t in eq.terms
-            if _resolve_gid(t.gid, end_gid) in valid_gids and 1 <= t.comp <= 6 and abs(t.coeff) > 0.0
-        ]
-        if len(terms) >= 2:
-            mpcs.append(sol.MPCEquation(terms=terms))
 
-    grdpnt = req.params.grdpnt if req.params.grdpnt in valid_gids else 0
+    grdpnt = req.params.grdpnt
 
     model = sol.NastranModel(
         title=req.title,
@@ -315,17 +410,34 @@ def build_nastran_model(req: SolveRequest) -> Tuple[sol.NastranModel, float, flo
     return model, b, h
 
 
-def compute_analytical_reference(req: SolveRequest, model: sol.NastranModel) -> Optional[List[Tuple[str, float]]]:
+def compute_analytical_reference(
+    req: SolveRequest, res: sol.Sol103Result
+) -> Optional[List[Tuple[str, float]]]:
     """
     When the model matches one of the exact closed-form single-element analytical
-    benchmarks (massless beam, no CG offset, equal end masses or cantilever tip mass),
-    return sorted [(description, freq_hz)] for side-by-side comparison.
+    benchmarks (massless beam, axis-aligned local bending planes, no CG offset,
+    no AUTOSPC alterations), return the sorted [(description, freq_hz)] list
+    filtered by the same EIGRL [V1, V2] and ND settings.
     """
+    model = res.model
     if req.num_elements != 1 or req.material.rho != 0.0 or req.params.wtmass != 1.0:
+        return None
+    if res.sce.autospc_dofs:
         return None
     if any(abs(c) > 0 for c in req.mass_start.offset) or any(abs(c) > 0 for c in req.mass_end.offset):
         return None
-    if any(abs(v) > 0 for v in (req.mass_start.Iyx, req.mass_start.Izx, req.mass_start.Izy, req.mass_end.Iyx, req.mass_end.Izx, req.mass_end.Izy)):
+    if any(
+        abs(v) > 0
+        for v in (
+            req.mass_start.Iyx, req.mass_start.Izx, req.mass_start.Izy,
+            req.mass_end.Iyx, req.mass_end.Izx, req.mass_end.Izy,
+        )
+    ):
+        return None
+
+    # Local bending axes must align with global y/z so Iz couples with Izz and Iy with Iyy
+    vx, vy, vz = req.orientation
+    if abs(vz) > 1e-12 or abs(vy) <= 1e-12:
         return None
 
     L = req.length
@@ -333,6 +445,8 @@ def compute_analytical_reference(req: SolveRequest, model: sol.NastranModel) -> 
     pbar = model.pbars[1]
     two_pi = 2.0 * np.pi
     spc_map = {gid: set(comps) for gid, comps in model.spcs}
+
+    refs: Optional[List[Tuple[str, float]]] = None
 
     # Case A: Free-Free equal end masses with positive rotary inertias, no SPCs, no MPCs
     ms, me = req.mass_start, req.mass_end
@@ -364,11 +478,9 @@ def compute_analytical_reference(req: SolveRequest, model: sol.NastranModel) -> 
             ("Antisym. S-Bending (xy)", float(np.sqrt(24.0 * mat.E * pbar.Iz / (m * L**3) + 6.0 * mat.E * pbar.Iz / (Izz * L)) / two_pi)),
             ("Axial Stretch (Tx)", float(np.sqrt(2.0 * mat.E * pbar.A / (m * L)) / two_pi)),
         ]
-        refs.sort(key=lambda x: x[1])
-        return refs
 
     # Case B: Cantilever (Grid 1 fixed 1..6, Grid 2 point mass m with I_rot=0)
-    if (
+    elif (
         spc_map.get(1) == {1, 2, 3, 4, 5, 6}
         and not spc_map.get(2)
         and not model.mpcs
@@ -383,10 +495,19 @@ def compute_analytical_reference(req: SolveRequest, model: sol.NastranModel) -> 
             ("Cantilever Bending (xy)", float(np.sqrt(3.0 * mat.E * pbar.Iz / (m * L**3)) / two_pi)),
             ("Cantilever Axial (x)", float(np.sqrt(mat.E * pbar.A / (m * L)) / two_pi)),
         ]
-        refs.sort(key=lambda x: x[1])
-        return refs
 
-    return None
+    if refs is None:
+        return None
+
+    refs.sort(key=lambda x: x[1])
+    # Apply the exact same EIGRL [V1, V2] and ND window as Step 8
+    if req.eigrl.v1 is not None:
+        refs = [r for r in refs if r[1] >= req.eigrl.v1 - 1e-9]
+    if req.eigrl.v2 is not None:
+        refs = [r for r in refs if r[1] <= req.eigrl.v2 + 1e-9]
+    if req.eigrl.nd is not None:
+        refs = refs[: req.eigrl.nd]
+    return refs
 
 
 # =============================================================================
@@ -825,6 +946,7 @@ def assemble_educational_payload(
             "equation": "u_s = 0  ⇒  (K_ff - λ M_ff) φ_f = 0",
             "metrics": [
                 _info_metric("AUTOSPC Detected (GPST)", len(res.sce.autospc_dofs), "s-set (sg)", "Singular DOFs flagged by GPSP where stiffness eigenvalue ratio μ_k / μ_max < EPZERO."),
+                _info_metric("o-set Reclassifications", len(res.sce.autospc_warnings), "o-set → s-set", " | ".join(res.sce.autospc_warnings) if res.sce.autospc_warnings else "No OMIT (o-set) DOFs were reclassified by AUTOSPC. Singular SUPORT (r-set) DOFs raise a fatal error."),
                 _info_metric("Total s-set Constrained", len(res.sce.s_in_n), "s-set", "Combined count of user SPC/PS constraints (sb) and AUTOSPC singularities (sg) removed from n-set."),
                 _info_metric("Dimension Reduction", f"{len(uset.n_set)} → {len(res.sce.f_in_n)}", "n-set → f-set", "DOF count transition from n-set to unconstrained free f-set (n_f = n_n - n_s)."),
                 _info_metric("PARAM,EPZERO", f"{res.model.epzero:.1e}", "GPSP", "Stiffness ratio threshold below which a grid DOF is declared singular by GPSP."),
@@ -978,10 +1100,10 @@ def assemble_educational_payload(
             "title": "Rigid-Body / Support Processing (SUPORT)",
             "modules": ["RBMG1", "RBMG2", "RBMG3", "RBMG4"],
             "sets": ["a-set", "r-set", "l-set"],
-            "summary": "When SUPORT (r-set) DOFs are specified, partitions a = l ∪ r, computes rigid-body transformation D = -K_ll⁻¹ K_lr, validates stress-free rigid-body equilibrium X ≈ 0, and builds reduced rigid-body mass MR.",
+            "summary": "When SUPORT (r-set) DOFs are specified, partitions a = l ∪ r, computes rigid-body transformation D = -K_ll⁻¹ K_lr, validates stress-free rigid-body equilibrium X ≈ 0, and builds reduced rigid-body mass MR. With modern EIGRL (Lanczos), SUPORT is a diagnostic grounding check.",
             "equation": "D = -K_ll^{-1} K_lr,    X = K_rr + K_rl D ≈ 0,    m_r = M_rr + M_rl D + D^T M_lr + D^T M_ll D",
             "metrics": [
-                _info_metric("SUPORT Active", "Yes" if res.rbmg.active else "No (a = l)", "r-set", "With modern Shift-Invert Lanczos, SUPORT is optional; when active, RBMG verifies grounding quality."),
+                _info_metric("SUPORT Verdict", res.rbmg.status_msg, "r-set", "Pass/fail verdict of the RBMG rigid-body strain-energy check (PASS requires ε < 1e-10 and ≤ 6 SUPORT DOFs)."),
                 _info_metric("r-set / l-set Sizes", f"r={len(res.rbmg.r_in_a)}, l={len(res.rbmg.l_in_a)}", "a-set = r ∪ l", "Partition of analysis set into support reference DOFs (r-set) and leftover elastic DOFs (l-set)."),
                 _info_metric("Rigid-Body Check (EPSILON)", f"{res.rbmg.max_epsilon:.3e}", "r-set", "Normalized max |X| / max |diag(K_rr)|; values < 1e-10 confirm stress-free rigid-body motion without spurious grounding."),
             ],
@@ -1013,7 +1135,7 @@ def assemble_educational_payload(
             "a-set (Permuted)",
             a_lbl,
             a_lbl,
-            "Permuted unit lower-triangular factor L from SciPy's Bunch–Kaufman LDL^T decomposition (`scipy.linalg.ldl`) of K_σ. Used during forward/backward substitution (FBS).",
+            "Permuted unit lower-triangular factor L from SciPy's Bunch–Kaufman LDL^T decomposition (`scipy.linalg.ldl`) of K_σ used for Sturm sequence inertia verification. (Note: SciPy's ARPACK eigsh internally uses SuperLU LU factorization for shift-invert solves.)",
             "P K_σ P^T = L D L^T",
             res.read.L_factor,
         ),
@@ -1051,13 +1173,13 @@ def assemble_educational_payload(
             "title": "Real Eigenvalue Extraction (READ / Lanczos)",
             "modules": ["READ", "REIGL", "DCMP", "FBS"],
             "sets": ["a-set", "h-set (Modes)"],
-            "summary": "Solves the generalized symmetric eigenproblem (K_aa - λ M_aa) φ_a = 0 using Shift-and-Invert Lanczos (ARPACK eigsh for partial spectrum) or LAPACK eigh (full spectrum), with Bunch–Kaufman LDL^T Sturm sequence verification.",
-            "equation": "(K_aa - σ M_aa)^{-1} M_aa φ_a = θ φ_a,    θ = 1 / (λ - σ),    ν(σ) = neg(D)",
+            "summary": "Solves the generalized symmetric eigenproblem (K_aa - λ M_aa) φ_a = 0 using Shift-and-Invert Lanczos (ARPACK eigsh for partial spectrum, SuperLU solves) or LAPACK eigh (full spectrum / frequency window), with Bunch–Kaufman LDL^T Sturm sequence band verification.",
+            "equation": "(K_aa - σ M_aa)^{-1} M_aa φ_a = θ φ_a,    θ = 1 / (λ - σ),    ν(σ_hi) - ν(σ_lo) = modes in band",
             "metrics": [
-                _info_metric("Solver Algorithm", res.read.solver_used, "a-set", "SciPy eigensolver invoked by Step 8: ARPACK Shift-Invert Lanczos (eigsh) for k < rank(M), or LAPACK eigh for full spectrum / frequency windows."),
+                _info_metric("Solver Algorithm", res.read.solver_used, "a-set", "SciPy eigensolver invoked by Step 8: ARPACK Shift-Invert Lanczos (eigsh, using SuperLU) for partial spectrum, or LAPACK eigh for full spectrum / frequency windows."),
                 _info_metric("Shift σ (Lower)", f"{res.read.shift_used:.4e}", "a-set", "Negative frequency-squared shift ensuring K_σ = K_aa - σ M_aa is nonsingular even with rigid-body modes.", "(rad/s)²"),
-                _info_metric("Sturm Count ν(σ_low)", res.read.sturm_low_count, "a-set", "Exact number of eigenvalues strictly below σ_low from Sylvester inertia of D (should be 0 for σ < 0)."),
-                _info_metric("Sturm Count ν(σ_high)", f"{res.read.sturm_high_count} (at {res.read.sturm_high_shift:.2e})", "a-set", "Exact number of eigenvalues strictly below σ_high; proves zero modes were missed in the extracted range."),
+                _info_metric("Sturm Band Check", res.read.sturm_status, "a-set", f"Compares Sylvester inertia count ν(σ_hi={res.read.sturm_high_shift:.2e})={res.read.sturm_high_count} minus ν(σ_lo={res.read.sturm_band_low_shift:.2e})={res.read.sturm_band_low_count} against the extracted mode count."),
+                _info_metric("Negative Eigenvalues", res.read.negative_mode_count, "h-set", "Count of genuinely negative eigenvalues (λ < -rb_tol); non-zero indicates instability or indefinite stiffness/mass."),
                 _info_metric("Extracted Modes", n_modes, "h-set", "Total number of eigenpairs retained after applying EIGRL V1, V2, and ND filters."),
                 _info_metric("Max Eigenpair Residual", f"{max_res:.2e}", "a-set", "Maximum backward error ||K φ - λ M φ||₂ / ((||K||_F + |λ|||M||_F)||φ||₂) across all extracted modes."),
             ],
@@ -1263,7 +1385,7 @@ def assemble_educational_payload(
                 "Rigid-Body 6-DOF",
                 mode_lbl,
                 rb6_lbl,
-                "Effective translational mass (T1–T3, kg) and rotational inertia about GRDPNT (R1–R3, kg·m²) carried by each mode. Summing across all modes equals the total unconstrained structural mass/inertia.",
+                "Effective translational mass (T1–T3) and rotational inertia about GRDPNT (R1–R3) carried by each extracted mode. Summing across all dynamic modes equals the total unconstrained mass/inertia; for truncated modal subsets (e.g., ND < n_a), the sum shows the captured modal effective mass.",
                 "M_{eff,i,d} = (φ_{g,i}^T M_gg d_{g,d})^2 / m_i",
                 res.sdr2.effective_mass,
             ),
@@ -1279,8 +1401,8 @@ def assemble_educational_payload(
             "summary": "Computes modal SPC reaction forces (OQG1), CBAR local element modal forces/moments (OEF1), and modal participation factors & modal effective mass (MEFFMASS).",
             "equation": "Q_s = K_sf Φ_f - M_sf Φ_f Λ,    f_e = k_e T_e Φ_{g,e},    M_{eff} = (Φ_g^T M_gg D_g)^2 / m_i",
             "metrics": [
-                _info_metric("MEFFMASS Captured T1/T2/T3", f"{meff_tot[0]:.3f} / {meff_tot[1]:.3f} / {meff_tot[2]:.3f}", "g-set / h-set", "Sum of translational modal effective masses across extracted modes (equals unconstrained mass in each axis).", "kg"),
-                _info_metric("MEFFMASS Captured R1/R2/R3", f"{meff_tot[3]:.3f} / {meff_tot[4]:.3f} / {meff_tot[5]:.3f}", "g-set / h-set", "Sum of rotational modal effective inertias about GRDPNT across extracted modes.", "kg·m²"),
+                _info_metric("MEFFMASS Captured T1/T2/T3", f"{meff_tot[0]:.3f} / {meff_tot[1]:.3f} / {meff_tot[2]:.3f}", "g-set / h-set", "Sum of translational modal effective masses captured by the extracted modes (approaches total unconstrained mass as all modes are included)."),
+                _info_metric("MEFFMASS Captured R1/R2/R3", f"{meff_tot[3]:.3f} / {meff_tot[4]:.3f} / {meff_tot[5]:.3f}", "g-set / h-set", "Sum of rotational modal effective inertias about GRDPNT captured by the extracted modes."),
                 _info_metric("Max SPC Reaction |Q_s|", f"{float(np.max(np.abs(res.sdr2.Q_g))):.3e}" if len(res.sce.s_in_n) and n_modes else "0.0 (no SPC)", "s-set", "Peak modal reaction force/moment across all constrained DOFs and extracted modes."),
             ],
             "matrices": s11_mats,
@@ -1307,13 +1429,16 @@ def assemble_educational_payload(
 
     _cache_run(run_id, matrices)
 
-    # Analytical benchmark comparison (if applicable)
-    ana_refs = compute_analytical_reference(req, res.model)
+    # Analytical benchmark comparison (filtered & matched by nearest frequency)
+    ana_refs = compute_analytical_reference(req, res)
+    unused_refs = list(ana_refs) if ana_refs is not None else []
 
     # Build final modes payload for both the Results panel and 3D Visualizer
     modes_payload = []
     for i in range(n_modes):
         lam = float(res.read.eigenvalues[i])
+        is_rb = bool(res.read.is_rigid_body[i])
+        is_neg = bool(res.read.is_negative_eig[i])
         freq = float(res.modal.cycles_hz[i])
         omega = float(res.modal.radians[i])
         nodal_disp = []
@@ -1324,20 +1449,26 @@ def assemble_educational_payload(
         ana_desc = None
         ana_hz = None
         ana_err = None
-        if ana_refs is not None and i < len(ana_refs):
-            ana_desc, ana_hz = ana_refs[i]
-            ana_err = abs(freq - ana_hz) if ana_hz == 0.0 else abs(freq - ana_hz) / ana_hz
+        if unused_refs and not is_neg:
+            best_j = min(range(len(unused_refs)), key=lambda j: abs(freq - unused_refs[j][1]))
+            cand_desc, cand_hz = unused_refs[best_j]
+            diff = abs(freq - cand_hz)
+            tol = 1e-2 if cand_hz == 0.0 else 0.05 * cand_hz
+            if diff <= tol:
+                ana_desc, ana_hz = unused_refs.pop(best_j)
+                ana_err = diff if ana_hz == 0.0 else diff / ana_hz
         modes_payload.append(
             {
                 "mode_no": i + 1,
                 "extraction_order": int(res.read.extraction_order[i]),
-                "eigenvalue": 0.0 if abs(lam) < 1e-10 else lam,
+                "eigenvalue": 0.0 if is_rb else lam,
                 "radians": omega,
                 "cycles_hz": freq,
                 "gen_mass": float(res.modal.gen_mass[i]),
                 "gen_stiff": float(res.modal.gen_stiff[i]),
                 "residual": float(res.read.residuals[i]),
-                "is_rigid_body": bool(freq < 1e-3),
+                "is_rigid_body": is_rb,
+                "is_negative_eig": is_neg,
                 "analytical_desc": ana_desc,
                 "analytical_hz": ana_hz,
                 "analytical_err": ana_err,
@@ -1520,8 +1651,10 @@ def solve_model(req: SolveRequest) -> Dict[str, Any]:
         res = sol.run_sol103(model)
         _, payload = assemble_educational_payload(req, res, b_vis, h_vis)
         return payload
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=500, detail=f"Internal solver error: {exc}") from exc
 
 
 def _get_matrix(run_id: str, matrix_id: str) -> StoredMatrix:

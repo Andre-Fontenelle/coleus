@@ -418,9 +418,13 @@ def _cbar_transform(xa: Sequence[float], xb: Sequence[float], v_vec: Sequence[fl
     if L <= 0.0:
         raise ValueError("Zero-length CBAR element.")
     ex = dx / L
-    ez_raw = np.cross(ex, np.asarray(v_vec, dtype=float))
+    v_arr = np.asarray(v_vec, dtype=float)
+    v_norm = float(np.linalg.norm(v_arr))
+    if v_norm <= 0.0:
+        raise ValueError("CBAR orientation vector v must be non-zero.")
+    ez_raw = np.cross(ex, v_arr)
     ez_norm = float(np.linalg.norm(ez_raw))
-    if ez_norm <= 1e-12:
+    if ez_norm <= 1e-6 * v_norm:
         raise ValueError("CBAR orientation vector v is collinear with beam axis.")
     ez = ez_raw / ez_norm
     ey = np.cross(ez, ex)
@@ -687,12 +691,25 @@ def step5_gpsp_and_eliminate_spcs(
             k_blk = K_nn[np.ix_(n_ids, n_ids)]
             eigvals, eigvecs = la.eigh(k_blk)
             max_eig = float(np.max(np.abs(eigvals)))
+            chosen_in_block = set()
             for idx_ev, ev in enumerate(eigvals):
                 ratio = 0.0 if max_eig == 0.0 else float(abs(ev) / max_eig)
                 if max_eig == 0.0 or ratio < model.epzero:
-                    dom = int(np.argmax(np.abs(eigvecs[:, idx_ev])))
+                    ev_abs = np.abs(eigvecs[:, idx_ev])
+                    max_align = float(np.max(ev_abs))
+                    ranked = np.argsort(-ev_abs)
+                    # Pick the strongest unchosen component in this 3x3 block so a 2-D nullspace
+                    # never collides on the same global component twice and leaves a mechanism.
+                    dom = next((int(i) for i in ranked if int(i) not in chosen_in_block), int(ranked[0]))
+                    chosen_in_block.add(dom)
                     comp, g_idx, _ = active_pairs[dom]
                     autospc_dofs.append((grid.gid, comp, ratio))
+                    skew_note = (
+                        f" [SKEWED SINGULARITY: axis alignment {max_align:.3f} < 0.99 — "
+                        f"pinning global {DOF_LABELS[comp - 1]} may couple with and stiffen/alter non-aligned modes]"
+                        if max_eig > 0.0 and max_align < 0.99
+                        else ""
+                    )
                     if model.autospc:
                         if g_idx in r_user_flags:
                             raise ValueError(
@@ -703,12 +720,12 @@ def step5_gpsp_and_eliminate_spcs(
                         if g_idx in o_user_flags:
                             autospc_warnings.append(
                                 f"USER WARNING (GPSP/AUTOSPC): Singular OMIT (o-set) DOF "
-                                f"G{grid.gid}:{DOF_LABELS[comp - 1]} (ratio {ratio:.2e}) was reclassified into s-set."
+                                f"G{grid.gid}:{DOF_LABELS[comp - 1]} (ratio {ratio:.2e}) was reclassified into s-set.{skew_note}"
                             )
                         else:
                             autospc_warnings.append(
                                 f"USER WARNING (GPSP/AUTOSPC): Free (f-set) DOF "
-                                f"G{grid.gid}:{DOF_LABELS[comp - 1]} (ratio {ratio:.2e} < EPZERO={model.epzero:.1e}) was auto-constrained into s-set."
+                                f"G{grid.gid}:{DOF_LABELS[comp - 1]} (ratio {ratio:.2e} < EPZERO={model.epzero:.1e}) was auto-constrained into s-set.{skew_note}"
                             )
                         s_global_flags.add(g_idx)
 
@@ -1035,40 +1052,61 @@ def step8_read_eigensolver(
     mesh_factor = max(na / 6.0, 1.0) ** 2
     sigma = -max(1e-4 * scale_lam / mesh_factor, 1e-300 * max(scale_lam, 1.0))
 
+    # Unit-invariant equilibrated rank & positive-definiteness check of M_aa FIRST
+    # (prevents small-L rotational inertias kg*m^2 from being misclassified as massless,
+    #  and lets us test null(K) ∩ null(M) directly without dependence on shift sigma!)
+    m_diag_abs = np.abs(np.diag(M_aa))
+    m_row_max = np.max(np.abs(M_aa), axis=1)
+    m_scale_vec = np.where(m_diag_abs > 0.0, m_diag_abs, m_row_max)
+    m_safe_scale = np.where(m_scale_vec > 0.0, m_scale_vec, 1.0)
+    s_m = np.where(m_scale_vec > 0.0, 1.0 / np.sqrt(m_safe_scale), 1.0)
+    M_eq = symmetrize((s_m[:, np.newaxis] * M_aa) * s_m[np.newaxis, :])
+    m_eq_eigs, m_eq_vecs = la.eigh(M_eq)
+    m_eq_max = max(float(np.max(np.abs(m_eq_eigs))), 1e-300)
+    m_null_mask = np.abs(m_eq_eigs) <= 1e-12 * m_eq_max
+    m_rank = int(np.sum(~m_null_mask))
+    m_is_pd = bool(np.min(m_eq_eigs) > 1e-12 * m_eq_max)
+
+    # Exact massless-mechanism check: null(K_aa) ∩ null(M_aa).
+    # If M_aa has full rank (no nullspace, e.g. m_is_pd=True), no massless mechanism is possible!
+    # Otherwise, project K_aa onto N = null(M_aa) and test equilibrated N^T K_aa N — completely
+    # independent of shift sigma, mesh density, units, or large-mass ratios.
+    if np.any(m_null_mask):
+        N_raw = s_m[:, np.newaxis] * m_eq_vecs[:, m_null_mask]
+        N_basis, _ = la.qr(N_raw, mode="economic")
+        K_null = symmetrize(N_basis.T @ K_aa @ N_basis)
+        # Scale each null direction by the un-cancelled diagonal stiffness along that direction
+        k_diag_abs = np.abs(np.diag(K_aa))
+        k_null_ref = np.sum((N_basis**2) * k_diag_abs[:, np.newaxis], axis=0)
+        kn_scale_vec = np.maximum(np.abs(np.diag(K_null)), k_null_ref)
+        kn_safe_scale = np.where(kn_scale_vec > 0.0, kn_scale_vec, 1.0)
+        s_kn = np.where(kn_scale_vec > 0.0, 1.0 / np.sqrt(kn_safe_scale), 1.0)
+        K_null_eq = symmetrize((s_kn[:, np.newaxis] * K_null) * s_kn[np.newaxis, :])
+        kn_eigs, kn_vecs = la.eigh(K_null_eq)
+        kn_eig_scale = max(float(np.max(np.abs(kn_eigs))), 1.0)
+        mech_mask = np.abs(kn_eigs) <= 1e-11 * kn_eig_scale
+        if np.any(mech_mask):
+            mech_vecs = N_basis @ (s_kn[:, np.newaxis] * kn_vecs[:, mech_mask])
+            dom_dofs = set()
+            for col in range(mech_vecs.shape[1]):
+                v = np.abs(mech_vecs[:, col])
+                v_max = float(np.max(v))
+                if v_max > 0.0:
+                    for idx in np.where(v >= 0.25 * v_max)[0]:
+                        lbl = a_dof_labels[idx] if a_dof_labels and idx < len(a_dof_labels) else f"a[{idx}]"
+                        dom_dofs.add(lbl)
+            dof_str = ", ".join(sorted(dom_dofs)[:8])
+            raise ValueError(
+                f"USER FATAL MESSAGE 9137 (READ): Massless mechanism detected in null(K) ∩ null(M) "
+                f"(DOFs: {dof_str}) — shifted matrix K_σ = K_aa - σ M_aa is singular for every shift σ. "
+                f"Add rotary inertia (CONM2 Ixx/Iyy/Izz), switch to consistent mass (COUPMASS=+1), "
+                f"or constrain/omit the massless mechanism DOFs."
+            )
+
     # 8.2 & 8.3 Lower Sturm sequence check via Bunch-Kaufman LDL^T (DCMP)
     K_sigma = symmetrize(K_aa - sigma * M_aa)
     L_fac, D_fac, _ = la.ldl(K_sigma, lower=True)
     sturm_low = sturm_count_ldl(K_aa, M_aa, sigma)
-
-    # Detect massless mechanisms: null(K_aa) ∩ null(M_aa) makes K_sigma singular for every shift!
-    # Uses diagonal congruence equilibration so SI vs. micrometer units or tiny MPC coefficients
-    # never trigger false positives across mixed translational/rotational DOFs.
-    ks_eigs, ks_vecs = _equilibrated_eigh(K_sigma)
-    ks_scale = max(float(np.max(np.abs(ks_eigs))), 1e-300)
-    null_mask = np.abs(ks_eigs) <= 1e-11 * ks_scale
-    if np.any(null_mask):
-        null_vecs = ks_vecs[:, null_mask]
-        dom_dofs = set()
-        for col in range(null_vecs.shape[1]):
-            v = np.abs(null_vecs[:, col])
-            v_max = float(np.max(v))
-            for idx in np.where(v >= 0.25 * v_max)[0]:
-                lbl = a_dof_labels[idx] if a_dof_labels and idx < len(a_dof_labels) else f"a[{idx}]"
-                dom_dofs.add(lbl)
-        dof_str = ", ".join(sorted(dom_dofs)[:8])
-        raise ValueError(
-            f"USER FATAL MESSAGE 9137 (READ): Massless mechanism detected in null(K) ∩ null(M) "
-            f"(DOFs: {dof_str}) — shifted matrix K_σ = K_aa - σ M_aa is singular for every shift σ. "
-            f"Add rotary inertia (CONM2 Ixx/Iyy/Izz), switch to consistent mass (COUPMASS=+1), "
-            f"or constrain/omit the massless mechanism DOFs."
-        )
-
-    # Unit-invariant equilibrated rank & positive-definiteness check of M_aa
-    # (prevents small-L rotational inertias kg*m^2 from being misclassified as massless!)
-    m_eq_eigs, _ = _equilibrated_eigh(M_aa)
-    m_eq_max = max(float(np.max(np.abs(m_eq_eigs))), 1e-300)
-    m_rank = int(np.sum(np.abs(m_eq_eigs) > 1e-12 * m_eq_max))
-    m_is_pd = bool(np.min(m_eq_eigs) > 1e-12 * m_eq_max)
 
     # Consistent relative EIGRL frequency-window shifts (identical for mask & Sturm checks!)
     band_rel_tol = 1e-7
@@ -1229,17 +1267,24 @@ def step8_read_eigensolver(
                 sturm_status = f"VERIFIED ({n_ext}/{sturm_expected} modes in band; 0 missed)"
             elif sturm_expected > n_ext:
                 # Distinguish a genuine degenerate cluster split by ND at lam_last from a missed mode < lam_last!
+                # Must ALSO confirm below_in_band == k_below (no mode missed strictly below sigma_below!).
                 sturm_below = sturm_count_ldl(K_aa, M_aa, sigma_below)
                 below_in_band = max(0, sturm_below - sturm_band_low)
-                if eigrl.nd is not None and n_ext == eigrl.nd and below_in_band < n_ext <= sturm_expected:
+                k_below = int(np.sum(lambdas < sigma_below))
+                if (
+                    eigrl.nd is not None
+                    and n_ext == eigrl.nd
+                    and below_in_band == k_below
+                    and below_in_band < n_ext <= sturm_expected
+                ):
                     sturm_verified = True
                     mult = sturm_expected - below_in_band
                     sturm_status = f"VERIFIED ({n_ext} modes; ND split degenerate cluster of {mult} at λ_last)"
                 else:
                     sturm_verified = False
                     sturm_status = (
-                        f"MISMATCH ({n_ext} extracted vs {sturm_expected} Sturm count below σ_high; "
-                        f"{below_in_band} strictly below λ_last)"
+                        f"MISMATCH ({n_ext} extracted ({k_below} < σ_below) vs {sturm_expected} Sturm count below σ_high "
+                        f"({below_in_band} < σ_below))"
                     )
             else:
                 sturm_verified = False

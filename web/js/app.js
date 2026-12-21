@@ -26,6 +26,8 @@ let latestRun = null;
 let selectedModeIdx = 0;
 let isPlaying = true;
 let errorTimer = null;
+let solveSeq = 0;
+let activeSolveController = null;
 
 function showError(msg) {
   errorToast.innerHTML = `<div style="display:flex;align-items:flex-start;justify-content:space-between;gap:10px"><span><strong>SOL 103 Error:</strong> ${msg}</span><button type="button" id="err-close" style="background:transparent;border:none;color:#fecaca;font-size:15px;cursor:pointer;line-height:1">×</button></div>`;
@@ -96,6 +98,13 @@ function populateModeDropdown(modes) {
 }
 
 async function runSolve(keepCamera = false) {
+  if (activeSolveController) {
+    activeSolveController.abort();
+  }
+  const controller = new AbortController();
+  activeSolveController = controller;
+  const mySeq = ++solveSeq;
+
   const cfg = configPanel.readConfig();
   statusPill.textContent = "Solving...";
   statusPill.className = "status-pill loading";
@@ -106,8 +115,10 @@ async function runSolve(keepCamera = false) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(cfg),
+      signal: controller.signal,
     });
     const data = await resp.json();
+    if (mySeq !== solveSeq) return; // Superseded by a newer solve request
     if (!resp.ok) {
       let errMsg = `HTTP ${resp.status}`;
       if (typeof data.detail === "string") {
@@ -141,6 +152,7 @@ async function runSolve(keepCamera = false) {
     statusPill.className = data.autospc_count > 0 ? "status-pill warn" : "status-pill";
     clearError();
   } catch (err) {
+    if (err.name === "AbortError" || mySeq !== solveSeq) return;
     console.error("SOL 103 UI error:", err);
     statusPill.textContent = "Error";
     statusPill.title = err.message;

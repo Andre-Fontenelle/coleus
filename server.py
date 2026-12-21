@@ -188,9 +188,10 @@ class SolveRequest(BaseModel):
         end_gid = self.num_elements + 1
         valid_gids = set(range(1, end_gid + 1))
 
-        # Orientation vector must not be collinear with beam axis (1, 0, 0)
+        # Orientation vector must not be zero or collinear with beam axis (1, 0, 0) (scale-invariant)
         v = np.asarray(self.orientation, dtype=float)
-        if float(np.linalg.norm(np.cross(np.array([1.0, 0.0, 0.0]), v))) <= 1e-12:
+        v_norm = float(np.linalg.norm(v))
+        if v_norm <= 0.0 or float(np.linalg.norm(np.cross(np.array([1.0, 0.0, 0.0]), v))) <= 1e-6 * v_norm:
             raise ValueError("CBAR orientation vector v is zero or collinear with the beam X-axis.")
 
         def check_gid(gid: int, context: str) -> int:
@@ -1422,7 +1423,7 @@ def assemble_educational_payload(
                 "Rigid-Body 6-DOF",
                 mode_lbl,
                 rb6_lbl,
-                "Effective translational mass (T1–T3) and rotational inertia about GRDPNT (R1–R3) in WTMASS-scaled mass units carried by each mode. Summing across all free-set modes equals diag((M_ff D_f + M_fs D_s)^T M_ff^{-1} (M_ff D_f + M_fs D_s)) (which reduces to diag(D_f^T M_ff D_f) for lumped mass where M_fs = 0, and matches total mass WTMASS·M0 when unconstrained and rigid motions satisfy active MPCs).",
+                "Effective translational mass (T1–T3) and rotational inertia about GRDPNT (R1–R3) in WTMASS-scaled mass units carried by each mode. With no Guyan OMIT and nonsingular M_ff, summing across all n_f modes equals diag((M_ff D_f + M_fs D_s)^T M_ff^{-1} (M_ff D_f + M_fs D_s)) (reducing to diag(D_f^T M_ff D_f) for lumped mass M_fs=0, and to total mass WTMASS·M0 when unconstrained with MPC-compatible rigid motions).",
                 "M_{eff,i,d} = (φ_{g,i}^T M_gg d_{g,d})^2 / m_i",
                 res.sdr2.effective_mass,
             ),
@@ -1440,8 +1441,8 @@ def assemble_educational_payload(
             "summary": "Computes modal SPC reaction forces (OQG1), CBAR local element nodal forces (k_e u_e), and modal participation factors & modal effective mass (MEFFMASS).",
             "equation": "Q_s = K_sf Φ_f - M_sf Φ_f Λ,    f_e = k_e T_e Φ_{g,e},    M_{eff} = (Φ_g^T M_gg D_g)^2 / m_i",
             "metrics": [
-                _info_metric("MEFFMASS Captured T1/T2/T3", f"{meff_tot[0]:.4g} / {meff_tot[1]:.4g} / {meff_tot[2]:.4g}", "g-set / h-set", "Sum of translational modal effective masses (in WTMASS-scaled mass units) captured by extracted modes; across all free-set modes equals diag((M_ff D_f + M_fs D_s)^T M_ff^{-1} (M_ff D_f + M_fs D_s)) when rigid motions satisfy MPCs."),
-                _info_metric("MEFFMASS Fraction T1/T2/T3", f"{meff_pct[0]:.1f}% / {meff_pct[1]:.1f}% / {meff_pct[2]:.1f}%", "g-set / h-set", "Dimensionless modal effective mass fraction relative to total WTMASS-scaled model mass (WTMASS · diag(M0)). Unit-invariant even when PARAM,WTMASS != 1."),
+                _info_metric("MEFFMASS Captured T1/T2/T3", f"{meff_tot[0]:.4g} / {meff_tot[1]:.4g} / {meff_tot[2]:.4g}", "g-set / h-set", "Sum of translational modal effective masses (in WTMASS-scaled mass units) captured by extracted modes; with no OMIT and nonsingular M_ff, equals diag((M_ff D_f + M_fs D_s)^T M_ff^{-1} (M_ff D_f + M_fs D_s)) across all n_f modes when rigid motions satisfy MPCs."),
+                _info_metric("MEFFMASS Fraction T1/T2/T3", f"{meff_pct[0]:.1f}% / {meff_pct[1]:.1f}% / {meff_pct[2]:.1f}%", "g-set / h-set", "Dimensionless modal effective mass fraction relative to TOTAL model mass (WTMASS · diag(M0), including SPC-fixed boundary mass — matching MSC NASTRAN). Mass attached directly to SPC-fixed grids cannot move, so e.g. a cantilever with equal root and tip masses caps at 50% even with 100% of elastic modes extracted."),
                 _info_metric("MEFFMASS Captured R1/R2/R3", f"{meff_tot[3]:.4g} / {meff_tot[4]:.4g} / {meff_tot[5]:.4g}", "g-set / h-set", "Sum of rotational modal effective inertias about GRDPNT (in WTMASS-scaled mass units) captured by extracted modes."),
                 _info_metric("Max SPC Reaction |Q_s|", f"{float(np.max(np.abs(res.sdr2.Q_g))):.3e}" if len(res.sce.s_in_n) and n_modes else "0.0 (no SPC)", "s-set", "Peak modal reaction force/moment across all constrained DOFs and extracted modes."),
             ],

@@ -4,6 +4,24 @@ This document provides a comprehensive technical review of how **NASTRAN** (MSC 
 
 Each section is numbered (**Step 1** through **Step 12**) to correspond directly to the step annotations in the accompanying Python reference implementation [`sol103_beam.py`](sol103_beam.py).
 
+### Step-by-Step Deep-Dive Guides (Checks, Edge Cases & Python Excerpts)
+For an in-depth walkthrough of every numerical check, failure mode, edge case, and verbatim code excerpt from `sol103_beam.py`, see the per-step guides in [`docs/`](docs/):
+
+| Step | Deep-Dive Guide | DMAP Modules |
+|---:|---|---|
+| 1 | [Step 1 — Input Processing, Geometry & USET Classification](docs/step01_input_and_uset.md) | `IFP`, `GP1`–`GP4`, `TA1` |
+| 2 | [Step 2 — Element Stiffness & Mass Matrix Generation](docs/step02_element_matrices.md) | `EMG` |
+| 3 | [Step 3 — Global Matrix Assembly & Grid Point Weight Generator](docs/step03_assembly_and_gpwg.md) | `EMA`, `GPWG` |
+| 4 | [Step 4 — Multi-Point Constraint (MPC) Elimination](docs/step04_mpc_elimination.md) | `MCE1`, `MCE2` |
+| 5 | [Step 5 — Grid Point Singularity Check (GPSP / AUTOSPC) & SPC Elimination](docs/step05_gpsp_and_spc.md) | `GPSP`, `SCE1` |
+| 6 | [Step 6 — Static Condensation / Guyan Reduction (OMIT)](docs/step06_guyan_reduction.md) | `SMP1`, `SMP2` |
+| 7 | [Step 7 — Rigid-Body / Support Processing (SUPORT)](docs/step07_suport_rbmg.md) | `RBMG1`–`RBMG4` |
+| 8 | [Step 8 — Real Eigenvalue Extraction (Lanczos, Massless Condensation & Sturm Check)](docs/step08_eigensolver_lanczos_sturm.md) | `READ`, `REIGL`, `DCMP`, `FBS` |
+| 9 | [Step 9 — Eigenvector Normalization & Generalized Modal Properties](docs/step09_normalization_modal_props.md) | `READ`, `MODERS` |
+| 10 | [Step 10 — Primary Data Recovery: Eigenvector Back-Expansion](docs/step10_sdr1_back_expansion.md) | `SDR1` |
+| 11 | [Step 11 — Secondary Data Recovery: SPC Forces, Element Nodal Forces & Effective Mass](docs/step11_sdr2_forces_and_meffmass.md) | `SDR2`, `GPF`, `MEFFMASS` |
+| 12 | [Step 12 — Output File Processing (.f06 & Interactive Reporting)](docs/step12_ofp_output.md) | `OFP` |
+
 ---
 
 ## Governing Problem & Architectural Overview

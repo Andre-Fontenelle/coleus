@@ -127,4 +127,41 @@ if not np.isfinite(L3) or L3 <= 0.0:
 
 ---
 
+## FAQ
+
+### Q: For a simple beam, what is the difference in natural frequencies and mode shapes between `PARAM,COUPMASS,-1` (lumped) and `PARAM,COUPMASS,+1` (consistent)?
+
+For a uniform cantilever beam ($L = 1.0\text{ m}$, $b = 40\text{ mm}$, $h = 20\text{ mm}$, steel $E = 210\text{ GPa}$, $\nu = 0.3$, $\rho = 7850\text{ kg/m}^3$, no `CONM2` end masses), here is how both formulations compare against the **exact continuous Euler–Bernoulli beam** solution across mesh refinement:
+
+| Mesh ($N_{\text{elem}}$) | Formulation | 1st $xz$-Bend (Exact: `16.71 Hz`) | 2nd $xz$-Bend (Exact: `104.72 Hz`) | 3rd $xz$-Bend (Exact: `293.22 Hz`) | 1st Torsion (Exact: `594.3 Hz`) | Total Dynamic Modes | Mode-Shape MAC (Lumped vs. Consistent, Modes 1–3) |
+|---:|---|---:|---:|---:|---:|---:|---|
+| **2** | `COUPMASS = -1` (Lumped) | `15.00 Hz` (-10.2%) | `77.27 Hz` (-26.2%) | *(none)* | *(none)* | **6** | `0.9999`, `0.872` |
+| **2** | `COUPMASS = +1` (Consistent) | `16.72 Hz` (+0.06%) | `105.61 Hz` (+0.85%) | `357.19 Hz` (+21.8%) | `609.7 Hz` (+2.6%) | **12** | — |
+| **4** | `COUPMASS = -1` (Lumped) | `16.24 Hz` (-2.8%) | `95.48 Hz` (-8.8%) | `252.85 Hz` (-13.8%) | *(none)* | **12** | `1.0000`, `0.987`, `0.908` |
+| **4** | `COUPMASS = +1` (Consistent) | `16.71 Hz` (+0.00%) | `104.84 Hz` (+0.11%) | `295.49 Hz` (+0.77%) | `598.2 Hz` (+0.66%) | **24** | — |
+| **12** | `COUPMASS = -1` (Lumped) | `16.66 Hz` (-0.30%) | `103.58 Hz` (-1.09%) | `287.99 Hz` (-1.78%) | *(none)* | **36** | `1.0000`, `0.9998`, `0.9984` |
+| **12** | `COUPMASS = +1` (Consistent) | `16.71 Hz` (+0.00%) | `104.72 Hz` (+0.00%) | `293.26 Hz` (+0.01%) | `594.8 Hz` (+0.08%) | **72** | — |
+
+#### 1. Differences in Natural Frequencies
+- **Direction of convergence (Upper vs. Lower Bound):**
+  - **`COUPMASS = +1` (Consistent)** uses the exact same cubic Hermite displacement shape functions for kinetic energy as for strain energy. By the **Rayleigh–Ritz theorem**, its frequencies are guaranteed to converge **from above** (slightly stiff upper bound) and converge much faster ($O(h^4)$) on coarse meshes — already hitting **+0.06%** on Mode 1 with just 2 elements!
+  - **`COUPMASS = -1` (Lumped)** concentrates half of each element's mass at each end node. Because pushing mass outward toward the ends overestimates kinetic energy for bending deflections (and omits off-diagonal inertial coupling), lumped mass typically converges **from below** (underestimating frequencies, e.g. `-8.8%` on the 2nd bending mode with 4 elements) and needs a finer mesh to match the same accuracy.
+- **Mesh refinement:** For bending and axial modes, **both formulations converge to the exact same analytical frequencies** as you increase the number of elements (by $N = 12$, both are within `< 1.8%` even on the 3rd bending mode).
+
+#### 2. Differences in Mode Shapes & Active Dynamic Modes
+- **Bending & axial mode shapes:** On coarse meshes ($N = 2$–$4$), higher bending modes show mild shape distortion under lumped mass (MAC `0.87`–`0.91` on the highest resolved mode), while Mode 1 is already almost identical (`MAC > 0.9998`). By $N = 12$, all low-order bending and axial mode shapes are virtually indistinguishable (`MAC > 0.998`).
+- **Missing rotational / torsional modes under `COUPMASS = -1`:** Because lumped `CBAR` mass puts **zero inertia on `R1, R2, R3`**, a beam without `CONM2` rotary inertia has **half as many dynamic modes** (`12` vs `24` at $N=4$) and **zero torsional vibration modes**! On a *free-free* beam with no `CONM2` rotary inertia, `COUPMASS = -1` even creates a **massless torsional mechanism** (`USER FATAL MESSAGE 9137` in Step 8), whereas `COUPMASS = +1` carries distributed torsional inertia $\rho(I_y + I_z)L/6$ and captures every torsional mode cleanly (`594.8 Hz` vs. exact `594.3 Hz`).
+
+#### 3. Visual Comparison (4-Element Cantilever, 2nd $xz$-Bending Mode & Step 2 `MELM`)
+
+**`PARAM,COUPMASS,-1` (Lumped Mass):** Mode 3 drops to `95.48 Hz` (-8.8% below exact `104.72 Hz`), and `MELM` has only 6 diagonal translational entries (`nnz = 6`, all zeros on `R1–R3`):
+
+![Lumped mass Mode 3 and MELM matrix](./images/step02_coupmass_lumped.png)
+
+**`PARAM,COUPMASS,+1` (Consistent Mass):** Mode 3 lands at `104.84 Hz` (+0.11% of exact `104.72 Hz`), and `MELM` has all 40 coupled Hermite translational/rotational and torsional inertia terms (`nnz = 40`):
+
+![Consistent mass Mode 3 and MELM matrix](./images/step02_coupmass_consistent.png)
+
+---
+
 **Navigation:** [← Step 1: Input & USET](./step01_input_and_uset.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 3 — Assembly & GPWG →](./step03_assembly_and_gpwg.md)

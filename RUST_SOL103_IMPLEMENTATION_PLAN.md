@@ -9,11 +9,13 @@ It strictly preserves the **12-step NASTRAN DMAP workflow** documented in [`NAST
 ## Locked Architectural Decisions
 
 1. **Repository Layout:** The Rust Cargo workspace lives inside this repository under `rust/`, paired with a root `pyproject.toml` (`maturin`) so `maturin develop` installs the compiled Python extension (`_nastran_rs`) directly into `.venv` alongside [`server.py`](server.py) and [`sol103_beam.py`](sol103_beam.py).
-2. **Sparse Direct Solver Backends (Split SPD vs. Indefinite Contract):**
+2. **Sparse Direct Solver Backends (Split SPD vs. Indefinite Contract & Clean Core Wheel):**
    Because `faer` 0.24's sparse `intranode_lblt` pivots only within supernodes (no delayed pivots to parent supernodes), exposes no public inertia API, and ships AMD ordering only, the sparse direct solver interface is split into two explicit traits:
-   - **`SpdFactor` (Cholesky $L L^T$):** Used for base shifts below the spectrum ($\sigma < \lambda_{\min}$, where $K_\sigma$ is SPD and inertia is trivially $(n, 0, 0)$) and for `RBMG2` ($K_{ll}$). Backed in **Phase 1** by **pure-Rust `faer` supernodal Cholesky** (exact pinned version behind our trait) paired with a **node-compressed fill-reducing ordering** passed via `SymmetricOrdering::Custom` — either vendored **METIS 5.x** (Apache-2.0, plain C99 via `cc`) or pure-Rust **geometric Nested Dissection** (decided by the Phase 0 SuiteSparse benchmark spike).
-   - **`IndefiniteFactor` (Threshold-Pivoted $L D L^T$ with Delayed Pivots & Certified Inertia):** Required in **Phase 2** for interior shifts ($\sigma > \lambda_1$) and multi-shift Sturm sequence certification. Exposes `inertia() -> Option<Inertia>`, returning `None` (`UNCERTIFIED`) whenever any pivot is perturbed or regularized. Backed by **MUMPS** (CeCILL-C; exposes `INFOG(12)` negative pivots, `ICNTL(24)`/`ICNTL(28)` null-pivot detection, `ICNTL(25)` null-space basis, built-in METIS/SCOTCH/PORD orderings, and sequential out-of-core `ICNTL(22)`) — or **SPRAL SSIDS** (BSD-3) on Linux/macOS.
-   - **Optional Commercial / Platform Accelerators:** **Intel oneMKL PARDISO** is strictly optional and **x86-64 Windows/Linux only** (Intel dropped macOS in oneMKL 2024.0 and has no Apple Silicon build), run with pivot perturbation disabled (`iparm(10) = 0`), `iparm(21) = 1`, and `iparm(14) > 0 => UNCERTIFIED`. **Panua PARDISO** is bring-your-own-license (BYOL) only and never bundled.
+   - **`SpdFactor` (Cholesky $L L^T$ — Phase 1 Core Wheel):** Used for base shifts below the spectrum ($\sigma < \lambda_{\min}$, where $K_\sigma$ is SPD and inertia is $(n, 0, 0)$) and for SPD `RBMG2` ($K_{ll}$). Backed by **pinned pure-Rust `faer` supernodal Cholesky** paired with a **node-compressed fill-reducing ordering** passed via `SymmetricOrdering::Custom` — vendored **METIS 5.x** (Apache-2.0, plain C99 via `cc`) or pure-Rust **geometric Nested Dissection** (locked by the Phase 0 SuiteSparse spike). For $n_a > 500$, **Phase 1 certifies lower Sturm endpoints only (`LOWER_CERTIFIED`)**; `V1 > 0` bands and upper Sturm certification are dense-only ($n_a \le 500$) until `IndefiniteFactor` lands.
+   - **`IndefiniteFactor` (Threshold-Pivoted $L D L^T$ with Delayed Pivots & Certified Inertia — Phase 2):** Required for interior shifts ($\sigma > \lambda_1$), `V1 > 0` bands, indefinite $K_{ll}$, and full `VERIFIED` multi-shift Sturm certification. Exposes `inertia() -> Option<Inertia>`, returning `None` (`UNCERTIFIED`) whenever any pivot is perturbed or regularized.
+     - **Core wheel stays pure Rust + C (METIS).** **MUMPS** (CeCILL-C; `INFOG(12)` inertia, `ICNTL(24/25)` null-pivot/null-space, `ICNTL(22)` sequential OOC) ships as a **separate optional plugin wheel (`nastran-rs-mumps`)** built sequential (`libseq`, no OpenMP, `faer` C-ABI BLAS shim or single-threaded BLAS; MinGW-w64 DLL or `ifx` on Windows MSVC) and loaded via a versioned C-ABI trait (`libloading`).
+     - In parallel, Phase 2 scopes an **in-house delayed-pivot multifrontal $L D L^T$** (Duff–Reid threshold pivoting reusing `faer`'s symbolic supernodal tree + dense LBLT/GEMM kernels) as the single-toolchain, zero-Fortran commercial path.
+   - **Optional Platform / Commercial Accelerators:** **Intel oneMKL PARDISO** is strictly optional and **x86-64 Windows/Linux only** (Intel dropped macOS in 2024.0; no Apple Silicon build), run with pivot perturbation disabled (`iparm(10) = 0`), `iparm(21) = 1`, and `iparm(14) > 0 => UNCERTIFIED`. **Panua PARDISO** is bring-your-own-license (BYOL) only and never bundled.
 
 ---
 
@@ -25,35 +27,35 @@ The Rust core resolves this via two execution profiles sharing the same solver p
 
 | Profile | Target Scale | Memory Behavior | Intended Consumer |
 | :--- | :--- | :--- | :--- |
-| **`SolveMode::Production`** (default) | Up to 1,000,000+ DOFs | **Drop-as-you-go ownership:** `KGG` dropped after Step 4; `MGG` dropped after Step 3 (keeping only 48 MB $V_M = M_{gg} D_g$); `KNN`/`MNN` dropped after Step 5 (unless multi-subcase); `K_ll` factor dropped before Step 8; old $L D L^T$ factor dropped before next Lanczos shift. | CLI, batch Python scripting, large-model binary visualizer streaming |
+| **`SolveMode::Production`** (default) | Up to 1,000,000+ DOFs | **Drop-as-you-go ownership:** `KGG` and `MGG` dropped after `MCE2` (or `MGG` after `GPWG` when $m = \emptyset$, keeping only 48 MB $V_M = M_{gg} D_g$); `KNN`/`MNN` dropped after Step 5 (unless multi-subcase); `K_ll` factor dropped before Step 8; Step 8 factor dropped before Step 9. | CLI, batch Python scripting, large-model binary visualizer streaming |
 | **`SolveMode::Diagnostic`** (educational) | Small/medium models ($\le$ ~500–20k DOFs) | Snapshots requested intermediate blocks into an optional `DiagnosticRecorder`. For small models ($\le 500$ DOFs), dense `faer` `lblt` (or [`sol103_beam.py`](sol103_beam.py)) supplies `(P, L, D)` inspection matrices matching [`server.py`](server.py). | Existing Three.js educational inspector in [`server.py`](server.py) |
 
-### Repository Directory Structure (Consolidated Workspace)
+### Repository Directory Structure
 
 ```text
 nastran-solver2/
 ├── pyproject.toml                  # maturin PEP 517 build config pointing at rust/crates/nastran-py
 ├── sol103_beam.py                  # Golden Python reference oracle (differential testing & small dense inspector)
-├── server.py                       # FastAPI backend (selects Python or Rust core)
+├── server.py                       # FastAPI backend (selects Python or Rust core; serializes Rust solves)
 ├── web/                            # Three.js interactive frontend
 ├── docs/                           # Step 1–12 NASTRAN SOL 103 technical guides
 ├── tests/                          # Existing pytest suite + backend-parametrized parity harness
 ├── NASTRAN_SOL103_REVIEW.md        # Master technical review
 ├── RUST_SOL103_IMPLEMENTATION_PLAN.md
-└── rust/                           # Rust Cargo Workspace
-    ├── Cargo.toml                  # Workspace manifest (exact pinned `faer`, no `nalgebra`, no premature `ffi`)
+└── rust/                           # Rust Cargo Workspace (pure Rust + C METIS core)
+    ├── Cargo.toml                  # Workspace manifest (exact pinned `faer` & `pyo3`, no `nalgebra`, no `ffi`)
     ├── Cargo.lock
     └── crates/
         ├── nastran-core/           # SoA mesh tables, typed set indices (GIdx..AIdx), USET, CORD2x, ScratchStore, Errors
         ├── nastran-bdf/            # BDF parser (IFP) -> produces nastran_core::Model
-        ├── nastran-elements/       # Element library (EMG / EMA scatter / SDR2), stack arrays (no nalgebra)
-        ├── nastran-linalg/         # SymCsc(u32), Factor(usize), SpGEMM, SpdFactor/IndefiniteFactor, Thick-Restart Block Lanczos
+        ├── nastran-elements/       # Element library (EMG / batched EMA / SDR2), stack arrays
+        ├── nastran-linalg/         # SymCsc, SpGEMM, SpdFactor/IndefiniteFactor, Thick-Restart Block Lanczos
         ├── nastran-sol103/         # 12-Step DMAP orchestrator (Steps 1–12) + OFP (.f06) & binary/NPY/OP2 writers
         ├── nastran-py/             # PyO3 + rust-numpy bindings exposing `_nastran_rs` (thin frontend)
         └── nastran-cli/            # Standalone CLI binary composing `nastran-bdf` + `nastran-sol103` (thin frontend)
 ```
 
-*(Note: `nastran-sol103` does **not** depend on `nastran-bdf` — it consumes `nastran_core::Model` directly so Python callers and `server.py` never pull in the BDF parser. `nastran-ffi` is deferred until a non-Python C ABI consumer exists; HDF5 output is written on the Python side via `h5py` rather than statically linking C HDF5.)*
+*(Note: `nastran-sol103` does **not** depend on `nastran-bdf` — it consumes `nastran_core::Model` directly so Python callers never pull in the BDF parser. `nastran-ffi` is deferred until a non-Python C ABI consumer exists; HDF5 output is written on the Python side via `h5py`.)*
 
 ### Workspace Dependency Graph
 
@@ -64,18 +66,18 @@ flowchart TD
         CLI["nastran-cli<br/>Batch CLI (.bdf -> .f06 / binary / .op2)"]
     end
 
-    subgraph CoreEngine["Rust Core Crates (rust/crates/*)"]
+    subgraph CoreEngine["Core Wheel (Pure Rust + C METIS)"]
         BDF["nastran-bdf<br/>BDF Parser (IFP) -> Model"]
         SOL["nastran-sol103<br/>12-Step DMAP Orchestrator + OFP/Binary IO"]
-        ELM["nastran-elements<br/>Element Kernels (EMG / EMA / SDR2)"]
+        ELM["nastran-elements<br/>Element Kernels (EMG / Batched EMA / SDR2)"]
         LA["nastran-linalg<br/>SymCsc, SpGEMM, Thick-Restart Block Lanczos"]
         CORE["nastran-core<br/>Model SoA, Typed Set Indices, USET, CORD2x, ScratchStore"]
     end
 
     subgraph Backends["Split Sparse Direct Solver Backends"]
-        SPD["SpdFactor (Phase 1 Default)<br/>faer supernodal LLT + Custom Node-Compressed ND/METIS"]
-        IND["IndefiniteFactor (Phase 2 Required)<br/>MUMPS (delayed pivots, INFOG(12) inertia, ICNTL(24/25), OOC)"]
-        OPT["Optional x86-64 Win/Linux Feature<br/>oneMKL PARDISO (iparm(10)=0, iparm(14) guard) / Panua BYOL"]
+        SPD["SpdFactor (Phase 1 Core)<br/>faer supernodal LLT + Custom Node-Compressed ND/METIS"]
+        IND["IndefiniteFactor (Phase 2 Plugin / In-House)<br/>Optional nastran-rs-mumps wheel (libloading) OR<br/>In-house delayed-pivot multifrontal LDL^T"]
+        OPT["Optional x86-64 Win/Linux Plugin<br/>oneMKL PARDISO (iparm(10)=0, iparm(14) guard) / Panua BYOL"]
     end
 
     PY --> SOL
@@ -89,7 +91,7 @@ flowchart TD
     ELM --> CORE
     LA --> CORE
     LA --> SPD
-    LA --> IND
+    LA -.-> IND
     LA -.-> OPT
 ```
 
@@ -97,36 +99,31 @@ flowchart TD
 
 1. **`nastran-core`**
    - Compact **Struct-of-Arrays (SoA)** model storage (`GridTable`, `CoordTable`, `MaterialTable`, `PropertyTable`) using `u32` internal sequential IDs (~36 bytes/grid vs. ~200+ bytes in Python).
-   - **Typed index newtypes** (`GIdx`, `NIdx`, `FIdx`, `AIdx`, `LIdx`, `RIdx`) with explicit partition maps to eliminate cross-set indexing bugs at compile time.
+   - **Typed index newtypes** (`GIdx`, `NIdx`, `FIdx`, `AIdx`, `LIdx`, `RIdx`) built exclusively from `USET` (never `6 * grid_idx`, so `SPOINT`s integrate cleanly).
    - NASTRAN `USET` bitmask (`bitflags`) classifying every DOF into `m, s (sb/sg), o, r, l` and unions `n, f, a, g`.
-   - `CORD2R/C/S` coordinate transforms (`GP1`) with **standard MSC Nastran singularity fallback**: grids on the $z$-axis of a `CORD2C` ($r = 0$) or poles of a `CORD2S` ($\theta \in \{0, \pi\}$) emit a warning and fall back to the **basic rectangular displacement coordinate system** (never fatally aborting valid axisymmetric meshes).
+   - `CORD2R/C/S` coordinate transforms (`GP1`):
+     - On the $z$-axis of a `CORD2C` ($r = 0$), fall back to the **basic rectangular displacement frame** per **Autodesk Nastran QRG (`CORD2C` Remark 8)**. Apply the same fallback to `CORD2S` poles ($\theta \in \{0, \pi\}$) as an explicitly documented assumption.
+     - Because a fallback on a rotated `CORD2C`/`CORD2S` silently redirects local components onto Basic axes, **emit a warning listing every referencing `SPC`/`SPC1`/`MPC`/`SUPORT`/`OMIT`/`ASET` and output request** on the fallback grid, and expose an opt-in **strict-fatal mode** (`strict_coord_singularity`).
    - `CancellationToken`, `ProgressSink`, `DeterminismConfig`, and `NastranError::Fatal(code, msg)` preserving standard NASTRAN error prefixes (`USER FATAL MESSAGE 9137`, `USER FATAL MESSAGE 2101`, `(GPSP/AUTOSPC)`, `(READ)`).
-   - `ScratchStore`: **strictly for sequentially streamed objects** (locked eigenvectors across shifts, `GM`/`GO` panels, output streams) — never used for OS-paged random-access factorization.
+   - `ScratchStore`: **strictly for sequentially streamed objects** (`f64` locked eigenvectors across shifts, `GM`/`GO` panels, output streams) — never `f32` for locked vectors and never OS-paged random-access factorization.
 
 2. **`nastran-bdf`**
-   - Memory-mapped (`memmap2`) streaming parser (serial-first for simplicity and >300 MB/s throughput, negligible next to factorization time) supporting NASTRAN Executive Control, Case Control (`SUBCASE`, `METHOD`, `SPC`, `MPC`, `DISP`, `SPCFORCES`, `ELFORCE`, `MEFFMASS`, `PARAM` precedence), and Bulk Data in small-field (8-char), large-field (16-char `*`), and free-field (comma) formats, implicit exponents (`1.0-5`, `1.-5`, `D`), `+`/`*`/blank continuations, `$` comments, `SPCADD`/`MPCADD`, `ENDDATA`, and relative/cycle-checked `INCLUDE` files.
+   - Memory-mapped (`memmap2`) serial streaming parser (>300 MB/s, negligible next to factorization time) supporting NASTRAN Executive Control, Case Control (`SUBCASE`, `METHOD`, `SPC`, `MPC`, `DISP`, `SPCFORCES`, `ELFORCE`, `MEFFMASS`, `PARAM` precedence), and Bulk Data in small-field (8-char), large-field (16-char `*`), and free-field (comma) formats, implicit exponents (`1.0-5`, `1.-5`, `D`), `+`/`*`/blank continuations, `$` comments, `SPCADD`/`MPCADD`, `ENDDATA`, and relative/cycle-checked `INCLUDE` files.
 
 3. **`nastran-elements`**
    - Static/enum-dispatched element kernels using stack-allocated fixed-size arrays/slices (no `nalgebra`, no per-element heap churn).
-   - Unified `ElementKernel` contract supporting both 6-DOF `GRID`s and 1-DOF `SPOINT`s (needed for `CBEAM` 7th warping DOF):
-     - `dof_connectivity()` → symbolic sparsity & precomputed scatter map for `EMA`
-     - `stiffness_local()` & `mass_local(coupmass)` → `EMG`
-     - `transform_to_global(cstm)` → element frame + grid `CD` frame rotations
-     - `recover_forces_and_stresses(u_global)` → `SDR2` (`OEF1`, `OES1`)
+   - Unified `ElementKernel` contract supporting both 6-DOF `GRID`s and 1-DOF `SPOINT`s (needed for `CBEAM` 7th warping DOF).
 
 4. **`nastran-linalg`**
-   - **Canonical sparse index contract** (matching `faer::sparse::Index`):
-     - Assembled upper-triangle `SymCsc<f64, u32>` and rectangular `Csc<f64, u32>` (`u32` column pointers + `u32` row indices; `nnz << 4.29e9` for 1M DOFs).
-     - Sparse factors use `usize` throughout (avoiding 32-bit overflow when fill-in `nnz(L) > 2^31 - 1`), with checked conversions to `i32`/`i64` strictly at C/Fortran FFI boundaries.
-   - Precomputed **`K`/`M` union sparsity pattern** so $K_\sigma = K_{aa} - \sigma M_{aa}$ updates values in-place on a fixed symbolic structure analyzed once per run.
-   - Parallel symbolic + numeric **SpGEMM** and single symmetric congruence product $T^T K T$.
-   - Split `SpdFactor` and `IndefiniteFactor` traits + `ShiftInvertOperator` abstraction + **Thick-Restart Block Lanczos (`REIGL`)** engine.
+   - **Canonical sparse index contract** (aligned with `faer::sparse::Index`, finalized in the Phase 0 spike):
+     - Assembled matrices use `SymCsc<f64, u32>` / `Csc<f64, u32>`.
+     - Verify in Phase 0 whether `faer`'s `SymbolicSupernodalCholesky<I>` requires matching the input matrix's `I`. If so, use **`u32` end-to-end** with a checked `len_val() < u32::MAX` guard (`u32::MAX` nonzeros $\approx 34.3$ GB in `f64` values alone, already above 32 GB consumer RAM) to avoid a ~0.5 GB `usize` pattern copy; otherwise widen factors to `usize`. Perform checked `i32`/`i64` conversions strictly at C/Fortran FFI boundaries.
+   - Precomputed **`K`/`M` union sparsity pattern** so $K_\sigma = K_{aa} - \sigma M_{aa}$ (and Step 7's $\tilde{K}$) update values in-place on a single symbolic analysis per run.
+   - Split `SpdFactor` and `IndefiniteFactor` traits + `ShiftInvertOperator` + **Thick-Restart Block Lanczos (`REIGL`)**.
 
-5. **`nastran-sol103`**
-   - Pure orchestration of Steps 1–12 with explicit ownership transfer (`move` semantics), optional multi-`SUBCASE` reuse of `KNN`/`MNN`, buffered `.f06` formatting (`OFP`), and flat binary / NPY / `.op2` writers.
-
-6. **`nastran-py` & `nastran-cli`**
-   - `PyO3` + `maturin` (`abi3-py310`, `rust-numpy`) allocating exported arrays as **contiguous column-major `Vec<f64>`** (avoiding `faer::Mat` SIMD-padded column strides during `into_pyarray`), releasing the GIL via `py.allow_threads` and polling `py.check_signals()` at phase/Lanczos-step boundaries.
+5. **`nastran-sol103` & Thin Frontends (`nastran-py`, `nastran-cli`)**
+   - Pure orchestration of Steps 1–12 with explicit ownership transfer (`move` semantics), multi-`SUBCASE` grouping, buffered `.f06` (`OFP`), and flat binary / NPY / `.op2` writers.
+   - `nastran-py` pins `PyO3` explicitly (targeting its exact GIL-release API, `detach` / `allow_threads`), builds `abi3-py310` wheels for standard CPython 3.10+ (explicitly declaring free-threaded `3.13t`/`3.14t` unsupported until `abi3t` in 3.15+ or dedicated `cp313t`/`cp314t` wheels), exports contiguous column-major `Vec<f64>` NumPy buffers, and owns its per-call `rayon` thread pool.
 
 ---
 
@@ -136,52 +133,59 @@ Every step preserves the mathematical semantics and edge-case defenses in `docs/
 
 | Step | DMAP Modules | Current Dense Approach (`sol103_beam.py`) | Commercial 1M-DOF Sparse Rust Implementation | Key Edge Cases Preserved |
 | :--- | :--- | :--- | :--- | :--- |
-| **1** | `IFP`, `GP1`–`GP4`, `TA1` | Python dataclasses + dicts; `USetTable` lists of indices | Streaming `mmap` BDF parser (`nastran-bdf`) or Python model builder; SoA tables; `CORD2R/C/S` → `BGPDT` & `CSTM`; compact `USET` bitmask + typed index maps | Reject conflicting `MPC`/`SPC`/`OMIT`/`SUPORT` cleanly; `CORD2C`/`CORD2S` axis/pole fallback to basic rectangular `CD` + warning; `SPOINT` support; `nu <= -1` & zero-length guards |
-| **2** | `EMG` | Python loop storing dense `ElementRecord` objects | **Matrix-free / streaming `EMG`:** compute $k_e, m_e$ on-the-fly in parallel chunks during `EMA` and `SDR2` (never materialize all $k_e, m_e$ in RAM at 1M DOFs; cache only in `Diagnostic` mode) | Scale-invariant `CBAR` collinearity check; `COUPMASS <= 0` lumped vs. `> 0` consistent; exact `CONM2` offset Steiner inertia; Timoshenko shear $K_1, K_2$ |
-| **3** | `EMA`, `GPWG` | Dense scatter-add into `KGG`, `MGG`; dense $n_g \times 6$ `D_g` | **Deterministic parallel sparse `EMA`:** (1) Symbolic pass builds upper-triangle `SymCsc<f64, u32>` pattern + precomputed element-to-`nnz` scatter map; (2) Row-owner parallel `rayon` pass summing each entry in **element-ID order** (bitwise identical across thread counts, zero COO spike). **`GPWG`:** computes $V_M = M_{gg} D_g$ ($n_g \times 6$, 48 MB at 1M DOFs) via 6 SpMVs and $M_0 = D_g^T (V_M / w_m)$. **Save $V_M$ for Step 11 `MEFFMASS` and drop `MGG` after Step 4** (or Step 3 if $m = \emptyset$)! | `PARAM,WTMASS` divided out in `GPWG` (original input units); `GRDPNT = -1` skips `GPWG` (still computes $V_M$ only if `MEFFMASS` requested); $6 \times 6$ principal mass axes $S$, CG, parallel-axis shift to $I(S)$, principal inertias $I(Q)$ |
-| **4** | `MCE1`, `MCE2` | Dense `lu_factor(R_mm)` + 4-block dense congruence | **`MCE1`:** Decompose $R_{mm}$ into connected components via BFS; solve each independent `MPC`/`RBE2`/`RBE3` cluster in parallel at **$O(c^3)$ dense / $O(\text{nnz}_c)$ sparse** with per-cluster equilibrated condition estimation. Build `RBE2`/`RBE3` $G_m$ in Basic and transform to each grid's `CD` frame. **`MCE2`:** Single symmetric triple product $K_{nn} = T^T K_{gg} T$ where $T = [I_n; G_m]$; emit clique-size warning (with `RBE` ID) above threshold. **Drop `KGG` & `MGG`**; spill `GM` to `ScratchStore` if large. *(Defer `RIGID=LAGRAN` until Phase 2 `IndefiniteFactor` is proven.)* | Scale-invariant equilibration on $R_{mm}$ before rank/singularity rejection; tiny MPC coefficients handled without unit distortion |
-| **5** | `GPSP`, `SCE1` | Dense slicing of $3 \times 3$ blocks + dense partition `KFF`, `KSF` | **`GPSP`:** Parallel `rayon` sweep extracting each grid's $3 \times 3$ translational & rotational diagonal blocks directly from `KNN` sparse rows; analytic/Jacobi $3 \times 3$ symmetric eigensolve (`epzero = 1e-8`). **`SCE1`:** Linear-time $O(\text{nnz})$ partition into `KFF`, `MFF`, `KSF`, `MSF`. **Drop `KNN`, `MNN`** (unless multi-`SUBCASE`); **keep tiny `KSF`/`MSF` in RAM** | `AUTOSPC` never constrains `SUPORT` DOFs; warns if an `OMIT` DOF is reclassified to `s_g`; deduplicates 2D nullspaces & warns on skewed diagonal blocks; emits full `GPST` table |
-| **6** | `SMP1`, `SMP2` | Dense `la.solve(K_oo, -K_oa)` | Pass-through ($O(0)$) when $o = \emptyset$ (standard for 1M-DOF Lanczos). When $o \ne \emptyset$: in `Production` mode, enforce a **hard budget cutoff on $n_o \cdot n_a$** (fatal error recommending Lanczos without `OMIT` or future ACMS/CMS) because $G_o = -K_{oo}^{-1} K_{oa}$ and $M_{aa}$ are generally dense; never form dense $G_o$ for large $n_a$. Drop `KFF`, `MFF`; store `GO` until Step 10 | Empty $a$-set fatal error; singular $K_{oo}$ fatal error; exact condensation when $o$-set is massless; preserves `AUTOSPC`-reclassifies-`OMIT` warning |
-| **7** | `RBMG1`–`RBMG4` | Dense `la.solve(K_ll, -K_lr)` | Exact NASTRAN `RBMG2`–`RBMG4` when `SUPORT` ($r$-set) is active: **performs one full sparse `SpdFactor` factorization of $K_{ll}$** (same time & RAM as one Lanczos shift), solves $n_r \le 6$ RHS for `DM`, computes exact Schur complement `X` $= K_{rr} + K_{rl} D$, `EPSILON`, and `MR`, and **immediately drops the $K_{ll}$ factor before Step 8** so two factors never coexist. *(Optional separate factorization-free `PARAM,GROUNDCHECK` computes $D_g^T K_{gg} D_g$ independently.)* | Handles empty $l$-set (`n_l == 0`), singular $K_{ll}$ fatal (`RBMG2`), redundant `SUPORT` ($n_r > 6$), and exact rigid-body strain-energy ratio `EPSILON` pass/fail check (`test_r1_h3`) |
-| **8** | `READ`, `REIGL`, `DCMP`, `FBS` | Dense equilibrated `eigh(M_aa)` + `eigsh` / `eigh` + single-shift dense `ldl` Sturm check | **Thick-Restart Multi-Shift Block Lanczos ($b_{\max} = 7$, adaptive $b_k \le \operatorname{rank}$)** with Ritz-vector purification, certified Sylvester Sturm trust intervals, and two-stage scale-invariant `9137` detection (detailed in Section 3) | Exact `USER FATAL MESSAGE 9137`; zero $\operatorname{null}(M)$ Rayleigh contamination (`test_c1_lanczos_flywheel`); adaptive $b_k$ when $\operatorname{rank}(M) < 7$ (`test_r1_h1`); RB-noise shift guard; Rayleigh refinement; explicit negative eigenvalues; degenerate cluster Sturm certification; small-model dense fallback ($n_a \le 500$) |
-| **9** | `READ`, `MODERS` | Dense `Phi_a.T @ M_aa @ Phi_a` | Sparse-dense product $W = M_{aa} \Phi_a$ ($n_a \times n_{\text{modes}}$), followed by small BLAS `GEMM` $\Phi_a^T W$. Supports `NORM = MASS`, `MAX`, and `POINT` | Exact generalized mass/stiffness consistency; off-diagonal $M$-orthogonality diagnostic |
+| **1** | `IFP`, `GP1`–`GP4`, `TA1` | Python dataclasses + dicts; `USetTable` lists of indices | Streaming `mmap` BDF parser or Python model builder; SoA tables; `CORD2R/C/S` → `BGPDT` & `CSTM`; compact `USET` bitmask + typed index maps (`GIdx..AIdx`) | Reject conflicting `MPC`/`SPC`/`OMIT`/`SUPORT` cleanly; `CORD2C`/`CORD2S` axis/pole Basic fallback + exhaustive referencing-card warning + opt-in strict-fatal mode; `SPOINT` support; `nu <= -1` & zero-length guards |
+| **2** | `EMG` | Python loop storing dense `ElementRecord` objects | **Batched matrix-free `EMG`:** compute $k_e, m_e$ in fixed ~64 MB element-ID batches inside Step 3 `EMA` and on-the-fly during Step 11 `SDR2` (single evaluation per element, never materializing all $k_e, m_e$ in RAM; cache only in `Diagnostic` mode) | Scale-invariant `CBAR` collinearity check; `COUPMASS <= 0` lumped vs. `> 0` consistent; exact `CONM2` offset Steiner inertia; Timoshenko shear $K_1, K_2$ |
+| **3** | `EMA`, `GPWG` | Dense scatter-add into `KGG`, `MGG`; dense $n_g \times 6$ `D_g` | **Batched two-phase deterministic parallel `EMA`:** sort elements by ID into ~64 MB batches; for each batch (a) compute $k_e, m_e$ in parallel into the batch buffer, (b) scatter in parallel by column owner in element-ID order (finding slots via binary search — zero persistent 0.6 GB scatter map, single evaluation per element, bitwise identical across thread counts). *(Alternative: deterministic greedy element coloring.)* **`GPWG`:** computes $V_M = M_{gg} D_g$ ($n_g \times 6$, 48 MB; zero rows for `SPOINT`s) via 6 SpMVs and $M_0 = D_g^T (V_M / w_m)$. **Drop `MGG` after `GPWG` if $m = \emptyset$; otherwise drop `MGG` after `MCE2` in Step 4.** | `PARAM,WTMASS` divided out in `GPWG`; `GRDPNT = -1` skips `GPWG` (computing $V_M$ only if `MEFFMASS` requested); `GRDPNT` changes across subcases transform $V_M' = V_M \Psi$, $M_0' = \Psi^T M_0 \Psi$ without `MGG` |
+| **4** | `MCE1`, `MCE2` | Dense `lu_factor(R_mm)` + 4-block dense congruence | **`MCE1`:** BFS-decompose $R_{mm}$ into independent clusters; solve each in parallel at $O(c^3)$ dense / $O(\text{nnz}_c)$ sparse with per-cluster equilibrated condition estimation. Build `RBE2`/`RBE3` $G_m$ in Basic and transform to each grid's `CD` frame. **`MCE2` (partitioned in-place on upper `SymCsc`):** compact out $m$-rows/cols into $K_{nn}^{(0)}$, then accumulate $K_{nn} \mathrel{+}= C + C^T + G_m^T K_{mm} G_m$ ($C = K_{nm} G_m$) touching only $m$-adjacent columns (no full expansion or 2× transient; switch to full $T^T K T$ only when $n_m/n$ is large). Emit clique-size warning (with `RBE` ID) above threshold. **Drop `KGG` & `MGG`**; spill `GM` to `ScratchStore` if large. *(Multi-subcase decks group by `(MPC, SPC, METHOD)` and re-run fast `EMA` per distinct `MPC` group.)* | Scale-invariant equilibration on $R_{mm}$; tiny MPC coefficients handled without unit distortion; defer `RIGID=LAGRAN` until `IndefiniteFactor` lands |
+| **5** | `GPSP`, `SCE1` | Dense slicing of $3 \times 3$ blocks + dense partition `KFF`, `KSF` | **`GPSP`:** Parallel `rayon` sweep extracting each grid's $3 \times 3$ translational/rotational diagonal blocks (and each `SPOINT`'s $1 \times 1$ diagonal) directly from `KNN`; analytic/Jacobi $3 \times 3$ eigensolve (`epzero = 1e-8`). **`SCE1`:** $O(\text{nnz})$ partition into `KFF`, `MFF`, `KSF`, `MSF`. **Drop `KNN`, `MNN`** (unless reused by next subcase); **keep tiny `KSF`/`MSF` in RAM** | `AUTOSPC` never constrains `SUPORT` DOFs; catches unstiffened `SPOINT`s ($C_w = 0$); warns on `OMIT` reclassification; deduplicates 2D nullspaces & warns on skewed blocks; emits full `GPST` |
+| **6** | `SMP1`, `SMP2` | Dense `la.solve(K_oo, -K_oa)` | Pass-through when $o = \emptyset$. When $o \ne \emptyset$: in `Production` mode enforce a **hard budget cutoff on $n_o \cdot n_a$** (fatal message advising Lanczos without `OMIT` or future ACMS/CMS) since $G_o = -K_{oo}^{-1} K_{oa}$ and $M_{aa}$ are generally dense. Drop `KFF`, `MFF`; store `GO` until Step 10 | Empty $a$-set fatal; singular $K_{oo}$ fatal; exact condensation when $o$-set is massless; preserves `AUTOSPC`-reclassifies-`OMIT` warning |
+| **7** | `RBMG1`–`RBMG4` | Dense `la.solve(K_ll, -K_lr)` | Exact NASTRAN `RBMG2`–`RBMG4` when `SUPORT` is active: **factor $\tilde{K} = \begin{bmatrix}K_{ll} & 0 \\ 0 & I_{rr}\end{bmatrix}$ directly inside the Step 8 $K_\sigma$ union symbolic pattern** (zeroing $r$ off-diagonals and setting $r$ diagonals to `1.0` — zero second `analyze()`, identical memory footprint!). Test `RBMG2` singularity via a **Hager–Higham 1-norm condition estimate ($\le 10^{-11}$)** on equilibrated $K_{ll}$ (if $K_{ll}$ is indefinite in Phase 1, report `RBMG: indefinite K_ll requires IndefiniteFactor` rather than misdiagnosing singularity!). Solve $n_r$ RHS with zero $r$-entries for `DM`, compute exact Schur complement `X` $= K_{rr} + K_{rl} D$, `EPSILON`, and `MR`, and **drop the $\tilde{K}$ factor before Step 8**. *(Optional separate factorization-free `PARAM,GROUNDCHECK` computes $D_g^T K_{gg} D_g$.)* | Handles empty $l$-set (`n_l == 0`), singular $K_{ll}$ fatal (`RBMG2`), per-component redundant `SUPORT` check ($n_r > 6 \times n_{\text{components}}$, preserving `test_r1_h3` while supporting multi-body models), and exact `EPSILON` check |
+| **8** | `READ`, `REIGL`, `DCMP`, `FBS` | Dense equilibrated `eigh(M_aa)` + `eigsh` / `eigh` + single-shift dense `ldl` Sturm check | **Thick-Restart Multi-Shift Block Lanczos ($b_{\max} = \text{MAXSET}$, default 7, adaptive $b_k$)** with $m$-set storage optimization for coordinate-aligned lumped mass, Ritz purification + small Rayleigh–Ritz projection, two-stage `9137` + indefinite-K handling, and Sturm trust intervals (`LOWER_CERTIFIED` in Phase 1 $n_a > 500$; `VERIFIED` in Phase 2) — detailed in Section 3. **Drop the Step 8 factor before Step 9.** | Exact `9137` (including zero-row `SPOINT` & `RBE2`-coupled cases); zero $\operatorname{null}(M)$ contamination (`test_c1_lanczos_flywheel`); adaptive $b_k$ (`test_r1_h1`); offset `CONM2` rank; RB-only global residual / elastic mode-relative residual; negative $\lambda$; disconnected/degenerate clusters; dense fallback ($n_a \le 500$) |
+| **9** | `READ`, `MODERS` | Dense `Phi_a.T @ M_aa @ Phi_a` | Sparse-dense $W = M_{aa} \Phi_a$ ($n_a \times n_{\text{modes}}$) + small BLAS `GEMM` $\Phi_a^T W$ (run **after** Step 8 factor is dropped). Supports `NORM = MASS`, `MAX`, and `POINT` | Exact generalized mass/stiffness consistency; off-diagonal $M$-orthogonality diagnostic |
 | **10** | `SDR1` | Dense matrix merges & `G_m @ Phi_n` | Sparse-dense back-expansion ($\Phi_o = G_o \Phi_a$, zero-insert $\Phi_s$, $\Phi_m = G_m \Phi_n$) loaded sequentially from `ScratchStore` in mode chunks if $n_{\text{modes}}$ is large | Exact reversal of Steps 4–6; zero copy when $o = \emptyset$ or $m = \emptyset$ |
-| **11** | `SDR2`, `GPF`, `MEFFMASS` | Dense `K_sf @ Phi_f`, element loop, dense `M_gg @ D_g` | **SPC Forces (`OQG1`):** Sparse-dense $Q_s = K_{sf}\Phi_f - M_{sf}\Phi_f\Lambda$ (using in-RAM `KSF`/`MSF`). **Element Forces/Stresses (`OEF1`/`OES1`):** Parallel `rayon` loop recomputing $k_e^{\text{local}} T_e \Phi_{g,e}$ (no stored `KELM`). **`MEFFMASS`:** Tiny dense dot products $\Gamma = \Phi_g^T V_M / m_i$ using the 48 MB $V_M = M_{gg} D_g$ saved in Step 3 (`MGG` already dropped!) | Exact `MEFFMASS` sum rule for both lumped and consistent mass; `WTMASS`-scaled denominator matching MSC Nastran; raw local forces & engineering resultants |
-| **12** | `OFP` | Python string formatting | Buffered `BufWriter` `.f06` output + flat binary / NPY / `.op2` writers (HDF5 written in Python via `h5py`) | Identical `.f06` section layout (`GPWG`, `LAMA`, `OUGV1`, `OQG1`, `OEF1`, `MEFFMASS`) + non-blocking binary streaming for 1M-DOF outputs |
+| **11** | `SDR2`, `GPF`, `MEFFMASS` | Dense `K_sf @ Phi_f`, element loop, dense `M_gg @ D_g` | **SPC Forces (`OQG1`):** Sparse-dense $Q_s = K_{sf}\Phi_f - M_{sf}\Phi_f\Lambda$ (in-RAM `KSF`/`MSF`). **Element Forces/Stresses (`OEF1`/`OES1`):** Parallel `rayon` loop recomputing $k_e^{\text{local}} T_e \Phi_{g,e}$ (re-condensing QM6/EAS internal modes for solids). **`MEFFMASS`:** Tiny dense dot products $\Gamma = \Phi_g^T V_M / m_i$ using the 48 MB $V_M = M_{gg} D_g$ saved in Step 3 | Exact `MEFFMASS` sum rule for both lumped and consistent mass; `WTMASS`-scaled denominator; raw local forces & engineering resultants |
+| **12** | `OFP` | Python string formatting | Buffered `BufWriter` `.f06` output + flat binary / NPY / `.op2` writers (HDF5 written in Python via `h5py`) | Identical `.f06` section layout (`GPWG`, `LAMA`, `OUGV1`, `OQG1`, `OEF1`, `MEFFMASS`) + non-blocking binary streaming |
 
 ---
 
 ## 3. Deep Dive: Scaling Step 8 (`READ` / `REIGL`) to 1,000,000 DOFs
 
-In [`sol103_beam.py`](sol103_beam.py), Step 8 runs dense `la.eigh(M_eq)` to identify $\operatorname{null}(M_{aa})$ and condense massless DOFs via a dense Schur complement. At $n_a = 10^6$, dense `eigh(M_aa)` is impossible ($O(n^3)$). Our sparse `REIGL` design achieves identical mathematical guarantees in $O(\text{nnz})$:
+### 3.1 Semi-Definite Mass Matrices ($M_{aa} \succeq 0$), $m$-Set Storage Optimization & Ritz Purification
+1. **Per-node-block rank & coordinate-alignment detection (never `count(M_row != 0)`):**
+   - A `CONM2` with offset $\mathbf{r} \ne 0$ and zero inertias produces 6 nonzero rows but **rank 3**. Therefore, whenever $M_{aa}$ is grid-block-diagonal (lumped mass, `CONM2`, no MPC fill), compute exact $\operatorname{rank}(M_{aa}) = \sum_i \operatorname{rank}_{\text{eq}}(M_{6\times 6, i})$ in $O(n)$ and classify $\operatorname{null}(M)$ as coordinate-aligned iff every block's nullspace is coordinate-aligned. Otherwise treat nonzero-row count as an upper bound only and refuse full-spectrum requests for $n_a > 500$.
+2. **Coordinate-aligned massless DOFs ($m$-set Lanczos storage optimization):**
+   - When $\operatorname{null}(M)$ is coordinate-aligned ($M = \operatorname{blkdiag}(M_{mm}, 0)$), store Lanczos basis vectors $Q$ and $M Q$ on the **$m$-set only** ($n_m \times m_{\max}$), zero-padding the $z$-entries on `FBS` input and extracting the $m$-entries on output (recovering $x_z$ in one final `FBS`). This is algebraically identical to exact Schur condensation $(K_{\text{eff}} - \sigma M_{mm})^{-1} M_{mm}$ without forming $G_z$, and cuts Lanczos basis RAM and DGKS FLOPs by **~2×** on lumped shells ($n_m \approx n_a / 2$).
+3. **Rotated / general $\operatorname{null}(M)$ purification + mandatory final Rayleigh–Ritz:**
+   - Initialize $Q_1 \leftarrow M\text{-orthonormalize}(A_\sigma R)$. Before evaluating Rayleigh quotients on converged Ritz blocks, apply **Ritz-vector purification** $X = A_\sigma (Q_m S) \Theta^{-1}$ (one extra `FBS`).
+   - Because purification degrades $M$-orthogonality inside tight or degenerate clusters by $O(\|r\|/\text{gap})$, follow purification with a **mandatory small dense $b \times b$ Rayleigh–Ritz projection**: solve $(X^T K_{aa} X) c = \lambda (X^T M_{aa} X) c$ and set $\Phi = X c$.
+4. **Rigid-body-safe acceptance gate (matching [`sol103_beam.py`](sol103_beam.py) L1393–1416):**
+   - Classify rigid-body modes first. Gate **every** mode on the global backward-error residual $\|K\phi - \lambda M\phi\| / \bigl((\|K\|_F + |\lambda|\|M\|_F)\|\phi\|\bigr)$, and gate **only elastic modes (`~is_rigid_body`)** on the mode-relative residual $\|K\phi - \lambda M\phi\| / (|\lambda|\|M\phi\|) \le 10^{-6}$ (never dividing by $\lambda_{\text{RB}} \approx 10^{-8}$!) plus a $\operatorname{null}(M)$ $K$-energy contamination check.
+5. **Block size & rank-revealing $M$-orthonormalization:**
+   - Expose `MAXSET` (default **$b = 7$**, MSC default — Krylov multiplicity requires $b \ge 6$ to capture all 6 degenerate rigid-body modes at $\theta = -1/\sigma$ in one pass; benchmark 7 vs. 8 RHS in Phase 0). Use pivoted Cholesky-QR / SVQB with adaptive shrinking $b_k \le \min(\text{MAXSET}, \operatorname{rank})$ when $\operatorname{rank}(M_{aa}) < b$.
 
-### 3.1 Semi-Definite Mass Matrices ($M_{aa} \succeq 0$) & Ritz-Vector Purification
-Vectors in $\operatorname{null}(M_{aa})$ have zero $M$-norm, so $M$-inner-product reorthogonalization is blind to $\operatorname{null}(M_{aa})$ components re-injected by finite-precision `FBS` roundoff (the exact failure mode of `test_c1_lanczos_flywheel_unconverged_certified_as_verified`). To prevent Rayleigh-quotient contamination without forming dense Schur complements:
-1. **Range-purified start block:** Initialize $Q_1 \leftarrow M\text{-orthonormalize}(A_\sigma R)$ so the starting block lies in $\operatorname{Range}(A_\sigma)$.
-2. **Ritz-vector purification (Ericsson–Ruhe / Nour-Omid–Parlett):** Before computing Rayleigh quotients, apply one extra `FBS` to every converged Ritz block:
-   $$x_i \leftarrow \frac{1}{\theta_i} A_\sigma (Q_m s_i)$$
-   For any coordinate-aligned massless DOF block $z$ ($M_{zz} = 0, M_{zm} = 0$), applying $A_\sigma = (K_{aa} - \sigma M_{aa})^{-1} M_{aa}$ automatically enforces the **exact static condensation constraint** $K_{zz} x_z + K_{zm} x_m = 0$ to machine precision without ever forming $G_z$ or factoring $K_{zz}$ separately!
-3. **Mode-relative residual & contamination gate:** Accept a mode only if the **mode-relative residual** $\|K_{aa}\phi_i - \lambda_i M_{aa}\phi_i\| / (|\lambda_i|\,\|M_{aa}\phi_i\|) \le 10^{-6}$ (never Frobenius-normalized!) and the $\operatorname{null}(M)$ $K$-energy contamination ratio is negligible.
-4. **Adaptive block size & rank-revealing $M$-orthonormalization:**
-   - Default block size is **$b = 7$** — mathematically grounded in Grimes, Lewis & Simon (SIMAX 1994) and MSC Nastran because unconstrained 3D models possess a **multiplicity-6 degenerate rigid-body cluster** at $\lambda = 0$ ($\theta = -1/\sigma$), requiring $b \ge 6$ to capture all 6 rigid-body modes in a single block without relying on roundoff/deflation restarts, with $b = 7$ ($6 + 1$) also maximizing Level-3 BLAS and I/O efficiency.
-   - Use **rank-revealing $M$-orthonormalization** (pivoted Cholesky-QR / SVQB with deflation) and shrink $b_k \le \min(7, \operatorname{rank})$ cleanly when $\operatorname{rank}(M_{aa}) < 7$ (`test_r1_h1`).
-   - For coordinate-aligned lumped mass, the finite-spectrum dimension is exact (`count(M_row != 0)`). For general congruence-reduced $M_{aa}$ above the dense threshold ($n_a > 500$), cap the Krylov dimension conservatively and refuse full-spectrum requests cleanly.
+### 3.2 Equilibration, Two-Stage `USER FATAL MESSAGE 9137` & Indefinite-$K$ Handling
+1. **Diagonal congruence equilibration:** Compute $s_i = 1/\sqrt{d_i}$ using the fallback chain $|K_{ii}| + |\sigma||M_{ii}| \to \text{row\_max} \to 1.0$. Congruence $S K_\sigma S$ preserves exact Sylvester inertia; every `FBS` solves $S K_\sigma S y = S b$ and unscales $x = S y$.
+2. **Stage 1 (Base-shift Cholesky + floating-point screening + indefinite exit):**
+   - Factor the base shift ($\sigma < 0$) with `SpdFactor` (Cholesky).
+   - *On Cholesky success:* Roundoff can make a zero-mechanism pivot slightly positive, so run a cheap mechanism screen: flag a candidate if the equilibrated pivot ratio $\min_j d_j / (K_\sigma^{eq})_{jj} \le 10^3 n \epsilon$ or if any converged $\theta > 10^6 |1/\sigma|$, and route candidates to Stage 2.
+   - *On Cholesky breakdown:*
+     1. Run Stage 2 to check for a true massless mechanism.
+     2. If Stage 2 finds no mechanism, run [`sol103_beam.py`](sol103_beam.py)'s $\times 10$ $|\sigma|$ ladder (using Cholesky success as the test for $\nu = 0$, under the probe cap).
+     3. If the ladder exhausts, push $\sigma$ below a Gershgorin lower bound on the spectrum so negative modes stay on the SPD path.
+     4. Only if that also fails, report `FATAL (READ): indefinite K_aa requires IndefiniteFactor (Phase 2)` — never an unhandled backend error.
+3. **Stage 2 (Regularized LOBPCG confirmation — zero `0/0 = NaN` & zero negative-pivot corruption):**
+   - Factor $S K_\sigma S$ with `faer` `LdltRegularization` using **`signs = None`** (sign `0`, so real negative pivots are left intact rather than flipped to `+delta`) and $\delta = \sqrt{\epsilon}$ (or MUMPS `ICNTL(24/25)`), used strictly as a **preconditioner for 2–3 LOBPCG steps** on the smallest eigenpairs of $S K_\sigma S$.
+   - Evaluate candidate eigenvectors $x$ with Python's exact `|diag| -> row_max -> 1` fallback denominators (preventing `0/0 = NaN` on uncoupled zero rows like unstiffened `SPOINT`s and diagonal-scaling false positives after `RBE2` congruence):
+     - If $\lambda_{\min}(S K_\sigma S) \ll 0$ with $x^T M_{aa} x > 0$: genuine **indefinite $K$** (not a mechanism).
+     - Raise `USER FATAL MESSAGE 9137` iff **both** equilibrated Rayleigh ratios satisfy $\rho_K \le 10^{-11}$ and $\rho_M \le 10^{-12}$, reporting dominant DOFs with `>= 0.25 * max(|x|)`.
 
-### 3.2 Equilibration & Two-Stage Scale-Invariant `USER FATAL MESSAGE 9137` Detection
-1. **Diagonal congruence equilibration (with zero-diagonal guard):** Compute $s_i = 1/\sqrt{d_i}$ where $d_i = |K_{ii}| + |\sigma||M_{ii}|$ if positive, falling back to $\max_j(|K_{ij}| + |\sigma||M_{ij}|)$ (`row_max`) or `1.0` if identically zero (porting [`sol103_beam.py`](sol103_beam.py) L73–94 so zero-diagonal rows never divide by zero). Congruence $S K_\sigma S$ preserves exact Sylvester inertia; every `FBS` solves $S K_\sigma S y = S b$ and unscales $x = S y$.
-2. **Two-stage `9137` detection (never decided from raw pivot magnitude alone):**
-   - *Stage 1 (Candidate generation):* Factor the base shift ($\sigma < 0$) using **`SpdFactor` (Cholesky)**. For PSD $K, M$ and $\sigma < 0$, $K_\sigma$ is SPD iff no massless mechanism exists. Cholesky success certifies zero mechanisms immediately at zero extra cost! Cholesky breakdown (or MUMPS `ICNTL(24)` null-pivot detection on indefinite runs) maps to a *candidate* rather than surfacing a raw backend error (`test_r1_h2`).
-   - *Stage 2 (Scale-invariant Rayleigh confirmation):* Generate candidate null vectors via a few steps of inverse iteration on a positively regularized factor (`faer` `LdltRegularization` with all signs `+` and tiny $\delta$, or MUMPS `ICNTL(25)`). Raise `USER FATAL MESSAGE 9137` **only if both equilibrated Rayleigh ratios hold**:
-     $$\rho_K = \frac{x^T K_{aa} x}{x^T |\operatorname{diag} K_{aa}| x} \le 10^{-11} \qquad \text{AND} \qquad \rho_M = \frac{x^T M_{aa} x}{x^T |\operatorname{diag} M_{aa}| x} \le 10^{-12}$$
-     Reporting dominant DOF labels via the exact `>= 0.25 * max(|x|)` rule preserves both `test_r1_h2` (catches true mechanisms) and `test_r4_c1` (zero false positives on $L/h = 3000$, $\kappa(K) \sim 10^{13}$ slender beams).
-
-### 3.3 Thick-Restart Multi-Shift Block Lanczos & Certified Sturm Trust Intervals
-- **Orthogonalization & bounded memory:** Use **Thick-Restart Block Lanczos** with a bounded active basis size $m_{\max}$ derived from `MemoryBudgetGuard`, **full DGKS two-pass $M$-reorthogonalization** inside the active basis, and external $M$-orthogonalization against converged **locked vectors** (streamed sequentially from `ScratchStore` when mode counts are high).
-- **Shift placement & probe budget:** Port [`sol103_beam.py`](sol103_beam.py)'s relative gap ($\ge 10^{-5}$ from all Ritz estimates), midpoint placement, and RB-noise `safe_cap` / 10×-growth rules, bounded by an explicit **factorization probe budget** so a pathological model never loops silently.
-- **Certified trust intervals & recovery of missed roots:**
-  - Every Sturm endpoint $\nu(\sigma_k)$ must come from an unperturbed, delayed-pivot `IndefiniteFactor` (`inertia() -> Some(...)`) or SPD Cholesky ($\nu = 0$). If any pivot was perturbed/regularized (e.g., MKL PARDISO `iparm(14) > 0`) or the probe budget is exhausted, the run reports **`UNCERTIFIED`**, never `VERIFIED`.
-  - When $\nu(\sigma_{k+1}) - \nu(\sigma_k)$ exceeds the converged modes in $(\sigma_k, \sigma_{k+1})$ (including clusters of multiplicity $> b$, such as cyclic-symmetric rotors), bisect only to localize the gap and **restart Block Lanczos at an interior shift with a fresh random block $M$-deflated against all locked vectors** until every root in the trust interval is certified.
-- **Refinement & small-model fast path:** Finish with Rayleigh quotient refinement and scale-invariant rigid-body / negative-eigenvalue classification. Keep a dense `faer` symmetric generalized eigensolver fallback for $n_a \le 500$.
+### 3.3 Thick-Restart Multi-Shift Block Lanczos & Sturm Certification
+- **Arrowhead + block-tridiagonal projection (Wu–Simon / Stathopoulos):** Thick restart bounds the active basis at $m_{\max}$ (from `MemoryBudgetGuard`), turns the projected matrix $T$ into **arrowhead + block-tridiagonal**, fully orthogonalizes the first new block against the kept Ritz block, and runs **full DGKS two-pass $M$-reorthogonalization** inside the active basis.
+- **Cross-shift locking:** Locked eigenvectors are stored strictly in **`f64`** (never `f32`), double-DGKS orthogonalized against the active basis (caching $M\Phi_{\text{locked}}$ or streaming from `ScratchStore`), and deduplicated against ghost re-entries at new shifts by **principal angle ($\ge 10^{-6}$ rad)**.
+- **Sturm status vocabulary & recovery of multiplicity $> b$:**
+  - Three explicit statuses in `Sol103ResultView`: **`VERIFIED`** (both endpoints from `SpdFactor` or an unperturbed, delayed-pivot `IndefiniteFactor`), **`LOWER_CERTIFIED`** (Phase 1 $n_a > 500$: $\nu(\sigma) = 0$ proven by Cholesky; upper endpoint uncertified), and **`UNCERTIFIED`** (any pivot perturbed/regularized, e.g., MKL `iparm(14) > 0`, or probe budget exhausted).
+  - Any Sturm count mismatch in $(\sigma_k, \sigma_{k+1})$ — including **disconnected multi-body rigid-body multiplicity $> 6$ (e.g., 12)** and **cyclic-symmetric clusters $> b$** — triggers bisection to localize followed by a **normal-path Lanczos restart at an interior shift with a fresh random block $M$-deflated against all locked vectors**.
+  - Port [`sol103_beam.py`](sol103_beam.py)'s relative shift-gap ($\ge 10^{-5}$), midpoint, and RB-noise `safe_cap` rules under a strict factorization probe cap. Dense `faer` fallback applies for $n_a \le 500$.
 
 ---
 
@@ -189,90 +193,87 @@ Vectors in $\operatorname{null}(M_{aa})$ have zero $M$-norm, so $M$-inner-produc
 
 ### Complete Peak RAM Budget at 1,000,000 DOFs
 
-Accounting for **all concurrently live allocations** during Step 8 (with `MGG` dropped after Step 3/4, `K_ll` dropped before Step 8, and `KSF`/`MSF` kept in RAM):
+Accounting for **all live allocations during Step 8** (with `KGG`/`MGG` dropped after `MCE2`, `K_ll` dropped before Step 8, and Step 8 factor dropped before Step 9):
 
-| Live Structure at Peak | 1M-DOF Shell (167k `CQUAD4`, 100 modes) | 1M-DOF 3D Solid (333k `CTETRA10`, 100 modes) | Notes / Scaling with Mode Count $n_d$ |
+| Live Structure at Step 8 Peak | 1M-DOF Shell (`CQUAD4`, 100 modes) | 1M-DOF 3D Solid (`CTETRA10`, 100 modes) | Notes / Scaling |
 | :--- | :---: | :---: | :--- |
-| Mesh SoA + `USET` + $V_M$ + `KSF`/`MSF` | ~0.25 GB | ~0.35 GB | `MGG` dropped after Step 3; $V_M = M_{gg}D_g$ is only 48 MB |
-| `K_aa` + `M_aa` + $K_\sigma$ values (union pattern) | ~1.2 GB | ~1.5 GB | `K` and `M` live for Rayleigh quotients & residuals |
+| Mesh SoA + `USET` + $V_M$ + `KSF`/`MSF` + Python/FastAPI RSS | ~0.55 GB | ~0.65 GB | `MGG` dropped after `MCE2`; $V_M = 48$ MB; Python/FastAPI ~0.3 GB |
+| `K_aa` + `M_aa` + $K_\sigma$ values + `faer` permuted copy | ~1.8 GB | ~2.3 GB | `u32` end-to-end avoids +0.5 GB `usize` pattern copy (verify in Phase 0) |
 | **Sparse Factor $L$ (ND/METIS ordering)** | **2.0 – 5.0 GB** | **10.0 – 24.0 GB** | Dominant term; requires node-compressed ND/METIS |
 | Supernodal / Multifrontal Front Workspace | 0.5 – 1.0 GB | 1.0 – 4.0 GB | Scales as $f^2 \cdot 8$ B per concurrent subtree |
-| Active Lanczos Basis $Q$ + $M Q$ Cache ($m_{\max} \le 128$) | ~2.0 GB | ~2.0 GB | Bounded via thick restart (`MemoryBudgetGuard`) |
-| Locked Eigenvectors ($n_d \times 8$ MB) | 0.8 GB (100 modes) | 0.8 GB (100 modes) | **Scales linearly:** 1000 NVH modes = 8.0 GB (streamable via `ScratchStore`) |
-| **Realistic In-Core Peak RAM** | **~7 – 10 GB** | **~16 – 33+ GB** | `MCE2` transient (2–3× `nnz(K)`) & Step 7 `K_ll` factor run sequentially, never concurrently with Step 8 |
+| Active Lanczos Basis $Q$ + $M Q$ ($m_{\max} \le 128$) | ~1.0 GB *(lumped $m$-set)* / ~2.0 GB | ~2.0 GB | $m$-set storage halves $Q$ on lumped shells |
+| Locked Eigenvectors $\Phi_{\text{locked}}$ + $M\Phi_{\text{locked}}$ (`f64`) | 1.6 GB (100 modes) | 1.6 GB (100 modes) | **Scales linearly:** 300 modes = 4.8 GB (streamable via `ScratchStore`) |
+| **Realistic In-Core Peak RAM** | **~7.5 – 11.5 GB** | **~17 – 34+ GB** | METIS transient (0.3–0.6 GB), Step 7 $\tilde{K}$, and post-Step-8 $W$/$\Phi_g$/export (3 × $n_d \times 8$ MB) run sequentially, never concurrently with Step 8 factor |
 
-### Explicit Consumer-Hardware Targets & Out-of-Core Honesty
+### Explicit Consumer-Hardware Targets & `MemoryBudgetGuard`
 
-- **1M-DOF shell models ($\le 300$ modes):** Fits comfortably in-core on **16 GB RAM** (~7–12 GB peak).
-- **1M-DOF 3D solid models ($\le 100$ modes):** Fits in-core on **32 GB RAM** (depending on aspect ratio and ND/METIS separator size).
-- **1M-DOF 3D solids on 16 GB RAM, or $> 300$ modes (NVH):** **Explicitly out of scope for in-core Phases 1–3.** OS-paged `memmap2` is *not* a valid out-of-core factorization strategy (random panel updates cause page-fault thrashing, and even sequential OOC `FBS` on a 20 GB factor reads ~1.6 TB/shift). Real support for that regime comes from **MUMPS sequential OOC (`ICNTL(22)`)** in Phase 2+ and future **Automated Component Mode Synthesis (`ACMS` / AMLS)** on the post-Phase 5 roadmap.
-- **`MemoryBudgetGuard`:** Uses the **exact symbolic `nnz(L)` and supernode sizes** from `analyze()` plus a delayed-pivot headroom multiplier (MUMPS `ICNTL(14)`-style) checked against OS/cgroup-aware memory limits (`vm_statistics64` on macOS, `MEMORYSTATUSEX` on Windows, `MemAvailable` + cgroup v2 `memory.max` on Linux), aborting cleanly with a diagnostic before OS swap thrashing.
+- **1M-DOF shell models ($\le 100$ modes):** Fits in-core on **16 GB RAM** (~7.5–11.5 GB peak). **300 modes** on 16 GB requires `ScratchStore` sequential streaming of locked vectors (or 32 GB in-core).
+- **1M-DOF 3D solid models ($\le 100$ modes):** Fits in-core on **32 GB RAM** (aspect-ratio/ordering dependent).
+- **1M-DOF 3D solids on 16 GB RAM, or $> 300$ modes (NVH):** **Out of scope for in-core Phases 1–3.** OS-paged `memmap2` is prohibited for factorization; real support comes from **MUMPS sequential OOC (`ICNTL(22)`)** via the optional plugin wheel and post-Phase 5 **AMLS/ACMS**.
+- **`MemoryBudgetGuard`:** Uses `faer`'s exact `SymbolicSupernodalCholesky::len_val()` + `factorize_supernodal_numeric_llt_scratch()` (and MUMPS `INFOG(16/17)` + `ICNTL(14)` headroom) checked against OS/cgroup memory limits. **Memory gates in CI are measured via a counting global allocator** (+ MUMPS `INFOG(18/19)` post-factor) on factor+workspace, not OS RSS (which is distorted by glibc per-thread arenas and macOS compressed memory).
 
 ### Threading & Reproducibility Contract
 
-- **Deterministic parallel `EMA`:** Precompute an element-to-`nnz` scatter map, partition by row owner, and accumulate each matrix entry in deterministic **element-ID order**. This guarantees bitwise-identical $K$ and $M$ across 1, 8, and 16 threads (preventing ulp flips near `GPSP` `EPZERO`) and eliminates thread-local COO RAM spikes.
-- **Zero thread-pool contention:** `faer` already runs on `rayon`, so Phase 1 has a single shared thread pool (`SolveConfig::num_threads`, defaulting to physical cores). Inside [`server.py`](server.py), wrap Rust calls with `threadpoolctl` to cap NumPy's OpenBLAS/MKL threads; optional OpenMP/MKL builds set `OMP_WAIT_POLICY=PASSIVE` to prevent `KMP_BLOCKTIME` spin-wait stealing.
-- **Reproducibility contract:**
-  1. **Bitwise reproducible** for the same compiled binary, same thread count, and fixed seed (`103`).
-  2. **Tolerance reproducible** across different thread counts and OS/ISAs (Apple Silicon FMA vs. x86 AVX2 vs. SSE2), with degenerate mode clusters compared via **principal angles between subspaces**.
+- **Deterministic batched `EMA`:** Fixed ~64 MB element-ID batches → parallel `EMG` → column-owner scatter in element-ID order (bitwise identical $K, M$ across any thread count, single evaluation per element, zero persistent scatter map).
+- **Rust-owned threading (no `threadpoolctl`):** Each Rust solve builds a scoped `rayon` pool sized to `SolveConfig::num_threads` (defaulting to physical cores). The optional MUMPS plugin runs sequential (`libseq`, no OpenMP) with a `faer` C-ABI BLAS shim so fronts share `rayon`. Inside [`server.py`](server.py), a **single worker lock** serializes concurrent FastAPI Rust solves so thread pools never oversubscribe.
+- **Reproducibility contract:** Bitwise reproducible for `(same binary, same thread_count, seed = 103)`; tolerance-reproducible across thread counts and OS/ISAs (FMA vs. SSE2), with degenerate subspaces compared by principal angles.
 
 ---
 
 ## 5. Phased Implementation Roadmap
 
 ### Phase 0: Backend Spike, `rust/` Workspace & Re-Specced Parity Harness
-**Goal:** Validate sparse factorization scaling on real 3D structural matrices *before* locking Phase 1–2 dependencies, establish the 6-crate workspace under `rust/`, and set up cross-platform native CI.
-- [ ] **Go/No-Go Backend Spike (First Task):** Benchmark public SuiteSparse structural stiffness matrices (`audikw_1`, `ldoor`, `inline_1`, `Emilia_923`, `Fault_639`) with diagonal mass and shifted interior indefinite variants. Measure `nnz(L)`, factorization time, peak RSS, 7-RHS `FBS` time, and inertia correctness against MUMPS for: `faer`-AMD, `faer` + node-compressed METIS `Custom`, `faer` + geometric ND `Custom`, and MUMPS. Lock the Phase 1 ordering choice on measured numbers.
-- [ ] Initialize the consolidated Cargo workspace under `rust/` (`nastran-core`, `nastran-bdf`, `nastran-elements`, `nastran-linalg`, `nastran-sol103`, `nastran-py`, `nastran-cli`; pin `faer` to an exact version).
-- [ ] Add root `pyproject.toml` (`maturin`, `abi3-py310`, `PyO3`, `rust-numpy`) building directly into `.venv`.
-- [ ] Set up **native** GitHub Actions CI matrix (`macos-latest` ARM64, `ubuntu-latest` x86_64, `windows-latest` MSVC x86_64 — no `cargo-zigbuild` for Windows MSVC) plus `cargo-deny` license auditing (allowlist: MIT, Apache-2.0, BSD-2/3; CeCILL-C tracked explicitly for MUMPS).
-- [ ] **Re-spec the pytest parity harness:** Define a shared `Sol103ResultView` protocol and split [`tests/`](tests/) into:
-  1. *Backend-parametrized invariant tests* (`backend ∈ {python, rust}`),
-  2. *Python-only implementation tests* (monkeypatched `eigsh`, frontend JS, doc checks), and
-  3. *Rust `fault-injection` feature tests* replacing the `eigsh` saboteurs.
+**Goal:** Validate 3D sparse factorization, `faer` index types, and RHS block width *before* writing Phase 1 solver code; establish native CI and the split parity harness.
+- [ ] **Go/No-Go Backend Spike (First Task):** Benchmark public SuiteSparse structural matrices (`audikw_1`, `ldoor`, `inline_1`, `Emilia_923`, `Fault_639`) with diagonal mass and shifted interior indefinite variants. Measure `nnz(L)`, factor time, allocator peak bytes, **7-vs-8 RHS `FBS` time**, and inertia accuracy against MUMPS for: `faer`-AMD, `faer` + node-compressed METIS `Custom`, `faer` + geometric ND `Custom`, and MUMPS. Verify **`faer`'s `SymbolicSupernodalCholesky<I>` index-type requirement** (`u32` end-to-end vs. `usize`).
+- [ ] Initialize the Cargo workspace under `rust/` (exact pinned `faer` & `pyo3`, no `nalgebra`, no `nastran-ffi`, `nastran-sol103 ⊄ nastran-bdf`).
+- [ ] Add root `pyproject.toml` (`maturin`, `abi3-py310` for CPython 3.10+; verify **`rust-numpy` under `abi3`** in CI; declare free-threaded `3.13t`/`3.14t` unsupported until `abi3t` or dedicated wheels).
+- [ ] Set up **native** GitHub Actions CI (`macos-latest` ARM64, `ubuntu-latest` x86_64, `windows-latest` MSVC x86_64) + `cargo-deny` + **wheel-content license audit**.
+- [ ] **Re-spec the pytest parity harness:** Shared `Sol103ResultView` protocol (including `LOWER_CERTIFIED` status); split [`tests/`](tests/) into backend-parametrized invariants, Python-only implementation tests, and Rust `fault-injection` feature tests.
 
 ### Phase 1: Core 12-Step Sparse SOL 103 MVP (`CBAR` + `CONM2`, `SpdFactor` on `faer`)
-**Goal:** Achieve full numerical and behavioral parity with [`sol103_beam.py`](sol103_beam.py) across all 12 steps using the sparse architecture, node-compressed `Custom` ordering, and pure-Rust `faer` supernodal Cholesky.
-- [ ] **`nastran-core`:** SoA model tables, typed set indices (`GIdx..AIdx`), `USET` bitmask, `CORD2R/C/S` (`GP1` with standard MSC axis/pole fallback to basic rectangular + warning), `DiagnosticRecorder`, `CancellationToken`.
-- [ ] **`nastran-elements`:** `CBAR` (Euler–Bernoulli + Timoshenko shear $K_1, K_2$, lumped & consistent mass, scale-invariant collinearity guard) and `CONM2` (CG offset Steiner inertia), supporting `SPOINT`s in `dof_connectivity()`.
-- [ ] **`nastran-linalg`:** `SymCsc<f64, u32>`, `K`/`M` union pattern, deterministic row-owner scatter-map `EMA`, single triple-product `SpGEMM` ($T^T K T$), `FaerSpdCholesky` + `Custom` node-compressed ordering, dense `faer` `lblt`/`eigh` for $n_a \le 500$, and single-shift Block Lanczos with Ritz-vector purification + two-stage `9137` detection.
-- [ ] **`nastran-sol103`:** Full Steps 1–12 (`GPWG` saving $V_M$ and dropping `MGG`, `MCE1/2`, `GPSP/SCE1`, `SMP1/2` with budget guard, exact `RBMG1-4` dropping $K_{ll}$ before Step 8, `READ`, `MODERS`, `SDR1`, `SDR2`/`MEFFMASS`, `OFP`).
-- [ ] **Exit Gate:** All 3 analytical verification cases in [`sol103_beam.py`](sol103_beam.py), 100% of backend-parametrized invariant tests from `tests/test_round1..5_bucket1.py` (under backward-error, RB-count, and principal-angle subspace criteria), and all Rust `fault-injection` Sturm tests pass.
+**Goal:** Full 12-step sparse parity with [`sol103_beam.py`](sol103_beam.py) on both small dense-oracle models and 2k–50k DOF sparse models.
+- [ ] **`nastran-core`:** SoA tables, typed `USET` indices (`GIdx..AIdx`), `CORD2R/C/S` (`GP1` with Autodesk-documented `CORD2C` Basic fallback + `CORD2S` assumed fallback, exhaustive referencing-card warnings, strict-fatal mode, rotated-`CORD2C` tests), `DiagnosticRecorder`, `CancellationToken`.
+- [ ] **`nastran-elements`:** `CBAR` (Euler–Bernoulli + Timoshenko shear $K_1, K_2$, lumped & consistent mass, collinearity guard) and `CONM2` (CG offset Steiner inertia), supporting `SPOINT`s in `dof_connectivity()`.
+- [ ] **`nastran-linalg`:** Batched two-phase deterministic `EMA`, partitioned in-place `MCE2`, `K`/`M` union pattern, `FaerSpdCholesky` + node-compressed `Custom` ordering, dense `faer` `lblt`/`eigh` for $n_a \le 500$, and single-shift Thick-Restart Block Lanczos with per-node-block rank, $m$-set storage optimization, Ritz purification + small Rayleigh–Ritz, RB-safe residuals, and two-stage `9137` + indefinite-$K$ ladder.
+- [ ] **`nastran-sol103`:** Full Steps 1–12 (`GPWG` saving $V_M$; `MGG` dropped after `MCE2` or `GPWG` if $m=\emptyset$; `GPSP` handling $1\times 1$ `SPOINT`s; `SMP1` budget cutoff; exact `RBMG1-4` reusing Step 8 symbolic pattern via $\begin{bmatrix}K_{ll}&0\\0&I_{rr}\end{bmatrix}$ + Hager–Higham condition estimate + per-component RB redundancy; Step 8 factor dropped before Step 9; `OFP`).
+- [ ] **Exit Gate:**
+  1. All 3 analytical verification cases in [`sol103_beam.py`](sol103_beam.py), 100% of backend-parametrized invariant tests from `tests/test_round1..5_bucket1.py`, and all Rust `fault-injection` tests pass.
+  2. **Generated sparse-path suite (2k–50k DOF `CBAR`/`CONM2` chains & grids, forced `dense_threshold = 0` cross-checked against dense oracle):** passes lumped & rotated $\operatorname{null}(M)$, offset `CONM2`, MPC clusters, 12-fold RB cluster (two free bodies), planted mechanism, uncoupled zero-row `SPOINT`, `RBE2`-coupled mechanism, negative-$\lambda$ model, and `LOWER_CERTIFIED` status coverage.
 
-### Phase 2: Certified Multi-Shift Block Lanczos, `IndefiniteFactor` (MUMPS) & BDF Parser
-**Goal:** Unlock certified interior multi-shift modal extraction on 3D solids and real NASTRAN `.bdf` ingestion.
-- [ ] Integrate **MUMPS** behind `IndefiniteFactor` (with `INFOG(12)` certified inertia, `ICNTL(24)`/`ICNTL(25)` null-pivot detection, `ICNTL(14)` headroom, and optional `ICNTL(22)` OOC; document Windows MSVC Fortran toolchain via `ifx`/MinGW ABI in CI). Optionally add x86-64 Windows/Linux `oneMKL PARDISO` (`iparm(10) = 0`, `iparm(14) > 0 => UNCERTIFIED`, LP64/ILP64 `mkl_rt`).
-- [ ] Upgrade Step 8 `REIGL` to **Thick-Restart Multi-Shift Block Lanczos ($b_{\max} = 7$, adaptive $b_k$)** with DGKS two-pass reorthogonalization, sequentially streamed locked-vector deflation (`ScratchStore`), interior-shift restarts for missed Sturm clusters/multiplicity $> b$, and probe budgeting.
-- [ ] Implement `nastran-bdf`: full small/large/free-field deck parser (`1.0-5` implicit exponents, `D`, `+`/`*`/blank continuations, `INCLUDE`, `SPCADD`/`MPCADD`, `PARAM` precedence, multi-`SUBCASE` support keeping `KNN`/`MNN` alive when `subcases.len() > 1`).
-- [ ] **Exit Gate:** Certified multi-shift Sturm extraction on a **$\ge$ 250k-DOF 3D solid stiffness** (SuiteSparse matrix or synthetic `CHEXA8` block) with interior shifts placed between known eigenvalues, a forced degenerate cluster of multiplicity 12, and measured peak RSS within 10% of the `MemoryBudgetGuard` symbolic estimate.
+### Phase 2: Certified Multi-Shift Block Lanczos, `IndefiniteFactor` Plugin & BDF Parser
+**Goal:** Certified interior multi-shift Sturm extraction on 3D solids and real NASTRAN `.bdf` ingestion while keeping the core wheel clean.
+- [ ] Build the optional **`nastran-rs-mumps` plugin wheel** behind a versioned C-ABI `IndefiniteFactor` trait (`libloading`, sequential `libseq`, no OpenMP, `faer` C-ABI BLAS shim, MinGW-w64 DLL or `ifx` on Windows MSVC, wheel-content CeCILL-C/LGPL audit). In parallel, scope the in-house delayed-pivot multifrontal $L D L^T$ over `faer`'s symbolic tree + dense kernels.
+- [ ] Upgrade Step 8 `REIGL` to full **Thick-Restart Multi-Shift Block Lanczos** (arrowhead + block-tridiagonal $T$, `f64` locked vectors with double-DGKS + principal-angle deduplication, Sturm-triggered interior-shift restarts for clusters & disconnected RB multiplicity $> b$, probe cap).
+- [ ] Implement `nastran-bdf`: full small/large/free-field deck parser (`1.0-5`, `D`, `+`/`*`/blank continuations, `INCLUDE`, `SPCADD`/`MPCADD`, `PARAM` precedence, multi-`SUBCASE` grouping by `(MPC, SPC, METHOD)` with `EMA` rerun per distinct `MPC` group and $\Psi$-transformed `GRDPNT`).
+- [ ] **Exit Gate:** Certified multi-shift Sturm (`VERIFIED`) on a **$\ge$ 250k-DOF 3D solid stiffness** (SuiteSparse or synthetic `CHEXA8` block) with interior shifts between known eigenvalues, a forced multiplicity-12 degenerate cluster, and counting-allocator peak (factor+workspace) within 10% of the symbolic `MemoryBudgetGuard` prediction.
 
 ### Phase 3: Commercial Element Library & Rigid Constraints
-**Goal:** Expand to industrial aerospace, automotive, and mechanical structural models without element-formulation numerical traps.
-- [ ] **1D Enhancements:** `CBEAM` (rigid-link `WA`/`WB` offsets on both $K$ and $M$, element-level `PA`/`PB` pin-flag condensation, shear-center vs. neutral-axis & mass CG offsets, 7th warping `SPOINT` DOF), `CROD`/`CONROD`, `CELAS1/2`, `CBUSH`.
-- [ ] **Rigid & Multi-Point Elements:** `RBE2` and `RBE3` formulated in Basic and transformed to each grid's `CD` frame (tested on cylindrical/spherical `CD`), with clique-size warnings; optional `RIGID=LAGRAN` gated on `IndefiniteFactor`.
+**Goal:** Industrial element formulations free of locking, hourglassing, negative lumped mass, and rigid-body pollution.
+- [ ] **1D Enhancements:** `CBEAM` (rigid-link `WA`/`WB` offsets on $K$ and $M$, element-level `PA`/`PB` pin-flag condensation, shear-center vs. neutral-axis & mass CG offsets, 7th warping `SPOINT` DOF checked by $1\times 1$ `GPSP` and zeroed in $D_g$), `CROD`/`CONROD`, `CELAS1/2`, `CBUSH`.
+- [ ] **Rigid & Multi-Point Elements:** `RBE2` and `RBE3` built in Basic and transformed to each grid's `CD` frame (tested on rotated cylindrical/spherical `CD`), with clique-size warnings; optional `RIGID=LAGRAN` gated on `IndefiniteFactor`.
 - [ ] **2D Shell Elements:**
-  - `CQUAD4` (MITC4 with **warping rigid-offset correction** for exact zero-energy RB modes, and a documented `K6ROT` drilling stiffness policy tested against curved-shell `AUTOSPC`/`9137`).
-  - `CTRIA3` (Mindlin-compatible formulation avoiding CST in-plane locking and DKT/Mindlin mismatch).
-  - `PSHELL` and `PCOMP` (full $A, B, D$ unsymmetric layup coupling, `Z0`/`ZOFFS`, transverse shear from `G1Z`/`G2Z` with blank = rigid in shear per MSC, `NSM` & layer density), plus `OES1` stress recovery.
+  - `CQUAD4`: MITC4 with **warping rigid-offset correction**, **Hughes–Brezzi `K6ROT`** ($\theta_z - \frac{1}{2}(\partial_x v - \partial_y u)$, zero rigid-rotation strain energy), documented warping vs. `ZOFFS` offset order and offset-mass policy.
+  - `CTRIA3`: shear-locking-free **MITC3** or **DSG3** (with Lyly–Stenberg stabilization), validated on a thin-plate NAFEMS case.
+  - `PSHELL` & `PCOMP`: full $A, B', D'$ unsymmetric layup + `ZOFFS` transform ($B' = B - z_0 A$, $D' = D - 2 z_0 B + z_0^2 A$), transverse shear from `G1Z`/`G2Z` (blank = rigid in shear per MSC), `NSM` & layer density, `OES1` stresses.
 - [ ] **3D Solid Elements:**
-  - `CHEXA8` using **incompatible modes (QM6/EAS) + B-bar** (shear & volumetric locking free, **zero hourglass modes**); `CHEXA20`; `CPENTA6`/`CPENTA15`.
-  - `CTETRA10` using **HRZ diagonal mass lumping** (never row-sum, which produces negative corner masses $\int N_{\text{corner}}\,dV = -V/120 < 0$) + mid-node Jacobian checks; `CTETRA4` supported for legacy meshes but excluded from coarse-mesh accuracy gates.
-- [ ] **Exit Gate:** Pass **NAFEMS Free Vibration Benchmarks** (`FV2`, `FV4`, `FV12`, `FV15`, `FV16`, `FV22`, `FV32`, `FV41`, `FV52`) on the official NAFEMS reference meshes and target tolerances (and pass element patch + relative zero-energy RB tests $< 10^{-12} \|k_e\|$).
+  - `CHEXA8`: **Taylor–Beresford–Wilson QM6 ($J_0$)** OR **Simo–Rifai EAS ($J_0$)** (not redundantly combined with B-bar; massless internal modes condensed at element level and re-condensed in `SDR2`; **zero hourglass modes**); `CHEXA20`; `CPENTA6`/`CPENTA15`.
+  - `CTETRA10`: **HRZ diagonal mass lumping** (never row-sum, which yields negative corner masses) + mid-node Jacobian checks; `CTETRA4` supported for legacy meshes but excluded from coarse-mesh NAFEMS gates.
+- [ ] **Exit Gate:** Pass **NAFEMS Free Vibration Benchmarks** (`FV2`, `FV4`, `FV12`, `FV15`, `FV16`, `FV22`, `FV32`, `FV41`, `FV52` + thin-plate triangle case) on official NAFEMS reference meshes/targets, plus element patch & relative zero-energy RB tests ($< 10^{-12} \|k_e\|$).
 
 ### Phase 4: `server.py` Integration, Binary Streaming & Output Formats
-**Goal:** Connect `nastran-py` seamlessly to [`server.py`](server.py) and external post-processors without Python/JSON memory blowups.
-- [ ] Wire `_nastran_rs` into [`server.py`](server.py) behind a backend selector, limiting NumPy BLAS threads via `threadpoolctl` during Rust execution and preserving `Diagnostic` mode (dense `faer` `lblt` or `sol103_beam.py`) for small educational models ($\le 500$ DOFs).
-- [ ] Add packed binary streaming (`Float32Array`/`Uint32Array` mesh + mode shapes) for the Three.js visualizer so `Production` mode never hits `server.py`'s `.tolist()` JSON serialization path.
-- [ ] Expose phase-boundary progress and `CancellationToken` (`py.allow_threads` + `py.check_signals()`), documenting that individual `faer`/MUMPS numeric factor calls are atomic.
+**Goal:** Seamless FastAPI/Three.js integration with zero Python/JSON memory blowups and clean thread isolation.
+- [ ] Wire `_nastran_rs` into [`server.py`](server.py) behind a backend selector, serializing Rust solves through a **single worker lock** (no `threadpoolctl`), preserving `Diagnostic` mode for small educational models ($\le 500$ DOFs), and adding a **dual-mode 300–700 DOF CI test** checking shared invariants across dense and sparse paths.
+- [ ] Add packed binary streaming (`Float32Array`/`Uint32Array`) for Three.js so `Production` mode never touches `server.py`'s `.tolist()` JSON path.
+- [ ] Expose phase-boundary progress & `CancellationToken` (using pinned `PyO3`'s GIL release + `check_signals()`, documenting that individual numeric factor calls are atomic).
 - [ ] Write `.f06`, flat binary/NPY, and `.op2` (validated against `pyNastran`) from Rust; write HDF5 on the Python side via `h5py`.
 
 ### Phase 5: 1M-DOF Stress Testing, Optimization & Cross-Platform Release
-**Goal:** Verify consumer-hardware ceilings and ship clean cross-platform wheels.
+**Goal:** Verify consumer-hardware ceilings and ship clean cross-platform core + optional plugin wheels.
 - [ ] **Consumer-Hardware 1M-DOF Benchmarks:**
-  - 1M-DOF thin-walled shell (`CQUAD4`, $\le 300$ modes) within **16 GB RAM** peak RSS.
-  - 1M-DOF 3D solid (`CTETRA10`/`CHEXA8`, $\le 100$ modes) within **32 GB RAM** in-core (and verify clean `MemoryBudgetGuard` trigger / MUMPS OOC behavior on 16 GB).
-- [ ] **Profiling:** Flamegraph (`cargo flamegraph` / macOS Instruments) `EMA`, `SpMV`, `FBS`, and `SDR2`; tune `rayon` chunking and cache locality.
-- [ ] **Release Packaging:** Automated native wheel builds (`manylinux`, `win_amd64` MSVC, `macosx_arm64`/`x86_64`) via GitHub Actions + `maturin`; optional `libloading` for x86-64 `mkl_rt` (explicit LP64/ILP64 + threading-layer config).
+  - 1M-DOF thin-walled shell (`CQUAD4`, $\le 100$ modes in-core; 300 modes with streamed locked vectors) within **16 GB RAM**.
+  - 1M-DOF 3D solid (`CTETRA10`/`CHEXA8`, $\le 100$ modes) within **32 GB RAM** in-core (and verify clean `MemoryBudgetGuard` / MUMPS OOC behavior on 16 GB).
+- [ ] **Profiling:** Flamegraph (`cargo flamegraph` / macOS Instruments) batched `EMA`, `SpMV`, `FBS`, and `SDR2`.
+- [ ] **Release Packaging:** Native GitHub Actions wheel builds (`manylinux`, `win_amd64` MSVC, `macosx_arm64`/`x86_64`) for the pure-Rust+METIS core wheel and the optional `nastran-rs-mumps` plugin wheel; optional x86-64 `mkl_rt` dynamic loader with explicit LP64/ILP64 + threading-layer config.
 
 ---
 
@@ -280,7 +281,7 @@ Accounting for **all concurrently live allocations** during Step 8 (with `MGG` d
 
 | Test Layer | Scope | Acceptance Criteria |
 | :--- | :--- | :--- |
-| **Unit & Property Tests (`cargo test`)** | Coordinate transforms (`CORD2C`/`CORD2S` axis/pole fallback), element symmetry/PSD, patch tests, `USET` typed indices, `SpGEMM`, Sylvester inertia | Every element passes patch tests and 6 zero-energy rigid-body modes **relative to $\|k_e\|$** ($\|k_e \phi_{\text{rb}}\| / (\|k_e\| \|\phi_{\text{rb}}\|) < 10^{-12}$); `SymCsc` invariants verified in debug builds |
-| **Golden Parity Suite (`pytest`)** | Backend-parametrized invariants from `tests/test_round1..5_bucket1.py` + 3 analytical cases in `sol103_beam.py` + Rust `fault-injection` Sturm tests | Elastic modes satisfy backward-error bound $|\lambda_R - \lambda_P| \le c\,\epsilon\,(\|K\| + |\lambda|\|M\|)$ with $\phi^T M \phi = 1$; exact RB count & classification; degenerate clusters verified by principal angles; exact `9137` / `AUTOSPC` / `WTMASS` / `MEFFMASS` / `RBMG` invariants |
-| **NAFEMS Validation** | `CBAR`/`CBEAM`, `CQUAD4`/`CTRIA3`/`PCOMP`, `CHEXA8`/`CHEXA20`/`CTETRA10`, `RBE2`/`RBE3` | Match published NAFEMS reference targets on the official NAFEMS reference meshes |
-| **Memory, Concurrency & Determinism Audits** | 100k → 1M DOF synthetic shell & 3D solid meshes + SuiteSparse spike matrices | Peak RSS within 10% of symbolic `MemoryBudgetGuard` prediction; bitwise-identical $K, M$ across 1 vs. 8 vs. 16 threads; tolerance & principal-angle reproducibility across macOS ARM, Linux x86-64, and Windows MSVC |
+| **Unit & Property Tests (`cargo test`)** | `CORD2C`/`CORD2S` rotated fallback + strict mode, element symmetry/PSD/patch tests, `USET` typed indices + `SPOINT`, batched `EMA`, partitioned `MCE2`, Sylvester inertia | Patch tests pass; 6 zero-energy RB modes satisfy $\|k_e \phi_{\text{rb}}\| / (\|k_e\| \|\phi_{\text{rb}}\|) < 10^{-12}$; `SymCsc` invariants checked in debug builds |
+| **Golden & Sparse Parity Suite (`pytest`)** | Backend-parametrized invariants (`tests/test_round1..5_bucket1.py`), 3 analytical cases, 2k–50k DOF sparse-path suite, 300–700 DOF dual-mode test, Rust `fault-injection` Sturm tests | Elastic modes satisfy $|\lambda_R - \lambda_P| \le c\,\epsilon\,(\|K\| + |\lambda|\|M\|)$ with $\phi^T M \phi = 1$ and mode-relative residual $\le 10^{-6}$; exact RB count & classification; degenerate clusters verified by principal angles; exact `9137` / `AUTOSPC` / `WTMASS` / `MEFFMASS` / `RBMG` invariants |
+| **NAFEMS Validation** | `CBAR`/`CBEAM`, `CQUAD4`/`CTRIA3`/`PCOMP`, `CHEXA8`/`CHEXA20`/`CTETRA10`, `RBE2`/`RBE3` | Match published NAFEMS reference targets on official NAFEMS reference meshes |
+| **Memory, Concurrency & Determinism Audits** | Phase 0 SuiteSparse spike + 250k–1M DOF shell & 3D solid runs | Counting-allocator factor+workspace peak within 10% of symbolic prediction; bitwise-identical $K, M$ across 1 vs. 8 vs. 16 threads; tolerance & principal-angle reproducibility across macOS ARM, Linux x86-64, and Windows MSVC |

@@ -292,7 +292,7 @@ $$\nu(\sigma) = \#\{\lambda_i < \sigma\} = \text{neg}(D)$$
 
 For each $1 \times 1$ block $d_{kk}$, it contributes $1$ if $d_{kk} < 0$; for each $2 \times 2$ block $D_2 = \begin{bmatrix} a & b \\ b & c \end{bmatrix}$, if $\det(D_2) < 0$ it contributes exactly $1$ negative eigenvalue, and if $\det(D_2) > 0$ and $a+c < 0$ it contributes $2$.
 
-The Sturm count between two shifts $\sigma_1 < \sigma_2$, $\nu(\sigma_2) - \nu(\sigma_1)$, tells `REIGL` the **exact number of modes** inside $[\sigma_1, \sigma_2]$, mathematically guaranteeing that **no mode is ever missed** and driving NASTRAN's automatic multi-shift strategy.
+The Sturm count between two shifts $\sigma_1 < \sigma_2$, $\nu(\sigma_2) - \nu(\sigma_1)$, tells commercial NASTRAN's `REIGL` the **exact number of modes** inside $[\sigma_1, \sigma_2]$, guaranteeing that no mode is missed across its trust intervals and driving NASTRAN's automatic multi-shift strategy. *(In `sol103_beam.py`, a single negative shift $\sigma < 0$ is paired with tight Sturm band verification checks at the lower and upper bounds of the extracted modes to verify zero missed roots without re-shifting.)*
 
 #### 8.4 Lanczos Three-Term Recurrence, `FBS`, Reorthogonalization & Block/Restart Handling
 Starting from an $M$-normalized vector $q_1$ ($q_1^T M_{aa} q_1 = 1$, $q_0 = 0, \beta_0 = 0$), step $j = 1, \dots, m$ computes:
@@ -311,11 +311,11 @@ After $m$ steps, the basis $Q_m = [q_1, \dots, q_m]$ satisfies $Q_m^T M_{aa} Q_m
 $$T_m = Q_m^T M_{aa} A_\sigma Q_m = \begin{bmatrix} \alpha_1 & \beta_1 & & \\ \beta_1 & \alpha_2 & \ddots & \\ & \ddots & \ddots & \beta_{m-1} \\ & & \beta_{m-1} & \alpha_m \end{bmatrix}$$
 
 #### 8.5 Tridiagonal Eigensolver (Implicit QL with Wilkinson Shifts) & Convergence Check
-The small symmetric tridiagonal eigenproblem $T_m S = S \Theta$ is solved to machine precision via the **Implicit QL (or QR) algorithm with Wilkinson shifts** (complexity $O(m^2)$):
+The small symmetric tridiagonal eigenproblem $T_m S = S \Theta$ is solved to machine precision via the **Implicit QL (or QR) algorithm with Wilkinson shifts** (complexity $O(m^2)$ for eigenvalues only, $O(m^3)$ when accumulating eigenvectors $S$):
 - Eigenvalues map back via $\lambda_i = \sigma + 1/\theta_i$, and Ritz eigenvectors are recovered via $\phi_{a,i} = Q_m s_i$. Applying **Rayleigh quotient refinement** $\lambda_i = (\phi_{a,i}^T K_{aa} \phi_{a,i}) / (\phi_{a,i}^T M_{aa} \phi_{a,i})$ eliminates catastrophic cancellation in $\sigma + 1/\theta_i$ for rigid-body modes ($\lambda \approx 0$) and guarantees exact consistency between eigenvalues and generalized stiffness.
 - Convergence is verified using the Lanczos residual estimate $\beta_m |s_{m,i}| / |\theta_i|$ and explicit eigenpair residual $\|K_{aa}\phi_{a,i} - \lambda_i M_{aa}\phi_{a,i}\|$.
 - Any zero-mass (infinite-frequency) DOFs map to $\theta = 0$ and are automatically filtered out.
-- If the desired frequency band $[V_1, V_2]$ or mode count `ND` is not yet fully satisfied according to the Sturm counts, NASTRAN chooses a new shift $\sigma_{\text{next}}$ and repeats until every trust interval is verified complete.
+- If the desired frequency band $[V_1, V_2]$ or mode count `ND` is not yet fully satisfied according to the Sturm counts, commercial NASTRAN chooses a new shift $\sigma_{\text{next}}$ and repeats until every trust interval is verified complete (whereas our compact educational script `sol103_beam.py` uses one shift and reports the band Sturm verdict directly).
 
 ### Alternative NASTRAN SOL 103 Eigensolvers (`EIGR` / `ACMS`)
 For completeness, NASTRAN also supports other eigenvalue extraction algorithms:
@@ -382,13 +382,15 @@ Using the full $g$-set eigenvectors $\Phi_g$ and eigenvalues $\Lambda = \operato
    $$Q_s = K_{sf} \Phi_f - M_{sf} \Phi_f \Lambda$$
    (placed into the $s$-set entries of $Q_g$, with zeros elsewhere).
 2. **Element Modal Forces & Stresses (`OEF1`, `OES1`):**
-   For each element $e$, extracts its nodal modal displacements $\Phi_{g,e}$, transforms into the element local frame $u_e^{\text{local}} = T_e \Phi_{g,e}$, and computes local nodal forces/moments:
+   For each element $e$, extracts its nodal modal displacements $\Phi_{g,e}$, transforms into the element local frame $u_e^{\text{local}} = T_e \Phi_{g,e}$, and computes local **element nodal forces/moments** (applied by the nodes onto the element):
    $$f_e^{\text{local}} = k_e^{\text{local}} \, u_e^{\text{local}}$$
-   (axial force, shear forces $V_y, V_z$, torque $T$, bending moments $M_y, M_z$), and from those computes element stresses/strains (`OES1`).
+   Commercial NASTRAN's `OEF1` converts these nodal forces into engineering beam internal force resultants (flipping End-A signs so axial tension is $+P$ at both ends, alongside shears $V_y, V_z$, torque $T$, and bending moments $M_y, M_z$) and computes element stresses/strains (`OES1`). *(Note: `sol103_beam.py` outputs the raw local nodal forces $f_e^{\text{local}} = k_e^{\text{local}} u_e^{\text{local}}$ directly.)*
 3. **Modal Participation Factors & Modal Effective Mass (`MEFFMASS`):**
    Using the rigid-body transformation $D_g$ from Step 3, computes the $n_{\text{modes}} \times 6$ modal participation factor matrix $\Gamma$ and **Modal Effective Mass** for each mode $i$ and rigid-body direction $d \in \{T1, T2, T3, R1, R2, R3\}$:
    $$\Gamma_{i,d} = \frac{\phi_{g,i}^T M_{gg} d_{g,d}}{m_i}, \qquad M_{\text{eff}, i, d} = \frac{\bigl(\phi_{g,i}^T M_{gg} d_{g,d}\bigr)^2}{m_i}$$
-   The sum of modal effective masses across **all** dynamic modes in a direction equals the total unconstrained structural mass/inertia in that direction (for truncated modal bases with `ND` modes, the ratio of captured effective mass to total unconstrained mass serves as a dynamic completeness check).
+   Summing modal effective masses across **all** free-set dynamic modes in direction $d$ (with $\phi_s = 0$ and $\Phi_f \Phi_f^T = M_{ff}^{-1}$) satisfies the exact completeness identity:
+   $$\sum_{i=1}^{n_f} M_{\text{eff}, i, d} = \operatorname{diag}\!\Bigl((M_{ff} D_f + M_{fs} D_s)^T M_{ff}^{-1} (M_{ff} D_f + M_{fs} D_s)\Bigr)_d$$
+   in `WTMASS`-scaled mass units (when rigid-body motions satisfy any active `MPC` equations). For lumped mass ($M_{fs} = 0$) or unconstrained models, this simplifies to $\operatorname{diag}(D_f^T M_{ff} D_f)_d$; for consistent mass (`COUPMASS=+1`) with SPCs, the support-coupling term $M_{fs} D_s$ contributes additional effective mass. Dividing by `WTMASS` $\cdot \operatorname{diag}(M_0)$ yields dimensionless **Modal Effective Mass Fractions** that serve as a unit-invariant dynamic completeness check for truncated bases (`ND` modes).
 
 **Intermediate Matrices Produced:** `QG` (`OQG1`), `OEF1`, `OES1`, `MEFFMASS`.
 

@@ -98,14 +98,34 @@ export class Sol103Viewer3D {
     this._setCameraView(view, L);
   }
 
+  _barFrame(p1, p2, vArr) {
+    const ex = new THREE.Vector3().subVectors(p2, p1);
+    if (ex.lengthSq() > 0) ex.normalize();
+    else ex.set(1, 0, 0);
+    const v = new THREE.Vector3(...(vArr && vArr.length === 3 ? vArr : [0, 1, 0]));
+    const ey = v.clone().addScaledVector(ex, -v.dot(ex));
+    if (ey.lengthSq() < 1e-20) {
+      // Fallback orthogonal axis if v is degenerate
+      const fallback = Math.abs(ex.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(0, 0, 1);
+      ey.copy(fallback).addScaledVector(ex, -fallback.dot(ex));
+    }
+    ey.normalize();
+    const ez = new THREE.Vector3().crossVectors(ex, ey).normalize();
+    return { ex, ey, ez };
+  }
+
   _setCameraView(view, L) {
-    const cx = 0.5 * L;
-    const d = Math.max(L * 1.45, 0.8);
+    const L_safe = Math.max(L || 1.0, 1e-6);
+    const cx = 0.5 * L_safe;
+    const d = L_safe * 1.45;
+    this.camera.near = Math.max(L_safe * 1e-3, 1e-9);
+    this.camera.far = Math.max(L_safe * 100, 100);
+    this.camera.updateProjectionMatrix();
     this.controls.target.set(cx, 0, 0);
     if (view === "xy") {
       this.camera.position.set(cx, 0, d);
     } else if (view === "xz") {
-      this.camera.position.set(cx, d, 0.001);
+      this.camera.position.set(cx, d, L_safe * 0.001);
     } else if (view === "yz") {
       this.camera.position.set(cx + d, 0, 0);
     } else {
@@ -122,9 +142,14 @@ export class Sol103Viewer3D {
     this._rebuildDeformedMeshes();
     this.setMode(this.currentModeIdx);
 
-    const L = model3d.length;
-    this.gridHelper.position.set(0.5 * L, -Math.max(0.22, 0.2 * L), 0);
-    this.axesHelper.position.set(-0.18 * L, -Math.max(0.2, 0.18 * L), 0);
+    const L = Math.max(model3d.length, 1e-6);
+    this.camera.near = Math.max(L * 1e-3, 1e-9);
+    this.camera.far = Math.max(L * 100, 100);
+    this.camera.updateProjectionMatrix();
+    this.gridHelper.scale.set(L, 1, L);
+    this.gridHelper.position.set(0.5 * L, -0.22 * L, 0);
+    this.axesHelper.scale.setScalar(L);
+    this.axesHelper.position.set(-0.18 * L, -0.2 * L, 0);
     if (!keepCamera) {
       this._setCameraView("iso", L);
     }
@@ -230,9 +255,12 @@ export class Sol103Viewer3D {
       const p1 = new THREE.Vector3(...ga.xyz);
       const p2 = new THREE.Vector3(...gb.xyz);
       const segLen = p1.distanceTo(p2);
+      const { ex, ey, ez } = this._barFrame(p1, p2, bar.v);
+      const rotMat = new THREE.Matrix4().makeBasis(ex, ey, ez);
       const geom = new THREE.BoxGeometry(segLen, b, h, 4, 1, 1);
       const mesh = new THREE.Mesh(geom, ghostMat.clone());
       mesh.position.copy(p1).add(p2).multiplyScalar(0.5);
+      mesh.quaternion.setFromRotationMatrix(rotMat);
       this.undeformedGroup.add(mesh);
     }
 
@@ -347,7 +375,10 @@ export class Sol103Viewer3D {
       geom.setIndex(indices);
       const mesh = new THREE.Mesh(geom, beamMat);
       this.deformedGroup.add(mesh);
-      this.defBeamMeshes.push({ mesh, ga, gb });
+      const p1 = new THREE.Vector3(...ga.xyz);
+      const p2 = new THREE.Vector3(...gb.xyz);
+      const { ex, ey, ez } = this._barFrame(p1, p2, bar.v);
+      this.defBeamMeshes.push({ mesh, ga, gb, ex, ey, ez });
     }
 
     // Nodal grid spheres
@@ -427,7 +458,7 @@ export class Sol103Viewer3D {
 
     // Update each CBAR segment via exact cubic Hermite interpolation
     for (const item of this.defBeamMeshes) {
-      const { mesh, ga, gb } = item;
+      const { mesh, ga, gb, ey, ez } = item;
       const d1 = mode.nodal_displacements[ga.idx];
       const d2 = mode.nodal_displacements[gb.idx];
       const x1 = ga.xyz[0], x2 = gb.xyz[0];
@@ -482,7 +513,12 @@ export class Sol103Viewer3D {
           const ry_c = ly * cRx - lz * sRx;
           const rz_c = ly * sRx + lz * cRx;
           const vIdx = s * 4 + k;
-          posAttr.setXYZ(vIdx, cx, cy + ry_c, cz + rz_c);
+          posAttr.setXYZ(
+            vIdx,
+            cx + ry_c * ey.x + rz_c * ez.x,
+            cy + ry_c * ey.y + rz_c * ez.y,
+            cz + ry_c * ey.z + rz_c * ez.z
+          );
           colAttr.setXYZ(vIdx, tmpCol.r, tmpCol.g, tmpCol.b);
         }
       }

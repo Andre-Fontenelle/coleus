@@ -135,11 +135,27 @@ export function createMatrixCard(runId, meta) {
     return card;
   }
 
+  function renderFetchError(status, detail) {
+    const expiredHint = status === 404
+      ? " This run expired from the server cache — click ▶ Run SOL 103 to refresh."
+      : "";
+    body.innerHTML = "";
+    const msg = document.createElement("div");
+    msg.style.cssText = "color:#fbbf24;font-size:12px;padding:6px 2px";
+    msg.textContent = `Matrix unavailable (HTTP ${status}: ${detail}).${expiredHint}`;
+    body.appendChild(msg);
+  }
+
   async function renderHeatmap() {
     body.innerHTML = `<div style="color:#94a3b8;font-size:11.5px">Loading heatmap...</div>`;
     if (!heatmapData) {
       const resp = await fetch(`/api/runs/${runId}/matrix/${meta.id}/heatmap?max_dim=140`);
-      heatmapData = await resp.json();
+      const payload = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        renderFetchError(resp.status, payload.detail || resp.statusText || "Request failed");
+        return;
+      }
+      heatmapData = payload;
     }
     const { grid_rows: gr, grid_cols: gc, values, downsampled, row_labels, col_labels, row_edges, col_edges } = heatmapData;
 
@@ -226,7 +242,12 @@ export function createMatrixCard(runId, meta) {
     const r1 = Math.min(rows, pageR0 + pageSize);
     const c1 = Math.min(cols, pageC0 + pageSize);
     const resp = await fetch(`/api/runs/${runId}/matrix/${meta.id}/slice?r0=${pageR0}&r1=${r1}&c0=${pageC0}&c1=${c1}`);
-    sliceData = await resp.json();
+    const payload = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      renderFetchError(resp.status, payload.detail || resp.statusText || "Request failed");
+      return;
+    }
+    sliceData = payload;
 
     const controls = document.createElement("div");
     controls.className = "slice-controls";

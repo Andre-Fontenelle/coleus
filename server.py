@@ -162,7 +162,7 @@ class SolveRequest(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
     title: str = "Custom SOL 103 Beam Model"
-    length: float = Field(1.0, gt=0.0, le=1e12)
+    length: float = Field(1.0, ge=1e-12, le=1e12)
     num_elements: int = Field(1, ge=1, le=40)
     section_mode: Literal["rect", "custom"] = "rect"
     width_b: float = Field(0.04, gt=0.0, le=1e8)
@@ -444,7 +444,12 @@ def compute_analytical_reference(
     mat = model.materials[1]
     pbar = model.pbars[1]
     two_pi = 2.0 * np.pi
-    spc_map = {gid: set(comps) for gid, comps in model.spcs}
+    spc_map: Dict[int, set] = {}
+    for gid, comps in model.spcs:
+        spc_map.setdefault(gid, set()).update(comps)
+    omit_map: Dict[int, set] = {}
+    for gid, comps in model.omits:
+        omit_map.setdefault(gid, set()).update(comps)
 
     refs: Optional[List[Tuple[str, float]]] = None
 
@@ -479,11 +484,14 @@ def compute_analytical_reference(
             ("Axial Stretch (Tx)", float(np.sqrt(2.0 * mat.E * pbar.A / (m * L)) / two_pi)),
         ]
 
-    # Case B: Cantilever (Grid 1 fixed 1..6, Grid 2 point mass m with I_rot=0)
+    # Case B: Cantilever (Grid 1 fixed 1..6, Grid 2 point mass m with I_rot=0; optional OMIT only on massless rotations 4..6)
     elif (
         spc_map.get(1) == {1, 2, 3, 4, 5, 6}
         and not spc_map.get(2)
         and not model.mpcs
+        and not model.suports
+        and not omit_map.get(1)
+        and omit_map.get(2, set()).issubset({4, 5, 6})
         and me.m > 0
         and me.Ixx == 0
         and me.Iyy == 0
@@ -778,19 +786,22 @@ def assemble_educational_payload(
     ]
     cg = res.gpwg.cg
     pi = res.gpwg.principal_inertias
+    is_unit_wtmass = abs(res.model.wtmass - 1.0) < 1e-12
+    gpwg_mass_unit = "kg" if is_unit_wtmass else "input units"
+    gpwg_inert_unit = "kg·m²" if is_unit_wtmass else "input units·L²"
     steps_payload.append(
         {
             "step": 3,
             "title": "Global Matrix Assembly & Weight Generator",
             "modules": ["EMA", "GPWG"],
             "sets": ["g-set"],
-            "summary": "Scatter-adds element matrices into the global g-set stiffness (KGG) and mass (MGG) matrices, then evaluates total mass, center of gravity, and principal inertias via GPWG.",
-            "equation": "K_gg = Σ L_e^T k_e L_e,    M_gg = w_m Σ L_e^T m_e L_e,    M_0 = D_g^T M_gg D_g",
+            "summary": "Scatter-adds element matrices into the global g-set stiffness (KGG) and mass (MGG) matrices, then evaluates total mass/weight, center of gravity, and principal inertias via GPWG.",
+            "equation": "K_gg = Σ L_e^T k_e L_e,    M_gg = w_m Σ L_e^T m_e L_e,    M_0 = (1/w_m) D_g^T M_gg D_g",
             "metrics": [
-                _info_metric("Total Mass (GPWG)", f"{res.gpwg.total_mass:.6f}", "g-set / GPWG", "Total translational mass of the assembled g-set model (including constrained grid masses).", "kg"),
-                _info_metric("Center of Gravity", f"({cg[0]:.4f}, {cg[1]:.4f}, {cg[2]:.4f})", "g-set / GPWG", "Model center of gravity (x, y, z) extracted from the off-diagonal static moment block of M0.", "m"),
-                _info_metric("Principal Inertias I(Q)", f"({pi[0]:.4f}, {pi[1]:.4f}, {pi[2]:.4f})", "g-set / GPWG", "Eigenvalues of the 3×3 CG inertia tensor I_CG computed via scipy.linalg.eigvalsh.", "kg·m²"),
-                _info_metric("PARAM,WTMASS", f"{res.model.wtmass:.6g}", "g-set", "Scalar multiplier applied to MGG (1.0 for consistent SI units; 1/g when entering weight).", ""),
+                _info_metric("Total Mass/Weight (GPWG)", f"{res.gpwg.total_mass:.6f}", "g-set / GPWG", "Total translational mass/weight of the assembled g-set model in input units (WTMASS divided out, matching MSC NASTRAN GPWG).", gpwg_mass_unit),
+                _info_metric("Center of Gravity", f"({cg[0]:.4f}, {cg[1]:.4f}, {cg[2]:.4f})", "g-set / GPWG", "Model center of gravity (x, y, z) extracted from the off-diagonal static moment block of M0.", "m" if is_unit_wtmass else "L"),
+                _info_metric("Principal Inertias I(Q)", f"({pi[0]:.4f}, {pi[1]:.4f}, {pi[2]:.4f})", "g-set / GPWG", "Eigenvalues of the 3×3 CG inertia tensor I_CG in input units computed via scipy.linalg.eigvalsh.", gpwg_inert_unit),
+                _info_metric("PARAM,WTMASS", f"{res.model.wtmass:.6g}", "g-set", "Scalar multiplier applied to MGG (1.0 for consistent SI units; 1/g when entering weight). GPWG divides WTMASS back out; MEFFMASS uses MGG mass units.", ""),
             ],
             "matrices": s3_mats,
         }
@@ -936,24 +947,50 @@ def assemble_educational_payload(
                 ),
             ]
         )
-    steps_payload.append(
+    gpst_rows = [
         {
-            "step": 5,
-            "title": "Singularity Check (GPSP) & SPC Elimination",
-            "modules": ["GPSP", "SCE1"],
-            "sets": ["n-set", "s-set", "f-set"],
-            "summary": "Inspects 3×3 translational and rotational diagonal stiffness subblocks per grid for singularities (GPSP / AUTOSPC), merges them with user SPCs into the s-set, and extracts free-set matrices KFF and MFF (SCE1).",
-            "equation": "u_s = 0  ⇒  (K_ff - λ M_ff) φ_f = 0",
-            "metrics": [
-                _info_metric("AUTOSPC Detected (GPST)", len(res.sce.autospc_dofs), "s-set (sg)", "Singular DOFs flagged by GPSP where stiffness eigenvalue ratio μ_k / μ_max < EPZERO."),
-                _info_metric("o-set Reclassifications", len(res.sce.autospc_warnings), "o-set → s-set", " | ".join(res.sce.autospc_warnings) if res.sce.autospc_warnings else "No OMIT (o-set) DOFs were reclassified by AUTOSPC. Singular SUPORT (r-set) DOFs raise a fatal error."),
-                _info_metric("Total s-set Constrained", len(res.sce.s_in_n), "s-set", "Combined count of user SPC/PS constraints (sb) and AUTOSPC singularities (sg) removed from n-set."),
-                _info_metric("Dimension Reduction", f"{len(uset.n_set)} → {len(res.sce.f_in_n)}", "n-set → f-set", "DOF count transition from n-set to unconstrained free f-set (n_f = n_n - n_s)."),
-                _info_metric("PARAM,EPZERO", f"{res.model.epzero:.1e}", "GPSP", "Stiffness ratio threshold below which a grid DOF is declared singular by GPSP."),
-            ],
-            "matrices": s5_mats,
+            "index": idx,
+            "dof": f"G{gid}:{sol.DOF_LABELS[comp - 1]} (ratio={ratio:.2e})",
+            "leaf_set": "s-set" if res.model.autospc else "f-set",
         }
-    )
+        for idx, (gid, comp, ratio) in enumerate(res.sce.autospc_dofs)
+    ]
+    step5_dict: Dict[str, Any] = {
+        "step": 5,
+        "title": "Singularity Check (GPSP) & SPC Elimination",
+        "modules": ["GPSP", "SCE1"],
+        "sets": ["n-set", "s-set", "f-set"],
+        "summary": "Inspects 3×3 translational and rotational diagonal stiffness subblocks per grid for singularities (GPSP / AUTOSPC), reports all flagged DOFs in the Grid Point Singularity Table (GPST), merges them with user SPCs into the s-set, and extracts free-set matrices KFF and MFF (SCE1).",
+        "equation": "u_s = 0  ⇒  (K_ff - λ M_ff) φ_f = 0",
+        "metrics": [
+            _info_metric(
+                "AUTOSPC Detected (GPST)",
+                f"{len(res.sce.autospc_dofs)} (WARNING — see GPST)" if res.sce.autospc_dofs else "0 (Clean)",
+                "s-set (sg)",
+                "Singular DOFs flagged by GPSP where 3×3 stiffness eigenvalue ratio μ_k / μ_max < EPZERO. Always inspect GPST to verify slender beams were not accidentally grounded.",
+            ),
+            _info_metric(
+                "AUTOSPC Warnings",
+                len(res.sce.autospc_warnings),
+                "s-set (sg)",
+                " | ".join(res.sce.autospc_warnings[:6]) if res.sce.autospc_warnings else "No DOFs were auto-constrained by AUTOSPC.",
+            ),
+            _info_metric("Total s-set Constrained", len(res.sce.s_in_n), "s-set", "Combined count of user SPC/PS constraints (sb) and AUTOSPC singularities (sg) removed from n-set."),
+            _info_metric("Dimension Reduction", f"{len(uset.n_set)} → {len(res.sce.f_in_n)}", "n-set → f-set", "DOF count transition from n-set to unconstrained free f-set (n_f = n_n - n_s)."),
+            _info_metric("PARAM,EPZERO", f"{res.model.epzero:.1e}", "GPSP", "Stiffness ratio threshold below which a grid DOF is declared singular by GPSP."),
+        ],
+        "matrices": s5_mats,
+    }
+    if gpst_rows:
+        step5_dict["extra_table"] = {
+            "title": "Grid Point Singularity Table (GPST) — AUTOSPC Actions",
+            "set_name": "s-set (sg)",
+            "info": "Every DOF flagged by GPSP (stiffness ratio < EPZERO) and auto-constrained into s-set when PARAM,AUTOSPC,YES is active. On ultra-slender beams, check whether these are genuine mechanisms or scaling artifacts.",
+            "rows": gpst_rows[:60],
+            "truncated": len(gpst_rows) > 60,
+            "total_rows": len(gpst_rows),
+        }
+    steps_payload.append(step5_dict)
 
     # --- STEP 6 ---
     s6_mats = []
@@ -1349,14 +1386,14 @@ def assemble_educational_payload(
         s11_mats.append(
             register(
                 "oef1_first",
-                f"OEF1 (CBAR {first_cbar.eid} Modal Forces)",
+                f"Element Local Nodal Forces (CBAR {first_cbar.eid}: k_e u_e)",
                 11,
                 "SDR2",
                 "Element Local 12-DOF",
                 "h-set (Modes)",
                 cbar_local_lbl,
                 mode_lbl,
-                "Local element nodal modal forces & moments (axial Fx, shears Vy/Vz, torque Tx, bending moments My/Mz at ends A and B) for the first CBAR element.",
+                "Local element nodal forces & moments applied BY the nodes ON the element (f_e = k_e u_e at ends A and B). Note: NASTRAN OEF1 engineering beam internal force resultants flip End-A signs so axial tension is positive at both ends.",
                 "f_e^{local} = k_e^{local} T_e Φ_{g,e}",
                 res.sdr2.element_forces[first_cbar.eid],
             )
@@ -1385,24 +1422,27 @@ def assemble_educational_payload(
                 "Rigid-Body 6-DOF",
                 mode_lbl,
                 rb6_lbl,
-                "Effective translational mass (T1–T3) and rotational inertia about GRDPNT (R1–R3) carried by each extracted mode. Summing across all dynamic modes equals the total unconstrained mass/inertia; for truncated modal subsets (e.g., ND < n_a), the sum shows the captured modal effective mass.",
+                "Effective translational mass (T1–T3) and rotational inertia about GRDPNT (R1–R3) in WTMASS-scaled mass units carried by each mode. Summing across all free-set modes equals diag((M_ff D_f + M_fs D_s)^T M_ff^{-1} (M_ff D_f + M_fs D_s)) (which reduces to diag(D_f^T M_ff D_f) for lumped mass where M_fs = 0, and matches total mass WTMASS·M0 when unconstrained and rigid motions satisfy active MPCs).",
                 "M_{eff,i,d} = (φ_{g,i}^T M_gg d_{g,d})^2 / m_i",
                 res.sdr2.effective_mass,
             ),
         ]
     )
     meff_tot = np.sum(res.sdr2.effective_mass, axis=0) if n_modes else np.zeros(6)
+    m0_mass_diag = np.diag(res.gpwg.M0) * res.model.wtmass
+    meff_pct = np.divide(100.0 * meff_tot, m0_mass_diag, out=np.zeros(6), where=m0_mass_diag > 0.0)
     steps_payload.append(
         {
             "step": 11,
             "title": "Secondary Data Recovery (Forces & Effective Mass)",
             "modules": ["SDR2", "GPF", "MEFFMASS"],
             "sets": ["s-set", "g-set", "h-set (Modes)"],
-            "summary": "Computes modal SPC reaction forces (OQG1), CBAR local element modal forces/moments (OEF1), and modal participation factors & modal effective mass (MEFFMASS).",
+            "summary": "Computes modal SPC reaction forces (OQG1), CBAR local element nodal forces (k_e u_e), and modal participation factors & modal effective mass (MEFFMASS).",
             "equation": "Q_s = K_sf Φ_f - M_sf Φ_f Λ,    f_e = k_e T_e Φ_{g,e},    M_{eff} = (Φ_g^T M_gg D_g)^2 / m_i",
             "metrics": [
-                _info_metric("MEFFMASS Captured T1/T2/T3", f"{meff_tot[0]:.3f} / {meff_tot[1]:.3f} / {meff_tot[2]:.3f}", "g-set / h-set", "Sum of translational modal effective masses captured by the extracted modes (approaches total unconstrained mass as all modes are included)."),
-                _info_metric("MEFFMASS Captured R1/R2/R3", f"{meff_tot[3]:.3f} / {meff_tot[4]:.3f} / {meff_tot[5]:.3f}", "g-set / h-set", "Sum of rotational modal effective inertias about GRDPNT captured by the extracted modes."),
+                _info_metric("MEFFMASS Captured T1/T2/T3", f"{meff_tot[0]:.4g} / {meff_tot[1]:.4g} / {meff_tot[2]:.4g}", "g-set / h-set", "Sum of translational modal effective masses (in WTMASS-scaled mass units) captured by extracted modes; across all free-set modes equals diag((M_ff D_f + M_fs D_s)^T M_ff^{-1} (M_ff D_f + M_fs D_s)) when rigid motions satisfy MPCs."),
+                _info_metric("MEFFMASS Fraction T1/T2/T3", f"{meff_pct[0]:.1f}% / {meff_pct[1]:.1f}% / {meff_pct[2]:.1f}%", "g-set / h-set", "Dimensionless modal effective mass fraction relative to total WTMASS-scaled model mass (WTMASS · diag(M0)). Unit-invariant even when PARAM,WTMASS != 1."),
+                _info_metric("MEFFMASS Captured R1/R2/R3", f"{meff_tot[3]:.4g} / {meff_tot[4]:.4g} / {meff_tot[5]:.4g}", "g-set / h-set", "Sum of rotational modal effective inertias about GRDPNT (in WTMASS-scaled mass units) captured by extracted modes."),
                 _info_metric("Max SPC Reaction |Q_s|", f"{float(np.max(np.abs(res.sdr2.Q_g))):.3e}" if len(res.sce.s_in_n) and n_modes else "0.0 (no SPC)", "s-set", "Peak modal reaction force/moment across all constrained DOFs and extracted modes."),
             ],
             "matrices": s11_mats,
@@ -1461,7 +1501,7 @@ def assemble_educational_payload(
             {
                 "mode_no": i + 1,
                 "extraction_order": int(res.read.extraction_order[i]),
-                "eigenvalue": 0.0 if is_rb else lam,
+                "eigenvalue": lam,
                 "radians": omega,
                 "cycles_hz": freq,
                 "gen_mass": float(res.modal.gen_mass[i]),
@@ -1544,6 +1584,8 @@ def assemble_educational_payload(
         "run_id": run_id,
         "title": res.model.title,
         "dof_flow": dof_flow,
+        "autospc_count": len(res.sce.autospc_dofs),
+        "autospc_warnings": res.sce.autospc_warnings[:20],
         "model_3d": model_3d,
         "steps": steps_payload,
         "modes": modes_payload,
@@ -1651,7 +1693,7 @@ def solve_model(req: SolveRequest) -> Dict[str, Any]:
         res = sol.run_sol103(model)
         _, payload = assemble_educational_payload(req, res, b_vis, h_vis)
         return payload
-    except ValueError as exc:
+    except (ValueError, ZeroDivisionError, FloatingPointError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Internal solver error: {exc}") from exc

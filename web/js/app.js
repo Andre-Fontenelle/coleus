@@ -135,9 +135,10 @@ async function runSolve(keepCamera = false) {
     stepExplorer.setRunData(data);
     resultsPanel.setRunData(data, selectedModeIdx);
 
-    statusPill.textContent = `Solved in ${ms} ms · ${data.modes.length} modes · g=${data.dof_flow.g}→a=${data.dof_flow.a}`;
-    statusPill.title = "";
-    statusPill.className = "status-pill";
+    const autospcWarn = data.autospc_count > 0 ? ` · ⚠ AUTOSPC(${data.autospc_count})` : "";
+    statusPill.textContent = `Solved in ${ms} ms · ${data.modes.length} modes · g=${data.dof_flow.g}→a=${data.dof_flow.a}${autospcWarn}`;
+    statusPill.title = data.autospc_count > 0 ? `AUTOSPC auto-constrained ${data.autospc_count} DOF(s) — inspect Step 5 GPST!` : "";
+    statusPill.className = data.autospc_count > 0 ? "status-pill warn" : "status-pill";
     clearError();
   } catch (err) {
     console.error("SOL 103 UI error:", err);

@@ -768,7 +768,7 @@ def assemble_educational_payload(
             rb6_lbl,
             rb6_lbl,
             "6×6 rigid-body mass and inertia tensor of the entire unconstrained model evaluated about reference point GRDPNT. Diagonal upper 3×3 gives total mass; off-diagonal gives static moments (CG); lower 3×3 gives inertia about GRDPNT.",
-            "M_0 = D_g^T M_gg D_g",
+            "M_0 = (1/w_m) D_g^T M_gg D_g",
             res.gpwg.M0,
         ),
         register(
@@ -1217,7 +1217,7 @@ def assemble_educational_payload(
                 _info_metric("Solver Algorithm", res.read.solver_used, "a-set", "SciPy eigensolver invoked by Step 8: ARPACK Shift-Invert Lanczos (eigsh, using SuperLU) for partial spectrum, or LAPACK eigh for full spectrum / frequency windows."),
                 _info_metric("Shift σ (Lower)", f"{res.read.shift_used:.4e}", "a-set", "Negative frequency-squared shift ensuring K_σ = K_aa - σ M_aa is nonsingular even with rigid-body modes.", "(rad/s)²"),
                 _info_metric("Sturm Band Check", res.read.sturm_status, "a-set", f"Compares Sylvester inertia count ν(σ_hi={res.read.sturm_high_shift:.2e})={res.read.sturm_high_count} minus ν(σ_lo={res.read.sturm_band_low_shift:.2e})={res.read.sturm_band_low_count} against the extracted mode count."),
-                _info_metric("Negative Eigenvalues", res.read.negative_mode_count, "h-set", "Count of genuinely negative eigenvalues (λ < -rb_tol); non-zero indicates instability or indefinite stiffness/mass."),
+                _info_metric("Negative Eigenvalues", res.read.negative_mode_count, "h-set", "Count of genuinely negative non-rigid-body eigenvalues (λ < 0); non-zero indicates instability or indefinite stiffness/mass."),
                 _info_metric("Extracted Modes", n_modes, "h-set", "Total number of eigenpairs retained after applying EIGRL V1, V2, and ND filters."),
                 _info_metric("Max Eigenpair Residual", f"{max_res:.2e}", "a-set", "Maximum backward error ||K φ - λ M φ||₂ / ((||K||_F + |λ|||M||_F)||φ||₂) across all extracted modes."),
             ],

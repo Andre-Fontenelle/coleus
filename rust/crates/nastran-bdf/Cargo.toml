@@ -1,0 +1,12 @@
+[package]
+name = "nastran-bdf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Memory-mapped NASTRAN BDF parser (IFP) producing nastran_core::Model."
+
+[dependencies]
+nastran-core.workspace = true
+memmap2.workspace = true
+thiserror.workspace = true

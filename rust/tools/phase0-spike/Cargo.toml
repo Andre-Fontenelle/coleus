@@ -1,0 +1,19 @@
+[package]
+name = "phase0-spike"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Phase 0 Go/No-Go SuiteSparse & faer sparse direct solver backend benchmark spike."
+
+[features]
+default = ["metis"]
+metis = ["nastran-linalg/metis"]
+
+[dependencies]
+nastran-core.workspace = true
+nastran-linalg.workspace = true
+faer.workspace = true
+rayon.workspace = true
+flate2.workspace = true
+tar.workspace = true

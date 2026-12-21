@@ -1,0 +1,326 @@
+//! Canonical symmetric sparse CSC matrix (`SymCsc`) storing the lower triangle
+//! (column-major, sorted row indices `row >= col`), matching `faer`'s supernodal
+//! Cholesky native lower-triangular storage (`Side::Lower`).
+
+use faer::MatMut;
+use faer::MatRef;
+use faer::sparse::{SparseColMatRef, SymbolicSparseColMatRef};
+
+/// Symmetric sparse matrix stored in lower-triangular CSC format (`row >= col`).
+#[derive(Clone, Debug)]
+pub struct SymCsc<I = u32> {
+    pub nrows: usize,
+    pub col_ptr: Vec<I>,
+    pub row_idx: Vec<I>,
+    pub values: Vec<f64>,
+}
+
+impl SymCsc<u32> {
+    /// Build a canonical lower-triangular `SymCsc<u32>` from symmetric triplets.
+    ///
+    /// Upper-triangle entries (`row < col`) are ignored if `mirror_upper` is false,
+    /// or folded into the lower triangle if `mirror_upper` is true. Duplicate
+    /// `(row, col)` entries are summed deterministically.
+    pub fn from_triplets(
+        nrows: usize,
+        triplets: &[(u32, u32, f64)],
+        fold_upper_to_lower: bool,
+    ) -> Self {
+        let mut counts = vec![0usize; nrows];
+        for &(r, c, _) in triplets {
+            let (r, c) = if fold_upper_to_lower && r < c {
+                (c as usize, r as usize)
+            } else if r >= c {
+                (r as usize, c as usize)
+            } else {
+                continue;
+            };
+            debug_assert!(r < nrows && c < nrows);
+            counts[c] += 1;
+        }
+
+        let mut col_ptr = vec![0usize; nrows + 1];
+        for j in 0..nrows {
+            col_ptr[j + 1] = col_ptr[j] + counts[j];
+        }
+        let total = col_ptr[nrows];
+
+        let mut entries: Vec<(u32, f64)> = vec![(0, 0.0); total];
+        let mut cursor = col_ptr[..nrows].to_vec();
+        for &(r, c, v) in triplets {
+            let (r, c) = if fold_upper_to_lower && r < c {
+                (c, r)
+            } else if r >= c {
+                (r, c)
+            } else {
+                continue;
+            };
+            let pos = cursor[c as usize];
+            entries[pos] = (r, v);
+            cursor[c as usize] = pos + 1;
+        }
+
+        let mut out_col_ptr = Vec::with_capacity(nrows + 1);
+        let mut out_row_idx = Vec::with_capacity(total);
+        let mut out_values = Vec::with_capacity(total);
+        out_col_ptr.push(0u32);
+
+        for j in 0..nrows {
+            let slice = &mut entries[col_ptr[j]..col_ptr[j + 1]];
+            slice.sort_unstable_by_key(|&(r, _)| r);
+            let mut k = 0;
+            while k < slice.len() {
+                let row = slice[k].0;
+                let mut sum = slice[k].1;
+                k += 1;
+                while k < slice.len() && slice[k].0 == row {
+                    sum += slice[k].1;
+                    k += 1;
+                }
+                out_row_idx.push(row);
+                out_values.push(sum);
+            }
+            out_col_ptr.push(
+                u32::try_from(out_row_idx.len())
+                    .expect("SymCsc<u32> nnz exceeds u32::MAX"),
+            );
+        }
+
+        let mat = Self {
+            nrows,
+            col_ptr: out_col_ptr,
+            row_idx: out_row_idx,
+            values: out_values,
+        };
+        mat.debug_check_invariants();
+        mat
+    }
+
+    /// Borrow as a `faer::sparse::SparseColMatRef<'_, u32, f64>`.
+    #[inline]
+    pub fn as_faer(&self) -> SparseColMatRef<'_, u32, f64> {
+        let sym = SymbolicSparseColMatRef::new_checked(
+            self.nrows,
+            self.nrows,
+            &self.col_ptr,
+            None,
+            &self.row_idx,
+        );
+        SparseColMatRef::new(sym, &self.values)
+    }
+
+    /// Borrow symbolic pattern as a `faer::sparse::SymbolicSparseColMatRef<'_, u32>`.
+    #[inline]
+    pub fn as_faer_symbolic(&self) -> SymbolicSparseColMatRef<'_, u32> {
+        SymbolicSparseColMatRef::new_checked(
+            self.nrows,
+            self.nrows,
+            &self.col_ptr,
+            None,
+            &self.row_idx,
+        )
+    }
+
+    /// Number of stored lower-triangle entries (including diagonal).
+    #[inline]
+    pub fn nnz_lower(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Widen index arrays to `usize` (only used as fallback if `L_nnz > i32::MAX`).
+    pub fn widen_to_usize(&self) -> SymCsc<usize> {
+        SymCsc {
+            nrows: self.nrows,
+            col_ptr: self.col_ptr.iter().map(|&x| x as usize).collect(),
+            row_idx: self.row_idx.iter().map(|&x| x as usize).collect(),
+            values: self.values.clone(),
+        }
+    }
+
+    /// Extract the diagonal entries of the symmetric matrix.
+    pub fn diagonal(&self) -> Vec<f64> {
+        let mut diag = vec![0.0; self.nrows];
+        for j in 0..self.nrows {
+            let start = self.col_ptr[j] as usize;
+            let end = self.col_ptr[j + 1] as usize;
+            for idx in start..end {
+                if self.row_idx[idx] as usize == j {
+                    diag[j] = self.values[idx];
+                    break;
+                }
+            }
+        }
+        diag
+    }
+
+    /// Build a new `SymCsc<u32>` with `diag[i] -= sigma * mass_diag[i]` (same pattern).
+    pub fn shifted_diagonal_mass(&self, mass_diag: &[f64], sigma: f64) -> Self {
+        assert_eq!(mass_diag.len(), self.nrows);
+        let mut out = self.clone();
+        for j in 0..self.nrows {
+            let start = out.col_ptr[j] as usize;
+            let end = out.col_ptr[j + 1] as usize;
+            let mut found = false;
+            for idx in start..end {
+                if out.row_idx[idx] as usize == j {
+                    out.values[idx] -= sigma * mass_diag[j];
+                    found = true;
+                    break;
+                }
+            }
+            assert!(
+                found,
+                "SymCsc::shifted_diagonal_mass requires explicit diagonal entries (missing col {j})"
+            );
+        }
+        out
+    }
+
+    /// Compute full symmetric Frobenius norm `||A||_F` from the lower triangle.
+    pub fn frobenius_norm(&self) -> f64 {
+        let mut sum_sq = 0.0f64;
+        for j in 0..self.nrows {
+            let start = self.col_ptr[j] as usize;
+            let end = self.col_ptr[j + 1] as usize;
+            for idx in start..end {
+                let r = self.row_idx[idx] as usize;
+                let v = self.values[idx];
+                if r == j {
+                    sum_sq += v * v;
+                } else {
+                    sum_sq += 2.0 * v * v;
+                }
+            }
+        }
+        sum_sq.sqrt()
+    }
+
+    /// Symmetric sparse-dense matrix multiply: `out = A * x`.
+    pub fn spmv_dense(&self, x: MatRef<'_, f64>, mut out: MatMut<'_, f64>) {
+        assert_eq!(x.nrows(), self.nrows);
+        assert_eq!(out.nrows(), self.nrows);
+        assert_eq!(x.ncols(), out.ncols());
+        let ncols = x.ncols();
+
+        for c in 0..ncols {
+            for r in 0..self.nrows {
+                out[(r, c)] = 0.0;
+            }
+        }
+
+        for j in 0..self.nrows {
+            let start = self.col_ptr[j] as usize;
+            let end = self.col_ptr[j + 1] as usize;
+            for idx in start..end {
+                let i = self.row_idx[idx] as usize;
+                let aij = self.values[idx];
+                if i == j {
+                    for c in 0..ncols {
+                        out[(i, c)] += aij * x[(j, c)];
+                    }
+                } else {
+                    for c in 0..ncols {
+                        out[(i, c)] += aij * x[(j, c)];
+                        out[(j, c)] += aij * x[(i, c)];
+                    }
+                }
+            }
+        }
+    }
+
+    /// Build the symmetric undirected CSR adjacency graph (no self-loops, sorted neighbors).
+    pub fn to_undirected_adjacency(&self) -> (Vec<usize>, Vec<u32>) {
+        let n = self.nrows;
+        let mut deg = vec![0usize; n];
+        for j in 0..n {
+            let start = self.col_ptr[j] as usize;
+            let end = self.col_ptr[j + 1] as usize;
+            for idx in start..end {
+                let i = self.row_idx[idx] as usize;
+                if i != j {
+                    deg[i] += 1;
+                    deg[j] += 1;
+                }
+            }
+        }
+
+        let mut xadj = vec![0usize; n + 1];
+        for i in 0..n {
+            xadj[i + 1] = xadj[i] + deg[i];
+        }
+        let mut adjncy = vec![0u32; xadj[n]];
+        let mut cursor = xadj[..n].to_vec();
+
+        for j in 0..n {
+            let start = self.col_ptr[j] as usize;
+            let end = self.col_ptr[j + 1] as usize;
+            for idx in start..end {
+                let i = self.row_idx[idx] as usize;
+                if i != j {
+                    let pi = cursor[i];
+                    adjncy[pi] = j as u32;
+                    cursor[i] = pi + 1;
+
+                    let pj = cursor[j];
+                    adjncy[pj] = i as u32;
+                    cursor[j] = pj + 1;
+                }
+            }
+        }
+
+        for i in 0..n {
+            adjncy[xadj[i]..xadj[i + 1]].sort_unstable();
+        }
+        (xadj, adjncy)
+    }
+
+    /// Verify lower-triangle CSC structural invariants in debug builds.
+    pub fn debug_check_invariants(&self) {
+        if cfg!(debug_assertions) {
+            assert_eq!(self.col_ptr.len(), self.nrows + 1);
+            assert_eq!(self.row_idx.len(), self.values.len());
+            assert_eq!(self.col_ptr[0], 0);
+            assert_eq!(self.col_ptr[self.nrows] as usize, self.row_idx.len());
+            for j in 0..self.nrows {
+                let start = self.col_ptr[j] as usize;
+                let end = self.col_ptr[j + 1] as usize;
+                assert!(start <= end);
+                let mut prev: Option<u32> = None;
+                for idx in start..end {
+                    let r = self.row_idx[idx];
+                    assert!((r as usize) >= j, "upper entry ({r}, {j}) in lower SymCsc");
+                    assert!((r as usize) < self.nrows);
+                    if let Some(p) = prev {
+                        assert!(r > p, "unsorted or duplicate row index in col {j}");
+                    }
+                    prev = Some(r);
+                }
+            }
+        }
+    }
+}
+
+impl SymCsc<usize> {
+    #[inline]
+    pub fn as_faer(&self) -> SparseColMatRef<'_, usize, f64> {
+        let sym = SymbolicSparseColMatRef::new_checked(
+            self.nrows,
+            self.nrows,
+            &self.col_ptr,
+            None,
+            &self.row_idx,
+        );
+        SparseColMatRef::new(sym, &self.values)
+    }
+
+    #[inline]
+    pub fn as_faer_symbolic(&self) -> SymbolicSparseColMatRef<'_, usize> {
+        SymbolicSparseColMatRef::new_checked(
+            self.nrows,
+            self.nrows,
+            &self.col_ptr,
+            None,
+            &self.row_idx,
+        )
+    }
+}

@@ -1,0 +1,20 @@
+[package]
+name = "nastran-sol103"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "12-step NASTRAN SOL 103 DMAP orchestrator and output writers (independent of nastran-bdf)."
+
+[features]
+default = ["metis"]
+metis = ["nastran-linalg/metis"]
+fault-injection = ["nastran-linalg/fault-injection"]
+
+[dependencies]
+nastran-core.workspace = true
+nastran-elements.workspace = true
+nastran-linalg.workspace = true
+faer.workspace = true
+rayon.workspace = true
+thiserror.workspace = true

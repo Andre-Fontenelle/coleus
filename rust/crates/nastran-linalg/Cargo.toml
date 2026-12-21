@@ -1,0 +1,19 @@
+[package]
+name = "nastran-linalg"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Sparse symmetric CSC algebra, fill-reducing orderings, split SpdFactor/IndefiniteFactor traits, and Block Lanczos."
+
+[features]
+default = ["metis"]
+metis = ["dep:metis-sys"]
+fault-injection = []
+
+[dependencies]
+nastran-core.workspace = true
+faer.workspace = true
+rayon.workspace = true
+thiserror.workspace = true
+metis-sys = { workspace = true, optional = true }

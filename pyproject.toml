@@ -1,0 +1,50 @@
+[build-system]
+requires = ["maturin>=1.8,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "nastran-rs"
+version = "0.1.0"
+description = "Commercial-grade NASTRAN SOL 103 core solver in Rust with Python bindings"
+readme = "RUST_SOL103_IMPLEMENTATION_PLAN.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.12",
+]
+# Note on free-threaded CPython (3.13t / 3.14t):
+# Standard CPython 3.10+ builds use the `abi3-py310` stable ABI.
+# Free-threaded builds (`cp313t` / `cp314t`) are explicitly unsupported until
+# `abi3t` (CPython 3.15+) or dedicated non-abi3 free-threaded wheels are added.
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "License :: OSI Approved :: Apache Software License",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "maturin>=1.8,<2.0",
+]
+
+[tool.maturin]
+manifest-path = "rust/crates/nastran-py/Cargo.toml"
+module-name = "_nastran_rs"
+bindings = "pyo3"
+features = ["pyo3/extension-module", "pyo3/abi3-py310"]
+strip = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "python_only: tests exercising Python reference-implementation internals (not part of backend parity contract)",
+    "rust_only: tests exercising Rust extension ABI, fault-injection, or sparse backend directly",
+    "parity: backend-parametrized SOL 103 invariant tests verified via Sol103ResultView",
+]

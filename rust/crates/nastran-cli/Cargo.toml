@@ -1,0 +1,16 @@
+[package]
+name = "nastran-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone CLI binary composing nastran-bdf and nastran-sol103."
+
+[features]
+default = ["metis"]
+metis = ["nastran-sol103/metis"]
+
+[dependencies]
+nastran-core.workspace = true
+nastran-bdf.workspace = true
+nastran-sol103.workspace = true

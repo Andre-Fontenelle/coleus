@@ -1,0 +1,10 @@
+[package]
+name = "nastran-elements"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Stack-allocated finite element stiffness, mass, and force kernels (EMG / SDR2)."
+
+[dependencies]
+nastran-core.workspace = true

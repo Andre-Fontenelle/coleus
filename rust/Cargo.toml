@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nastran-core",
+    "crates/nastran-bdf",
+    "crates/nastran-elements",
+    "crates/nastran-linalg",
+    "crates/nastran-sol103",
+    "crates/nastran-py",
+    "crates/nastran-cli",
+    "tools/phase0-spike",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# Exact pinned core dependencies per RUST_SOL103_IMPLEMENTATION_PLAN.md
+# Note: no `nalgebra`, no `nastran-ffi`.
+faer = "=0.24.4"
+pyo3 = "=0.30.1"
+numpy = "=0.30.0"
+
+bitflags = "2.9"
+thiserror = "2.0"
+rayon = "1.10"
+memmap2 = "0.9"
+flate2 = "1.1"
+tar = "0.4"
+metis-sys = { version = "0.3", default-features = false, features = ["vendored"] }
+
+# Internal workspace crates
+nastran-core = { path = "crates/nastran-core" }
+nastran-bdf = { path = "crates/nastran-bdf" }
+nastran-elements = { path = "crates/nastran-elements" }
+nastran-linalg = { path = "crates/nastran-linalg" }
+nastran-sol103 = { path = "crates/nastran-sol103" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

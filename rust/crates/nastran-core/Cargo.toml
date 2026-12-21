@@ -1,0 +1,11 @@
+[package]
+name = "nastran-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Core SoA mesh tables, typed USET indices, CORD2x transforms, ScratchStore, and errors for NASTRAN SOL 103."
+
+[dependencies]
+bitflags.workspace = true
+thiserror.workspace = true

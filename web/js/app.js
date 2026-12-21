@@ -106,6 +106,8 @@ async function runSolve(keepCamera = false) {
   const mySeq = ++solveSeq;
 
   const cfg = configPanel.readConfig();
+  const backendSelect = document.getElementById("backend-select");
+  if (backendSelect) cfg.backend = backendSelect.value;
   statusPill.textContent = "Solving...";
   statusPill.className = "status-pill loading";
 
@@ -147,7 +149,10 @@ async function runSolve(keepCamera = false) {
     resultsPanel.setRunData(data, selectedModeIdx);
 
     const autospcWarn = data.autospc_count > 0 ? ` · ⚠ AUTOSPC(${data.autospc_count})` : "";
-    statusPill.textContent = `Solved in ${ms} ms · ${data.modes.length} modes · g=${data.dof_flow.g}→a=${data.dof_flow.a}${autospcWarn}`;
+    const rustTag = data.backend === "rust" && data.dual_check
+      ? ` · Rust ${data.rust.sturm_status} (Δλ ${data.dual_check.max_rel_elastic_eig_diff.toExponential(1)}${data.dual_check.passed ? " ✓" : " ✗"})`
+      : "";
+    statusPill.textContent = `Solved in ${ms} ms · ${data.modes.length} modes · g=${data.dof_flow.g}→a=${data.dof_flow.a}${autospcWarn}${rustTag}`;
     statusPill.title = data.autospc_count > 0 ? `AUTOSPC auto-constrained ${data.autospc_count} DOF(s) — inspect Step 5 GPST!` : "";
     statusPill.className = data.autospc_count > 0 ? "status-pill warn" : "status-pill";
     clearError();
@@ -204,6 +209,10 @@ document.querySelectorAll(".btn-cam").forEach((btn) => {
 // Initialize: load presets & run Case 1
 async function init() {
   try {
+    fetch("/api/backends").then((r) => r.json()).then((b) => {
+      const opt = document.querySelector('#backend-select option[value="rust"]');
+      if (opt && !b.rust) { opt.disabled = true; opt.textContent += " (not installed)"; }
+    }).catch(() => {});
     const resp = await fetch("/api/presets");
     const json = await resp.json();
     presets = json.presets;

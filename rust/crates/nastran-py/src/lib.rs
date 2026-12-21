@@ -5,19 +5,33 @@
 //! or dedicated free-threaded wheel builds land.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use nastran_core::{
     CBar, CancellationToken, Conm2, CoordCard, CoordKind, EigrlCard, Mat1, Model, ModelParams,
-    MpcEquation, MpcTerm, NastranError, NormMethod, PBar, SolveConfig, SolveMode,
+    MpcEquation, MpcTerm, NastranError, NormMethod, PBar, ProgressEvent, ProgressSink,
+    SolveConfig, SolveMode,
 };
-use nastran_sol103::Sol103Result;
+use nastran_sol103::output::{flatbin, npy, op2};
+use nastran_sol103::{Sol103Result, SubcaseResult, viz};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::create_exception;
+use pyo3::exceptions::{PyException, PyIOError, PyIndexError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyDict};
+use pyo3::types::{PyAny, PyBytes, PyDict};
+
+create_exception!(
+    _nastran_rs,
+    SolveCancelled,
+    PyException,
+    "Raised when a solve stops at a phase boundary because its CancellationToken was cancelled."
+);
 
 fn map_nastran_err(err: NastranError) -> PyErr {
     match err {
+        NastranError::Cancelled => SolveCancelled::new_err(err.to_string()),
         NastranError::Fatal { .. } | NastranError::MemoryBudgetExceeded { .. } => {
             PyValueError::new_err(err.to_string())
         }
@@ -264,7 +278,245 @@ impl PySol103Result {
     fn f06_text(&self) -> &str {
         &self.inner.f06_text
     }
+
+    #[getter]
+    fn title(&self) -> &str {
+        &self.inner.title
+    }
+
+    #[getter]
+    fn n_modes(&self) -> usize {
+        self.inner.n_modes
+    }
+
+    #[getter]
+    fn n_g_dofs(&self) -> usize {
+        self.inner.n_g_dofs
+    }
+
+    /// `(n_g_dofs, 3)` int64 rows `(external_id, comp, is_spoint)` of `phi_g` / `q_g`.
+    #[getter]
+    fn g_dof_map<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i64>>> {
+        let flat: Vec<i64> = self
+            .inner
+            .g_dof_map
+            .iter()
+            .flat_map(|&(id, c, sp)| [id as i64, c as i64, sp as i64])
+            .collect();
+        let arr = numpy::ndarray::Array2::from_shape_vec((self.inner.g_dof_map.len(), 3), flat)
+            .map_err(|e| PyRuntimeError::new_err(format!("g_dof_map shape error: {e}")))?;
+        Ok(arr.into_pyarray(py))
+    }
+
+    #[getter]
+    fn grid_ids<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        self.inner.geometry.grid_ids.clone().into_pyarray(py)
+    }
+
+    /// `(n_grids, 3)` Basic coordinates.
+    #[getter]
+    fn grid_xyz_basic<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let g = &self.inner.geometry.grid_xyz_basic;
+        let flat: Vec<f64> = g.iter().flatten().copied().collect();
+        let arr = numpy::ndarray::Array2::from_shape_vec((g.len(), 3), flat)
+            .map_err(|e| PyRuntimeError::new_err(format!("grid_xyz_basic shape error: {e}")))?;
+        Ok(arr.into_pyarray(py))
+    }
+
+    /// Packed little-endian display mesh (`viz::pack_mesh` layout) for Three.js.
+    fn mesh_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+        let buf = py.detach(|| viz::pack_mesh(&self.inner.geometry));
+        PyBytes::new(py, &buf)
+    }
+
+    /// Little-endian `float32[3 * n_grids]` Basic translations of 0-based mode `mode`.
+    fn mode_bytes<'py>(&self, py: Python<'py>, mode: usize) -> PyResult<Bound<'py, PyBytes>> {
+        if mode >= self.inner.n_modes {
+            return Err(PyIndexError::new_err(format!(
+                "mode {mode} out of range (n_modes = {})",
+                self.inner.n_modes
+            )));
+        }
+        let buf = py.detach(|| viz::pack_mode_f32(&self.inner, mode)).map_err(map_nastran_err)?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// Write the full `.f06` report (summary + all eigenvectors) to `path`.
+    fn write_f06(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+        py.detach(|| -> std::io::Result<()> {
+            nastran_sol103::output::write_f06(&self.inner, &mut std::fs::File::create(&path)?)
+        })
+        .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+
+    /// Write one `.npy` per result array into directory `path`; returns the file paths.
+    fn write_npy(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<Vec<std::path::PathBuf>> {
+        py.detach(|| npy::write_npy_dir(&self.inner, &path))
+            .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+
+    /// Write the flat self-describing binary container (`NRS103FB`) to `path`.
+    fn write_binary(&self, py: Python<'_>, path: std::path::PathBuf) -> PyResult<()> {
+        py.detach(|| -> std::io::Result<()> {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            flatbin::write_flat_binary(&self.inner, &mut w)
+        })
+        .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
+
+    /// Write a single-subcase `.op2` (`LAMA`, `OUGV1`, `OQG1`; 32-bit) to `path`.
+    #[pyo3(signature = (path, subcase_id = 1))]
+    fn write_op2(&self, py: Python<'_>, path: std::path::PathBuf, subcase_id: u32) -> PyResult<()> {
+        py.detach(|| -> std::io::Result<()> {
+            op2::write_op2(&[(subcase_id, &self.inner)], op2::today_utc(), std::fs::File::create(&path)?)
+        })
+        .map_err(|e| PyIOError::new_err(e.to_string()))
+    }
 }
+
+/// Python handle on a Rust [`CancellationToken`]. Cancelling is cooperative: the solve stops
+/// at the next phase boundary (an in-flight factorization or Lanczos block step is atomic).
+#[pyclass(name = "CancellationToken", module = "_nastran_rs", frozen)]
+#[derive(Clone, Default)]
+pub struct PyCancellationToken {
+    inner: CancellationToken,
+}
+
+#[pymethods]
+impl PyCancellationToken {
+    #[new]
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn cancel(&self) {
+        self.inner.cancel();
+    }
+
+    #[getter]
+    fn cancelled(&self) -> bool {
+        self.inner.is_cancelled()
+    }
+}
+
+/// Run `job` on a dedicated worker thread while the calling thread waits with the GIL
+/// released, waking every 50 ms to (a) deliver queued [`ProgressEvent`]s to the optional
+/// Python `progress(step, phase, detail, fraction)` callback *on the calling thread* and
+/// (b) call `check_signals()` so Ctrl-C works. A raised callback, a pending signal, or
+/// `token.cancel()` from another thread all cancel the shared token; the worker then stops
+/// at its next phase boundary and the Python exception (or `SolveCancelled`) is raised.
+fn run_cancellable<T: Send>(
+    py: Python<'_>,
+    progress: Option<Py<PyAny>>,
+    token: CancellationToken,
+    job: impl FnOnce(&CancellationToken, &dyn ProgressSink) -> Result<T, NastranError> + Send,
+) -> PyResult<T> {
+    let (tx, rx) = mpsc::channel::<ProgressEvent>();
+    // `Receiver` is `Send` but not `Sync`: move it into each GIL-released wait and back.
+    let mut rx_slot = Some(rx);
+    let done = AtomicBool::new(false);
+    let mut pending: Option<PyErr> = None;
+    let outcome = std::thread::scope(|scope| {
+        let worker_token = token.clone();
+        let done_ref = &done;
+        let handle = scope.spawn(move || {
+            let sink = move |e: ProgressEvent| {
+                let _ = tx.send(e);
+            };
+            let r = job(&worker_token, &sink);
+            done_ref.store(true, Ordering::Release);
+            r
+        });
+        loop {
+            let rx = rx_slot.take().expect("receiver present");
+            let (events, finished, rx) = py.detach(move || {
+                let mut evs = Vec::new();
+                if let Ok(e) = rx.recv_timeout(Duration::from_millis(50)) {
+                    evs.push(e);
+                }
+                while let Ok(e) = rx.try_recv() {
+                    evs.push(e);
+                }
+                (evs, done_ref.load(Ordering::Acquire), rx)
+            });
+            rx_slot = Some(rx);
+            if let Some(cb) = progress.as_ref() {
+                for e in events {
+                    if pending.is_some() {
+                        break;
+                    }
+                    if let Err(err) = cb.call1(py, (e.step, e.phase, e.detail, e.fraction)) {
+                        token.cancel();
+                        pending = Some(err);
+                    }
+                }
+            }
+            if pending.is_none()
+                && let Err(err) = py.check_signals()
+            {
+                token.cancel();
+                pending = Some(err);
+            }
+            if finished {
+                break;
+            }
+        }
+        handle.join()
+    });
+    // Deliver events emitted between the last poll and completion.
+    if let Some(cb) = progress.as_ref()
+        && pending.is_none()
+    {
+        while let Some(Ok(e)) = rx_slot.as_ref().map(|r| r.try_recv()) {
+            cb.call1(py, (e.step, e.phase, e.detail, e.fraction))?;
+        }
+    }
+    let result = match outcome {
+        Ok(r) => r,
+        Err(_) => return Err(PyRuntimeError::new_err("SOL 103 worker thread panicked")),
+    };
+    if let Some(err) = pending {
+        return Err(err);
+    }
+    result.map_err(map_nastran_err)
+}
+
+fn wrap_subcases(py: Python<'_>, solved: Vec<SubcaseResult>) -> PyResult<Vec<PySubcaseResult>> {
+    let mut out = Vec::with_capacity(solved.len());
+    for sc in solved {
+        let py_res = Py::new(py, PySol103Result { inner: sc.result })?;
+        out.push(PySubcaseResult {
+            subcase_id: sc.subcase_id,
+            label: sc.label,
+            ema_reused: sc.ema_reused,
+            psi_transformed_grdpnt: sc.psi_transformed_grdpnt,
+            result: py_res,
+        });
+    }
+    Ok(out)
+}
+
+fn token_of(t: Option<PyRef<'_, PyCancellationToken>>) -> CancellationToken {
+    t.map(|t| t.inner.clone()).unwrap_or_default()
+}
+
+/// Write several solved subcases (`RustSubcaseResult` list) into one `.op2` file.
+#[pyfunction]
+fn write_op2_subcases(
+    py: Python<'_>,
+    path: std::path::PathBuf,
+    subcases: Vec<PyRef<'_, PySubcaseResult>>,
+) -> PyResult<()> {
+    let refs: Vec<(u32, PyRef<'_, PySol103Result>)> = subcases
+        .iter()
+        .map(|sc| (sc.subcase_id, sc.result.bind(py).borrow()))
+        .collect();
+    let pairs: Vec<(u32, &Sol103Result)> = refs.iter().map(|(id, r)| (*id, &r.inner)).collect();
+    std::fs::File::create(&path)
+        .and_then(|f| op2::write_op2(&pairs, op2::today_utc(), f))
+        .map_err(|e| PyIOError::new_err(e.to_string()))
+}
+
 
 fn extract_model_from_py(py_model: &Bound<'_, PyAny>) -> PyResult<Model> {
     let mut model = Model {
@@ -500,7 +752,8 @@ impl PySubcaseResult {
 
 /// Run the full 12-step Rust SOL 103 pipeline on a Python `NastranModel` with GIL released.
 #[pyfunction]
-#[pyo3(signature = (py_model, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, diagnostic = false, indefinite_plugin_path = None, max_sturm_probes = 24))]
+#[pyo3(signature = (py_model, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, diagnostic = false, indefinite_plugin_path = None, max_sturm_probes = 24, progress = None, cancel_token = None))]
+#[allow(clippy::too_many_arguments)]
 fn run_sol103(
     py: Python<'_>,
     py_model: &Bound<'_, PyAny>,
@@ -511,6 +764,8 @@ fn run_sol103(
     diagnostic: bool,
     indefinite_plugin_path: Option<String>,
     max_sturm_probes: usize,
+    progress: Option<Py<PyAny>>,
+    cancel_token: Option<PyRef<'_, PyCancellationToken>>,
 ) -> PyResult<PySol103Result> {
     let model = extract_model_from_py(py_model)?;
     let config = SolveConfig {
@@ -529,16 +784,17 @@ fn run_sol103(
         ..SolveConfig::default()
     };
 
-    let result = py
-        .detach(move || nastran_sol103::run_sol103(&model, &config, &CancellationToken::new()))
-        .map_err(map_nastran_err)?;
+    let result = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+        nastran_sol103::run_sol103_with_progress(&model, &config, tok, sink)
+    })?;
 
     Ok(PySol103Result { inner: result })
 }
 
 /// Parse and solve a NASTRAN `.bdf` file (multi-SUBCASE, INCLUDE, small/large/free-field) with GIL released.
 #[pyfunction]
-#[pyo3(signature = (path, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, indefinite_plugin_path = None, max_sturm_probes = 24))]
+#[pyo3(signature = (path, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, indefinite_plugin_path = None, max_sturm_probes = 24, progress = None, cancel_token = None))]
+#[allow(clippy::too_many_arguments)]
 fn run_bdf_file(
     py: Python<'_>,
     path: String,
@@ -548,6 +804,8 @@ fn run_bdf_file(
     strict_coord_singularity: bool,
     indefinite_plugin_path: Option<String>,
     max_sturm_probes: usize,
+    progress: Option<Py<PyAny>>,
+    cancel_token: Option<PyRef<'_, PyCancellationToken>>,
 ) -> PyResult<Vec<PySubcaseResult>> {
     let config = SolveConfig {
         mode: SolveMode::Production,
@@ -560,30 +818,17 @@ fn run_bdf_file(
         max_sturm_probes,
         ..SolveConfig::default()
     };
-    let solved = py
-        .detach(move || {
-            let deck = nastran_bdf::parse_bdf_file(std::path::Path::new(&path))?;
-            nastran_sol103::run_sol103_deck(&deck, &config, &CancellationToken::new())
-        })
-        .map_err(map_nastran_err)?;
-
-    let mut out = Vec::with_capacity(solved.len());
-    for sc in solved {
-        let py_res = Py::new(py, PySol103Result { inner: sc.result })?;
-        out.push(PySubcaseResult {
-            subcase_id: sc.subcase_id,
-            label: sc.label,
-            ema_reused: sc.ema_reused,
-            psi_transformed_grdpnt: sc.psi_transformed_grdpnt,
-            result: py_res,
-        });
-    }
-    Ok(out)
+    let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+        let deck = nastran_bdf::parse_bdf_file(std::path::Path::new(&path))?;
+        nastran_sol103::run_sol103_deck_with_progress(&deck, &config, tok, sink)
+    })?;
+    wrap_subcases(py, solved)
 }
 
 /// Parse and solve an in-memory NASTRAN `.bdf` string (optional `base_dir` for relative `INCLUDE`) with GIL released.
 #[pyfunction]
-#[pyo3(signature = (content, *, base_dir = None, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, indefinite_plugin_path = None, max_sturm_probes = 24))]
+#[pyo3(signature = (content, *, base_dir = None, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, indefinite_plugin_path = None, max_sturm_probes = 24, progress = None, cancel_token = None))]
+#[allow(clippy::too_many_arguments)]
 fn run_bdf_str(
     py: Python<'_>,
     content: String,
@@ -594,6 +839,8 @@ fn run_bdf_str(
     strict_coord_singularity: bool,
     indefinite_plugin_path: Option<String>,
     max_sturm_probes: usize,
+    progress: Option<Py<PyAny>>,
+    cancel_token: Option<PyRef<'_, PyCancellationToken>>,
 ) -> PyResult<Vec<PySubcaseResult>> {
     let config = SolveConfig {
         mode: SolveMode::Production,
@@ -606,26 +853,12 @@ fn run_bdf_str(
         max_sturm_probes,
         ..SolveConfig::default()
     };
-    let solved = py
-        .detach(move || {
-            let bd = base_dir.as_deref().map(std::path::Path::new);
-            let deck = nastran_bdf::parse_bdf_str(&content, bd)?;
-            nastran_sol103::run_sol103_deck(&deck, &config, &CancellationToken::new())
-        })
-        .map_err(map_nastran_err)?;
-
-    let mut out = Vec::with_capacity(solved.len());
-    for sc in solved {
-        let py_res = Py::new(py, PySol103Result { inner: sc.result })?;
-        out.push(PySubcaseResult {
-            subcase_id: sc.subcase_id,
-            label: sc.label,
-            ema_reused: sc.ema_reused,
-            psi_transformed_grdpnt: sc.psi_transformed_grdpnt,
-            result: py_res,
-        });
-    }
-    Ok(out)
+    let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+        let bd = base_dir.as_deref().map(std::path::Path::new);
+        let deck = nastran_bdf::parse_bdf_str(&content, bd)?;
+        nastran_sol103::run_sol103_deck_with_progress(&deck, &config, tok, sink)
+    })?;
+    wrap_subcases(py, solved)
 }
 
 /// Return build and capability metadata for `_nastran_rs`.
@@ -637,6 +870,8 @@ fn backend_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     info.set_item("faer_version", "0.24.4")?;
     info.set_item("abi", "abi3-py310")?;
     info.set_item("free_threaded_supported", false)?;
+    info.set_item("progress_and_cancellation", true)?;
+    info.set_item("output_formats", vec!["f06", "npy", "binary", "op2"])?;
     info.set_item("metis_enabled", cfg!(feature = "metis"))?;
     info.set_item("fault_injection_enabled", cfg!(feature = "fault-injection"))?;
     info.set_item(
@@ -717,6 +952,9 @@ fn solve_spd_smoke<'py>(
 fn _nastran_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySol103Result>()?;
     m.add_class::<PySubcaseResult>()?;
+    m.add_class::<PyCancellationToken>()?;
+    m.add("SolveCancelled", m.py().get_type::<SolveCancelled>())?;
+    m.add_function(wrap_pyfunction!(write_op2_subcases, m)?)?;
     m.add_function(wrap_pyfunction!(run_sol103, m)?)?;
     m.add_function(wrap_pyfunction!(run_bdf_file, m)?)?;
     m.add_function(wrap_pyfunction!(run_bdf_str, m)?)?;

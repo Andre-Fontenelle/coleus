@@ -175,6 +175,44 @@ impl CancellationToken {
     }
 }
 
+/// One phase-boundary progress report emitted by the SOL 103 orchestrator.
+///
+/// Events are emitted only *between* numeric kernels: an individual factorization,
+/// `SpMV` batch or Lanczos block step is atomic and never reports or cancels midway.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ProgressEvent {
+    /// DMAP step number `1..=12` (`0` for run-level events such as subcase start).
+    pub step: u8,
+    /// Short phase name (`"GP1/GP4"`, `"EMG/EMA"`, `"READ"`, ...).
+    pub phase: &'static str,
+    /// Free-form detail (subcase id, set sizes, ...).
+    pub detail: String,
+    /// Coarse completed fraction of the whole run in `[0, 1]`.
+    pub fraction: f64,
+}
+
+/// Receiver of phase-boundary [`ProgressEvent`]s. Must be cheap and non-blocking:
+/// it is called from solver worker threads.
+pub trait ProgressSink: Sync {
+    fn report(&self, event: ProgressEvent);
+}
+
+/// A [`ProgressSink`] that discards every event.
+#[derive(Copy, Clone, Debug, Default)]
+pub struct NoProgress;
+
+impl ProgressSink for NoProgress {
+    #[inline]
+    fn report(&self, _event: ProgressEvent) {}
+}
+
+impl<F: Fn(ProgressEvent) + Sync> ProgressSink for F {
+    #[inline]
+    fn report(&self, event: ProgressEvent) {
+        self(event)
+    }
+}
+
 /// Reproducibility, memory, and threading controls for a single SOL 103 solve.
 #[derive(Clone, Debug)]
 pub struct SolveConfig {

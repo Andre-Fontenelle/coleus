@@ -30,6 +30,14 @@
         <span>Preset:</span>
         <select id="preset-select"></select>
       </label>
+      <label class="preset-label" title="Rust runs in Diagnostic mode here (<= 500 DOFs): Rust eigen-solution, sol103_beam.py matrix inspector, cross-checked.">
+        <span>Backend:</span>
+        <select id="backend-select">
+          <option value="python">Python reference</option>
+          <option value="rust">Rust core (Diagnostic)</option>
+        </select>
+      </label>
+      <a class="preset-label" href="/production" title="Large BDF models: Rust Production mode with binary mode-shape streaming">Production viewer ↗</a>
       <button id="btn-solve" class="btn-primary">▶ Run SOL 103</button>
       <div id="solve-status" class="status-pill">Ready</div>
     </div>

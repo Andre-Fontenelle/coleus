@@ -1,0 +1,70 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>NASTRAN SOL 103 — Rust Production Viewer</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script type="importmap">
+    { "imports": { "three": "/vendor/three.module.min.js", "three/addons/": "/vendor/" } }
+  </script>
+  <style>
+    .prod-layout { display: flex; flex: 1; min-height: 0; }
+    .prod-side { width: 380px; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+                 border-right: 1px solid var(--border); background: var(--surface); overflow-y: auto; }
+    .prod-side textarea { width: 100%; height: 220px; background: var(--surface-2); color: var(--text);
+                          border: 1px solid var(--border); border-radius: var(--radius); font-family: var(--mono);
+                          font-size: 11px; padding: 6px; }
+    .prod-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+    .prod-side button { background: var(--surface-3); color: var(--text); border: 1px solid var(--border);
+                        border-radius: 6px; padding: 5px 10px; cursor: pointer; }
+    .prod-side button:disabled { opacity: 0.45; cursor: default; }
+    .prod-side input[type=number] { width: 80px; background: var(--surface-2); color: var(--text);
+                                    border: 1px solid var(--border); border-radius: 4px; padding: 2px 4px; }
+    #prod-progress { width: 100%; }
+    #prod-log { font-family: var(--mono); font-size: 10.5px; background: var(--bg); padding: 6px;
+                border-radius: var(--radius); height: 140px; overflow-y: auto; white-space: pre; color: var(--text-dim); }
+    .prod-status.ok { color: var(--green); } .prod-status.err { color: var(--red); }
+    #prod-modes { display: flex; flex-direction: column; gap: 3px; }
+    .prod-mode { text-align: left; font-family: var(--mono); font-size: 11px; }
+    .prod-mode.active { border-color: var(--accent) !important; color: var(--accent); }
+    #prod-viewport { flex: 1; position: relative; min-width: 0; }
+    #prod-info { position: absolute; top: 8px; left: 12px; color: var(--text-dim); pointer-events: none; }
+    #prod-downloads a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <div class="brand-badge">SOL 103</div>
+      <div>
+        <h1>Rust Production Viewer</h1>
+        <p class="subtitle">BDF job &rarr; phase progress &amp; cancel &rarr; packed Float32Array/Uint32Array mode streaming
+          · <a href="/" style="color: var(--accent)">educational explorer</a></p>
+      </div>
+    </div>
+  </header>
+  <div class="prod-layout">
+    <aside class="prod-side">
+      <label>BDF deck <input type="file" id="prod-file" accept=".bdf,.dat,.nas,.txt" /></label>
+      <textarea id="prod-bdf" spellcheck="false" placeholder="SOL 103&#10;CEND&#10;...&#10;BEGIN BULK&#10;...&#10;ENDDATA"></textarea>
+      <div class="prod-row">
+        <label>dense_threshold <input type="number" id="prod-dense" value="500" min="0" /></label>
+        <label>scale <input type="number" id="prod-scale" value="0.08" step="0.01" min="0" /></label>
+      </div>
+      <div class="prod-row">
+        <button id="prod-solve">Solve (Rust)</button>
+        <button id="prod-cancel" disabled>Cancel</button>
+      </div>
+      <progress id="prod-progress" max="1" value="0"></progress>
+      <div id="prod-status" class="prod-status">Idle.</div>
+      <div id="prod-log"></div>
+      <label>Subcase <select id="prod-subcase"></select></label>
+      <div id="prod-modes"></div>
+      <div id="prod-downloads"></div>
+    </aside>
+    <main id="prod-viewport"><div id="prod-info"></div></main>
+  </div>
+  <script type="module" src="/js/productionApp.js"></script>
+</body>
+</html>

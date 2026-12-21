@@ -31,6 +31,14 @@ classifiers = [
 dev = [
     "pytest>=8.0",
     "maturin>=1.8,<2.0",
+    "fastapi",
+    "uvicorn",
+    "httpx",
+    "h5py>=3.10",
+]
+# HDF5 output is written on the Python side (nastran_io.write_hdf5) via h5py.
+io = [
+    "h5py>=3.10",
 ]
 
 [tool.maturin]

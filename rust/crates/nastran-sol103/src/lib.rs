@@ -7,15 +7,17 @@ pub mod gpsp_sce;
 pub mod gpwg;
 pub mod ofp;
 pub mod rbmg;
+pub mod output;
 pub mod smp;
+pub mod viz;
 
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::TAU;
 
 use faer::{Mat, Par};
 use nastran_core::{
-    CancellationToken, DeckRequest, DiagnosticRecorder, Model, NastranError, NormMethod,
-    ResolvedGeometry, SolveConfig, SturmStatus, SubcaseSpec, USetTable, build_geometry_and_uset,
+    CancellationToken, DeckRequest, DiagnosticRecorder, Model, NastranError, NoProgress,
+    NormMethod, ProgressEvent, ProgressSink, ResolvedGeometry, SolveConfig, SturmStatus, SubcaseSpec, USetTable, build_geometry_and_uset,
     expand_rigid_elements, model_with_rigid_mpcs,
 };
 use nastran_elements::{
@@ -118,6 +120,30 @@ pub struct Sol103Result {
     pub warnings: Vec<String>,
     /// Optional Step 12 `.f06` formatted summary.
     pub f06_text: String,
+    /// Model title (used by the `.f06` / `.op2` writers).
+    pub title: String,
+    /// `GIdx -> (external_id, comp, is_spoint)` row map of `phi_g` / `q_g`.
+    pub g_dof_map: Vec<(u32, u8, bool)>,
+    /// Output geometry used by writers and the binary visualizer stream.
+    pub geometry: OutputGeometry,
+}
+
+/// Compact per-grid geometry and display topology carried with every result so writers
+/// (`.op2`, binary stream) never need the input [`Model`].
+#[derive(Clone, Debug, Default)]
+pub struct OutputGeometry {
+    /// External grid IDs in internal grid order.
+    pub grid_ids: Vec<u32>,
+    /// Basic coordinates per grid.
+    pub grid_xyz_basic: Vec<[f64; 3]>,
+    /// `u_basic = T_cd * u_cd` per grid.
+    pub grid_t_cd: Vec<[[f64; 3]; 3]>,
+    /// `GIdx` of each grid's `T1` row in `phi_g` (`T2..R3` follow contiguously).
+    pub grid_dof_offset: Vec<u32>,
+    /// Display line segments as pairs of internal grid indices.
+    pub lines: Vec<u32>,
+    /// Display triangles (shell faces + exterior solid faces) as triples of grid indices.
+    pub tris: Vec<u32>,
 }
 
 /// Phase 0 SPD solve smoke helper exposed to `nastran-py` without leaking `nastran-linalg`
@@ -179,6 +205,20 @@ pub fn run_sol103(
     config: &SolveConfig,
     token: &CancellationToken,
 ) -> Result<Sol103Result, NastranError> {
+    run_sol103_with_progress(model, config, token, &NoProgress)
+}
+
+/// [`run_sol103`] with phase-boundary [`ProgressEvent`]s delivered to `progress`.
+///
+/// Cancellation is cooperative: `token` is polled at the same phase boundaries the
+/// events are emitted at, so an individual numeric kernel (one factorization, one
+/// Lanczos block step) always runs to completion before `NastranError::Cancelled`.
+pub fn run_sol103_with_progress(
+    model: &Model,
+    config: &SolveConfig,
+    token: &CancellationToken,
+    progress: &dyn ProgressSink,
+) -> Result<Sol103Result, NastranError> {
     if token.is_cancelled() {
         return Err(NastranError::Cancelled);
     }
@@ -199,7 +239,10 @@ pub fn run_sol103(
         Par::rayon(n_threads)
     };
 
-    pool.install(|| run_sol103_inner(model, config, token, par))
+    let prog = Prog { sink: progress, base: 0.0, span: 1.0 };
+    let res = pool.install(|| run_sol103_inner(model, config, token, par, &prog))?;
+    prog.emit(12, "DONE", format!("{} modes", res.n_modes), 1.0);
+    Ok(res)
 }
 
 /// Execute a multi-`SUBCASE` SOL 103 [`DeckRequest`], grouping subcases by distinct
@@ -210,6 +253,16 @@ pub fn run_sol103_deck(
     deck: &DeckRequest,
     config: &SolveConfig,
     token: &CancellationToken,
+) -> Result<Vec<SubcaseResult>, NastranError> {
+    run_sol103_deck_with_progress(deck, config, token, &NoProgress)
+}
+
+/// [`run_sol103_deck`] with phase-boundary [`ProgressEvent`]s (fractions span all subcases).
+pub fn run_sol103_deck_with_progress(
+    deck: &DeckRequest,
+    config: &SolveConfig,
+    token: &CancellationToken,
+    progress: &dyn ProgressSink,
 ) -> Result<Vec<SubcaseResult>, NastranError> {
     if token.is_cancelled() {
         return Err(NastranError::Cancelled);
@@ -237,7 +290,14 @@ pub fn run_sol103_deck(
         Par::rayon(n_threads)
     };
 
-    pool.install(|| run_sol103_deck_inner(deck, config, token, par))
+    let out = pool.install(|| run_sol103_deck_inner(deck, config, token, par, progress))?;
+    progress.report(ProgressEvent {
+        step: 12,
+        phase: "DONE",
+        detail: format!("{} subcase(s)", out.len()),
+        fraction: 1.0,
+    });
+    Ok(out)
 }
 
 fn materialize_subcase(
@@ -269,7 +329,10 @@ fn run_sol103_deck_inner(
     config: &SolveConfig,
     token: &CancellationToken,
     par: Par,
+    progress: &dyn ProgressSink,
 ) -> Result<Vec<SubcaseResult>, NastranError> {
+    let n_sc = deck.subcases.len() as f64;
+    let mut n_done = 0usize;
     let mut groups: BTreeMap<(Option<u32>, bool, u64), Vec<usize>> = BTreeMap::new();
     for (idx, sc) in deck.subcases.iter().enumerate() {
         let key = (sc.mpc_sid, sc.params.coupmass > 0, sc.params.wtmass.to_bits());
@@ -290,7 +353,8 @@ fn run_sol103_deck_inner(
         let first_idx = sc_indices[0];
         let (first_model, rigid_warnings) =
             materialize_subcase(deck, &deck.subcases[first_idx], config.strict_coord_singularity)?;
-        let group_state = assemble_steps1_to_4(&first_model, config, token)?;
+        let group_prog = Prog { sink: progress, base: n_done as f64 / n_sc, span: 1.0 / n_sc };
+        let group_state = assemble_steps1_to_4(&first_model, config, token, &group_prog)?;
         let base_grdpnt = first_model.params.grdpnt;
 
         let n_in_group = sc_indices.len();
@@ -331,6 +395,8 @@ fn run_sol103_deck_inner(
             base_warnings.extend(rigid_warnings.iter().cloned());
             base_warnings.extend(group_state.mce_warnings.iter().cloned());
 
+            let sc_prog = Prog { sink: progress, base: n_done as f64 / n_sc, span: 1.0 / n_sc };
+            sc_prog.emit(0, "SUBCASE", format!("SUBCASE {} ({})", sc.id, sc.label), 0.25);
             let res = solve_steps5_to_12(
                 &sc_model,
                 &geom_sc,
@@ -343,7 +409,9 @@ fn run_sol103_deck_inner(
                 config,
                 token,
                 par,
+                &sc_prog,
             )?;
+            n_done += 1;
 
             out_slots[sc_idx] = Some(SubcaseResult {
                 subcase_id: sc.id,
@@ -356,6 +424,40 @@ fn run_sol103_deck_inner(
     }
 
     Ok(out_slots.into_iter().map(|o| o.unwrap()).collect())
+}
+
+/// Progress emitter scaling a phase-local fraction into the run-level `[base, base + span]`.
+struct Prog<'a> {
+    sink: &'a dyn ProgressSink,
+    base: f64,
+    span: f64,
+}
+
+impl Prog<'_> {
+    fn emit(&self, step: u8, phase: &'static str, detail: String, local: f64) {
+        self.sink.report(ProgressEvent {
+            step,
+            phase,
+            detail,
+            fraction: (self.base + self.span * local.clamp(0.0, 1.0)).clamp(0.0, 1.0),
+        });
+    }
+
+    /// Emit a phase-boundary event, then poll the cancellation token.
+    fn checkpoint(
+        &self,
+        token: &CancellationToken,
+        step: u8,
+        phase: &'static str,
+        detail: String,
+        local: f64,
+    ) -> Result<(), NastranError> {
+        if token.is_cancelled() {
+            return Err(NastranError::Cancelled);
+        }
+        self.emit(step, phase, detail, local);
+        Ok(())
+    }
 }
 
 struct MpcGroupState {
@@ -372,7 +474,9 @@ fn assemble_steps1_to_4(
     model: &Model,
     config: &SolveConfig,
     token: &CancellationToken,
+    prog: &Prog<'_>,
 ) -> Result<MpcGroupState, NastranError> {
+    prog.checkpoint(token, 1, "GP1/GP4", String::new(), 0.0)?;
     let mut recorder = DiagnosticRecorder::for_mode(config.mode);
 
     // =========================================================================
@@ -380,9 +484,7 @@ fn assemble_steps1_to_4(
     // =========================================================================
     let (geom, uset) = build_geometry_and_uset(model, config.strict_coord_singularity)?;
     recorder.record_note(1, format!("USET built: ng={}, m={}", uset.ng, uset.m_set.len()));
-    if token.is_cancelled() {
-        return Err(NastranError::Cancelled);
-    }
+    prog.checkpoint(token, 2, "EMG/EMA", format!("ng={}", uset.ng), 0.05)?;
 
     // =========================================================================
     // STEPS 2 & 3: Batched Matrix-Free EMG + Deterministic Parallel EMA + GPWG
@@ -409,20 +511,16 @@ fn assemble_steps1_to_4(
         },
     )?;
 
+    prog.checkpoint(token, 3, "GPWG", String::new(), 0.15)?;
     // Step 3 GPWG: compute V_M = M_gg * D_g (48 MB at 1M DOFs) & M_0 so M_gg can be dropped!
     let gpwg = gpwg::compute_gpwg(model, &geom, &uset, &m_gg)?;
     recorder.record_note(3, format!("GPWG total_mass={:.6}", gpwg.total_mass));
-    if token.is_cancelled() {
-        return Err(NastranError::Cancelled);
-    }
+    prog.checkpoint(token, 4, "MCE1/MCE2", format!("m={}", uset.m_set.len()), 0.20)?;
 
     // =========================================================================
     // STEP 4: Multi-Point Constraint Elimination (MCE1, MCE2) — drops K_gg, M_gg
     // =========================================================================
     let mce = sparse_mce_eliminate(&model.mpcs, &uset, k_gg, m_gg)?;
-    if token.is_cancelled() {
-        return Err(NastranError::Cancelled);
-    }
 
     let mut mce_warnings = element_quality_warnings(model, &geom);
     mce_warnings.extend(mce.warnings);
@@ -442,10 +540,11 @@ fn run_sol103_inner(
     config: &SolveConfig,
     token: &CancellationToken,
     par: Par,
+    prog: &Prog<'_>,
 ) -> Result<Sol103Result, NastranError> {
     let (model_rb, rigid_warnings) = model_with_rigid_mpcs(model, config.strict_coord_singularity)?;
     let model: &Model = &model_rb;
-    let st = assemble_steps1_to_4(model, config, token)?;
+    let st = assemble_steps1_to_4(model, config, token, prog)?;
     let mut warnings = st.geom.warnings.clone();
     warnings.extend(rigid_warnings);
     warnings.extend(st.mce_warnings);
@@ -461,6 +560,7 @@ fn run_sol103_inner(
         config,
         token,
         par,
+        prog,
     )
 }
 
@@ -477,24 +577,22 @@ fn solve_steps5_to_12(
     config: &SolveConfig,
     token: &CancellationToken,
     par: Par,
+    prog: &Prog<'_>,
 ) -> Result<Sol103Result, NastranError> {
+    prog.checkpoint(token, 5, "GPSP/SCE1", format!("n={}", uset.n_set.len()), 0.30)?;
     // =========================================================================
     // STEP 5: GPSP / AUTOSPC & SCE1 — drops K_nn, M_nn; keeps tiny K_sf, M_sf
     // =========================================================================
     let mut sce = gpsp_sce::step5_gpsp_and_sce1(model, uset, k_nn, m_nn)?;
     warnings.extend(sce.warnings.iter().cloned());
-    if token.is_cancelled() {
-        return Err(NastranError::Cancelled);
-    }
+    prog.checkpoint(token, 6, "SMP1/SMP2", format!("f={}", sce.f_in_n.len()), 0.35)?;
 
     // =========================================================================
     // STEP 6: Guyan Static Condensation (SMP1, SMP2) — drops K_ff, M_ff
     // =========================================================================
     let smp = smp::step6_guyan_reduction(uset, &mut sce, config)?;
     let na = smp.a_global.len();
-    if token.is_cancelled() {
-        return Err(NastranError::Cancelled);
-    }
+    prog.checkpoint(token, 7, "RBMG1-4", format!("a={na}"), 0.45)?;
 
     // Precompute shared Step 7 / Step 8 UnionSymPattern + FaerSymbolic once if on sparse path!
     let use_sparse_path = na > config.dense_threshold;
@@ -522,9 +620,13 @@ fn solve_steps5_to_12(
         par,
         config.memory_budget_bytes,
     )?;
-    if token.is_cancelled() {
-        return Err(NastranError::Cancelled);
-    }
+    prog.checkpoint(
+        token,
+        8,
+        "READ",
+        format!("a={na} path={}", if use_sparse_path { "sparse" } else { "dense" }),
+        0.50,
+    )?;
 
     // =========================================================================
     // STEP 8: Real Eigenvalue Extraction (READ / REIGL) — drops factor before Step 9
@@ -581,9 +683,7 @@ fn solve_steps5_to_12(
         )?
     };
 
-    if token.is_cancelled() {
-        return Err(NastranError::Cancelled);
-    }
+    prog.checkpoint(token, 9, "MODERS", format!("{} modes", read_out.eigenvalues.len()), 0.90)?;
 
     // =========================================================================
     // STEP 9: Eigenvector Normalization & Generalized Properties (MODERS)
@@ -692,6 +792,8 @@ fn solve_steps5_to_12(
         }
     }
 
+    prog.checkpoint(token, 10, "SDR1", String::new(), 0.92)?;
+
     // =========================================================================
     // STEP 10: Data Recovery — Eigenvector Back-Expansion (SDR1)
     // =========================================================================
@@ -738,6 +840,8 @@ fn solve_steps5_to_12(
             }
         }
     }
+
+    prog.checkpoint(token, 11, "SDR2/OQG1", String::new(), 0.95)?;
 
     // =========================================================================
     // STEP 11: Secondary Data Recovery — OQG1, OEF1 (on-the-fly), MEFFMASS (from V_M)
@@ -859,11 +963,15 @@ fn solve_steps5_to_12(
         rbmg,
         warnings,
         f06_text: String::new(),
+        title: model.title.clone(),
+        g_dof_map: uset.index_dof.clone(),
+        geometry: viz::build_output_geometry(model, geom, uset)?,
     };
 
     // =========================================================================
     // STEP 12: Output File Processing (OFP .f06 report)
     // =========================================================================
+    prog.checkpoint(token, 12, "OFP", String::new(), 0.99)?;
     result.f06_text = ofp::format_f06_output(model, &result, n_modes <= 20 && model.grids.len() <= 50);
 
     Ok(result)

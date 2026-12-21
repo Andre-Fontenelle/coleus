@@ -7,6 +7,16 @@ Wraps the NumPy/SciPy 12-step SOL 103 solver in `sol103_beam.py`, caches every
 intermediate matrix in memory per run for large-matrix-aware sliced/heatmap
 inspection, and serves the interactive Three.js + HTML5 frontend from `web/`.
 
+Backends (`SolveRequest.backend`):
+  * "python" (default): the NumPy/SciPy reference in `sol103_beam.py`, educational payload.
+  * "rust": the compiled `_nastran_rs` core. Every Rust solve is serialized through ONE
+    worker lock (`RUST_SOLVE_LOCK`); each solve owns its own per-call rayon pool, so no
+    `threadpoolctl` juggling is needed. Models with <= 500 g-set DOFs run in Diagnostic mode
+    (Rust eigen-solution + the `sol103_beam.py` intermediate-matrix inspector, cross-checked);
+    larger models run in Production mode, whose mesh and mode shapes are served only as
+    packed little-endian Float32Array/Uint32Array streams (never through `.tolist()` JSON).
+  * `/api/rust/jobs`: asynchronous BDF solves with phase-boundary progress + cancellation.
+
 Launch with:
     .venv/bin/python server.py
 """
@@ -16,19 +26,36 @@ from __future__ import annotations
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional, Tuple
+import shutil
+import tempfile
+import threading
+import time
 import uuid
+import zipfile
 
 import numpy as np
 import scipy.linalg as la
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.background import BackgroundTask
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 import math
 import uvicorn
 
 import sol103_beam as sol
+
+try:  # optional compiled Rust core (maturin develop)
+    import _nastran_rs  # type: ignore[import-not-found]
+except ImportError:  # pragma: no cover - exercised only without the extension
+    _nastran_rs = None
+
+RUST_AVAILABLE = _nastran_rs is not None
+#: g-set size up to which Rust requests default to Diagnostic (educational) mode.
+DIAGNOSTIC_MAX_DOFS = 500
+#: Python educational backend element limit (UI maximum).
+PYTHON_MAX_ELEMENTS = 40
 
 APP_DIR = Path(__file__).resolve().parent
 WEB_DIR = APP_DIR / "web"
@@ -163,7 +190,7 @@ class SolveRequest(BaseModel):
 
     title: str = "Custom SOL 103 Beam Model"
     length: float = Field(1.0, ge=1e-12, le=1e12)
-    num_elements: int = Field(1, ge=1, le=40)
+    num_elements: int = Field(1, ge=1, le=20000)
     section_mode: Literal["rect", "custom"] = "rect"
     width_b: float = Field(0.04, gt=0.0, le=1e8)
     height_h: float = Field(0.02, gt=0.0, le=1e8)
@@ -182,9 +209,35 @@ class SolveRequest(BaseModel):
     suports: List[DofSelection] = Field(default_factory=list)
     eigrl: EigrlConfig = Field(default_factory=EigrlConfig)
     params: ParamConfig = Field(default_factory=ParamConfig)
+    backend: Literal["python", "rust"] = "python"
+    #: Rust only: "auto" -> Diagnostic if n_g <= 500 else Production.
+    solve_mode: Literal["auto", "diagnostic", "production"] = "auto"
+    #: Rust only: a-set size up to which the dense eigensolver is used (0 forces sparse).
+    dense_threshold: int = Field(500, ge=0, le=10_000_000)
+
+    @property
+    def n_g_dofs(self) -> int:
+        return 6 * (self.num_elements + 1)
+
+    def resolved_mode(self) -> str:
+        if self.backend == "python":
+            return "diagnostic"
+        if self.solve_mode == "auto":
+            return "diagnostic" if self.n_g_dofs <= DIAGNOSTIC_MAX_DOFS else "production"
+        return self.solve_mode
 
     @model_validator(mode="after")
     def _validate_topology_and_refs(self) -> "SolveRequest":
+        if self.backend == "python" and self.num_elements > PYTHON_MAX_ELEMENTS:
+            raise ValueError(
+                f"The Python educational backend supports at most {PYTHON_MAX_ELEMENTS} elements; "
+                f"use backend='rust' for larger models."
+            )
+        if self.backend == "rust" and self.solve_mode == "diagnostic" and self.n_g_dofs > DIAGNOSTIC_MAX_DOFS:
+            raise ValueError(
+                f"Diagnostic mode is limited to <= {DIAGNOSTIC_MAX_DOFS} g-set DOFs "
+                f"(this model has {self.n_g_dofs}); use solve_mode='production'."
+            )
         end_gid = self.num_elements + 1
         valid_gids = set(range(1, end_gid + 1))
 
@@ -338,13 +391,16 @@ def build_nastran_model(req: SolveRequest) -> Tuple[sol.NastranModel, float, flo
     ]
 
     conm2s: List[sol.Conm2] = []
+    # CBAR IDs are 101..100+n_elem; keep the historical CONM2 IDs 201/202 unless they collide
+    # (only possible for > 100-element Rust models).
+    conm2_eid0 = 201 if 100 + n_elem < 201 else 101 + n_elem
     if req.mass_start.m > 0.0 or any(
         abs(v) > 0.0 for v in (req.mass_start.Ixx, req.mass_start.Iyy, req.mass_start.Izz)
     ):
         ms = req.mass_start
         conm2s.append(
             sol.Conm2(
-                eid=201,
+                eid=conm2_eid0,
                 gid=1,
                 m=ms.m,
                 offset=ms.offset,
@@ -362,7 +418,7 @@ def build_nastran_model(req: SolveRequest) -> Tuple[sol.NastranModel, float, flo
         me = req.mass_end
         conm2s.append(
             sol.Conm2(
-                eid=202,
+                eid=conm2_eid0 + 1,
                 gid=end_gid,
                 m=me.m,
                 offset=me.offset,
@@ -1687,17 +1743,345 @@ def get_presets() -> Dict[str, Any]:
     return {"presets": PRESETS}
 
 
+@app.get("/api/backends")
+def get_backends() -> Dict[str, Any]:
+    info = dict(_nastran_rs.backend_info()) if RUST_AVAILABLE else None
+    return {
+        "python": True,
+        "rust": RUST_AVAILABLE,
+        "rust_info": info,
+        "diagnostic_max_dofs": DIAGNOSTIC_MAX_DOFS,
+        "python_max_elements": PYTHON_MAX_ELEMENTS,
+    }
+
+
 @app.post("/api/solve")
 def solve_model(req: SolveRequest) -> Dict[str, Any]:
     try:
+        if req.backend == "rust":
+            return _solve_rust(req)
         model, b_vis, h_vis = build_nastran_model(req)
         res = sol.run_sol103(model)
         _, payload = assemble_educational_payload(req, res, b_vis, h_vis)
+        payload["backend"] = "python"
+        payload["solve_mode"] = "diagnostic"
         return payload
+    except HTTPException:
+        raise
     except (ValueError, ZeroDivisionError, FloatingPointError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Internal solver error: {exc}") from exc
+
+
+# =============================================================================
+# RUST BACKEND: single worker lock, Diagnostic / Production modes, binary streams
+# =============================================================================
+
+#: Serializes every Rust solve. Each solve builds its own rayon pool sized to the machine,
+#: so running two at once would only oversubscribe cores; queueing is the right policy.
+RUST_SOLVE_LOCK = threading.Lock()
+RUST_RUN_CACHE: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+RUST_RUN_CACHE_LOCK = threading.Lock()
+MAX_RUST_RUNS = 6
+
+
+def _require_rust() -> None:
+    if not RUST_AVAILABLE:
+        raise HTTPException(
+            status_code=503,
+            detail="Rust backend (_nastran_rs) is not installed; run `maturin develop --release`.",
+        )
+
+
+def _rust_solve_locked(fn, *args, **kwargs):
+    """Run one Rust solve under the single worker lock."""
+    with RUST_SOLVE_LOCK:
+        return fn(*args, **kwargs)
+
+
+def _cache_rust_run(entry: Dict[str, Any]) -> str:
+    run_id = uuid.uuid4().hex[:12]
+    with RUST_RUN_CACHE_LOCK:
+        RUST_RUN_CACHE[run_id] = entry
+        RUST_RUN_CACHE.move_to_end(run_id)
+        while len(RUST_RUN_CACHE) > MAX_RUST_RUNS:
+            RUST_RUN_CACHE.popitem(last=False)
+    return run_id
+
+
+def _get_rust_run(run_id: str) -> Dict[str, Any]:
+    with RUST_RUN_CACHE_LOCK:
+        entry = RUST_RUN_CACHE.get(run_id)
+    if entry is None:
+        raise HTTPException(status_code=404, detail="Rust run expired from cache; solve again.")
+    return entry
+
+
+def _rust_summary(run_id: str, res: Any, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """Small JSON summary of a Rust result: O(n_modes) scalars, never O(n_dofs) arrays."""
+    n_modes = int(res.n_modes)
+    freqs = res.frequencies_hz
+    eigs = res.eigenvalues
+    rb = res.is_rigid_body
+    neg = res.is_negative_eig
+    resid = res.residuals
+    modes = [
+        {
+            "mode_no": i + 1,
+            "eigenvalue": float(eigs[i]),
+            "cycles_hz": float(freqs[i]),
+            "residual": float(resid[i]),
+            "is_rigid_body": bool(rb[i]),
+            "is_negative_eig": bool(neg[i]),
+        }
+        for i in range(n_modes)
+    ]
+    out = {
+        "run_id": run_id,
+        "backend": "rust",
+        "solve_mode": "production",
+        "title": res.title,
+        "n_g_dofs": int(res.n_g_dofs),
+        "n_grids": int(len(res.grid_ids)),
+        "n_modes": n_modes,
+        "modes": modes,
+        "sturm_status": res.sturm_status,
+        "sturm_detail": res.sturm_detail,
+        "solver_used": res.solver_used,
+        "max_m_ortho_err": float(res.max_m_ortho_err),
+        "warnings": list(res.warnings)[:20],
+        "stream": {
+            "mesh": f"/api/rust/runs/{run_id}/mesh.bin",
+            "mode": f"/api/rust/runs/{run_id}/modes/{{mode_no}}.bin",
+            "format": "mesh.bin: u32 header [magic 'NRVM', version, n_nodes, n_line_idx, n_tri_idx] "
+            "+ f32 positions[3n] + u32 lines + u32 tris; modes/{k}.bin: f32 Basic translations[3n] "
+            "(little-endian).",
+        },
+        "downloads": {fmt: f"/api/rust/runs/{run_id}/download/{fmt}" for fmt in DOWNLOAD_FORMATS},
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def _dual_mode_check(py_res: sol.Sol103Result, rust_res: Any) -> Dict[str, Any]:
+    """Shared-invariant cross-check between the Python oracle and the Rust core."""
+    lam_p = np.asarray(py_res.read.eigenvalues, dtype=float)
+    lam_r = np.asarray(rust_res.eigenvalues, dtype=float)
+    n = min(len(lam_p), len(lam_r))
+    rb_p = int(np.sum(py_res.read.is_rigid_body))
+    rb_r = int(np.sum(rust_res.is_rigid_body))
+    scale = max(float(np.max(np.abs(lam_p[:n]))) if n else 1.0, 1e-300)
+    elastic = ~np.asarray(rust_res.is_rigid_body[:n], dtype=bool)
+    if n and np.any(elastic):
+        rel = np.abs(lam_r[:n] - lam_p[:n])[elastic] / np.maximum(np.abs(lam_p[:n])[elastic], 1e-12 * scale)
+        max_rel = float(np.max(rel))
+    else:
+        max_rel = 0.0
+    passed = len(lam_p) == len(lam_r) and rb_p == rb_r and max_rel <= 1e-6
+    return {
+        "n_modes_python": int(len(lam_p)),
+        "n_modes_rust": int(len(lam_r)),
+        "rigid_body_python": rb_p,
+        "rigid_body_rust": rb_r,
+        "max_rel_elastic_eig_diff": max_rel,
+        "passed": bool(passed),
+    }
+
+
+def _solve_rust(req: SolveRequest) -> Dict[str, Any]:
+    _require_rust()
+    mode = req.resolved_mode()
+    model, b_vis, h_vis = build_nastran_model(req)
+    if mode == "diagnostic":
+        rust_res = _rust_solve_locked(
+            _nastran_rs.run_sol103, model, dense_threshold=req.dense_threshold, diagnostic=True
+        )
+        # The educational inspector (KGG, GM, KFF, GO, L, D, ...) comes from the dense Python
+        # oracle; the Rust eigen-solution is reported alongside and cross-checked.
+        py_res = sol.run_sol103(model)
+        _, payload = assemble_educational_payload(req, py_res, b_vis, h_vis)
+        payload["backend"] = "rust"
+        payload["solve_mode"] = "diagnostic"
+        payload["diagnostic_source"] = "sol103_beam.py"
+        run_id = _cache_rust_run({"result": rust_res, "subcase_id": 1})
+        payload["rust"] = _rust_summary(run_id, rust_res, {"solve_mode": "diagnostic"})
+        payload["dual_check"] = _dual_mode_check(py_res, rust_res)
+        return payload
+    rust_res = _rust_solve_locked(_nastran_rs.run_sol103, model, dense_threshold=req.dense_threshold)
+    run_id = _cache_rust_run({"result": rust_res, "subcase_id": 1})
+    return _rust_summary(run_id, rust_res)
+
+
+@app.get("/api/rust/runs/{run_id}")
+def get_rust_run(run_id: str) -> Dict[str, Any]:
+    entry = _get_rust_run(run_id)
+    return _rust_summary(run_id, entry["result"])
+
+
+@app.get("/api/rust/runs/{run_id}/mesh.bin")
+def get_rust_mesh(run_id: str) -> Response:
+    res = _get_rust_run(run_id)["result"]
+    return Response(content=res.mesh_bytes(), media_type="application/octet-stream")
+
+
+@app.get("/api/rust/runs/{run_id}/modes/{mode_no}.bin")
+def get_rust_mode(run_id: str, mode_no: int) -> Response:
+    res = _get_rust_run(run_id)["result"]
+    if not 1 <= mode_no <= res.n_modes:
+        raise HTTPException(status_code=404, detail=f"Mode {mode_no} not in 1..{res.n_modes}.")
+    return Response(content=res.mode_bytes(mode_no - 1), media_type="application/octet-stream")
+
+
+DOWNLOAD_FORMATS = ("f06", "op2", "bin", "npz", "h5")
+
+
+@app.get("/api/rust/runs/{run_id}/download/{fmt}")
+def download_rust_run(run_id: str, fmt: str) -> FileResponse:
+    if fmt not in DOWNLOAD_FORMATS:
+        raise HTTPException(status_code=404, detail=f"Unknown format {fmt!r}; use one of {DOWNLOAD_FORMATS}.")
+    entry = _get_rust_run(run_id)
+    res, sid = entry["result"], int(entry.get("subcase_id", 1))
+    tmp = Path(tempfile.mkdtemp(prefix="nastran_rs_"))
+    cleanup = BackgroundTask(shutil.rmtree, tmp, ignore_errors=True)
+    try:
+        out = tmp / f"sol103_{run_id}.{fmt}"
+        if fmt == "f06":
+            res.write_f06(out)
+        elif fmt == "op2":
+            res.write_op2(out, subcase_id=sid)
+        elif fmt == "bin":
+            res.write_binary(out)
+        elif fmt == "npz":
+            npy_dir = tmp / "npy"
+            with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as zf:
+                for f in res.write_npy(npy_dir):
+                    zf.write(f, arcname=Path(f).name)
+        else:
+            import nastran_io
+
+            nastran_io.write_hdf5([(sid, res)], out)
+    except Exception:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise
+    return FileResponse(out, filename=out.name, media_type="application/octet-stream", background=cleanup)
+
+
+# -----------------------------------------------------------------------------
+# Asynchronous BDF jobs: queued on RUST_SOLVE_LOCK, phase progress, cooperative cancel
+# -----------------------------------------------------------------------------
+
+class RustJobRequest(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    bdf: str = Field(..., min_length=1, max_length=200_000_000)
+    dense_threshold: int = Field(500, ge=0, le=10_000_000)
+    num_threads: Optional[int] = Field(None, ge=1, le=1024)
+
+
+class RustJob:
+    def __init__(self, req: RustJobRequest) -> None:
+        self.id = uuid.uuid4().hex[:12]
+        self.req = req
+        self.status = "queued"  # queued -> running -> done | error | cancelled
+        self.events: List[Dict[str, Any]] = []
+        self.fraction = 0.0
+        self.error: Optional[str] = None
+        self.runs: List[Dict[str, Any]] = []
+        self.token = _nastran_rs.CancellationToken()
+        self.created = time.time()
+        self.lock = threading.Lock()
+        self.thread = threading.Thread(target=self._run, name=f"rust-job-{self.id}", daemon=True)
+
+    def _progress(self, step: int, phase: str, detail: str, fraction: float) -> None:
+        with self.lock:
+            self.events.append({"step": step, "phase": phase, "detail": detail, "fraction": fraction})
+            del self.events[:-200]
+            self.fraction = fraction
+
+    def _run(self) -> None:
+        try:
+            with RUST_SOLVE_LOCK:
+                if self.token.cancelled:
+                    raise _nastran_rs.SolveCancelled("cancelled while queued")
+                with self.lock:
+                    self.status = "running"
+                subcases = _nastran_rs.run_bdf_str(
+                    self.req.bdf,
+                    dense_threshold=self.req.dense_threshold,
+                    num_threads=self.req.num_threads,
+                    progress=self._progress,
+                    cancel_token=self.token,
+                )
+            runs = []
+            for sc in subcases:
+                run_id = _cache_rust_run({"result": sc.result, "subcase_id": int(sc.subcase_id)})
+                runs.append({"subcase_id": int(sc.subcase_id), "label": sc.label, "run_id": run_id})
+            with self.lock:
+                self.runs = runs
+                self.status = "done"
+                self.fraction = 1.0
+        except _nastran_rs.SolveCancelled as exc:
+            with self.lock:
+                self.status = "cancelled"
+                self.error = str(exc)
+        except Exception as exc:  # parse errors, USER FATAL messages, ...
+            with self.lock:
+                self.status = "error"
+                self.error = str(exc)
+
+    def snapshot(self) -> Dict[str, Any]:
+        with self.lock:
+            return {
+                "job_id": self.id,
+                "status": self.status,
+                "fraction": self.fraction,
+                "events": list(self.events[-50:]),
+                "error": self.error,
+                "runs": list(self.runs),
+                "cancel_requested": bool(self.token.cancelled),
+            }
+
+
+RUST_JOBS: "OrderedDict[str, RustJob]" = OrderedDict()
+RUST_JOBS_LOCK = threading.Lock()
+MAX_RUST_JOBS = 32
+
+
+@app.post("/api/rust/jobs")
+def create_rust_job(req: RustJobRequest) -> Dict[str, Any]:
+    _require_rust()
+    job = RustJob(req)
+    with RUST_JOBS_LOCK:
+        RUST_JOBS[job.id] = job
+        while len(RUST_JOBS) > MAX_RUST_JOBS:
+            oldest_id, oldest = next(iter(RUST_JOBS.items()))
+            if oldest.status in ("queued", "running"):
+                break
+            RUST_JOBS.pop(oldest_id)
+    job.thread.start()
+    return job.snapshot()
+
+
+def _get_job(job_id: str) -> RustJob:
+    with RUST_JOBS_LOCK:
+        job = RUST_JOBS.get(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail=f"Unknown job {job_id!r}.")
+    return job
+
+
+@app.get("/api/rust/jobs/{job_id}")
+def get_rust_job(job_id: str) -> Dict[str, Any]:
+    return _get_job(job_id).snapshot()
+
+
+@app.post("/api/rust/jobs/{job_id}/cancel")
+def cancel_rust_job(job_id: str) -> Dict[str, Any]:
+    job = _get_job(job_id)
+    job.token.cancel()
+    return job.snapshot()
 
 
 def _get_matrix(run_id: str, matrix_id: str) -> StoredMatrix:
@@ -1816,6 +2200,12 @@ def get_matrix_entry(
 @app.get("/")
 def serve_index() -> FileResponse:
     return FileResponse(WEB_DIR / "index.html")
+
+
+@app.get("/production")
+def serve_production() -> FileResponse:
+    """Rust Production-mode viewer (BDF jobs + binary mode-shape streaming)."""
+    return FileResponse(WEB_DIR / "production.html")
 
 
 app.mount("/vendor", StaticFiles(directory=str(WEB_DIR / "vendor")), name="vendor")

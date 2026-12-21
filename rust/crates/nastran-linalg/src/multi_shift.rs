@@ -457,6 +457,12 @@ enum ShiftFocus {
     /// (sorted by $|\theta|$ descending so near-shift modes on both sides converge cleanly and
     /// are deflated out, while counting target progress inside `[win_low, win_high]`).
     Interior { win_low: f64, win_high: f64 },
+    /// Upward march shift placed just above the highest locked eigenvalue `win_low`: Ritz
+    /// pairs closest to $\sigma$ converge first, but only $\lambda \ge$ `win_low` are locked.
+    /// Modes far *below* $\sigma$ are never locked here because their $\lambda$-relative
+    /// accuracy degrades like `ritz_tol * |sigma| / lambda`; gaps lower in the spectrum are
+    /// recovered by the Sturm-triggered bisection restarts instead.
+    Upward { win_low: f64 },
 }
 
 /// Execute Thick-Restart Block Lanczos at a single shift $\sigma$, $M$-deflated against all
@@ -538,6 +544,7 @@ fn run_single_shift_lanczos(
         match focus {
             ShiftFocus::AboveOnly => true,
             ShiftFocus::Interior { win_low, win_high } => lam >= win_low && lam <= win_high,
+            ShiftFocus::Upward { win_low } => lam >= win_low,
         }
     };
 
@@ -607,7 +614,7 @@ fn run_single_shift_lanczos(
             ShiftFocus::AboveOnly => {
                 ritz_ord.sort_by(|&a, &c| s[c].total_cmp(&s[a]));
             }
-            ShiftFocus::Interior { .. } => {
+            ShiftFocus::Interior { .. } | ShiftFocus::Upward { .. } => {
                 // Largest |theta| (closest to sigma on either side) converge fastest!
                 ritz_ord.sort_by(|&a, &c| s[c].abs().total_cmp(&s[a].abs()));
             }
@@ -625,6 +632,11 @@ fn run_single_shift_lanczos(
             }
             if theta.abs() <= 1e-300 {
                 continue;
+            }
+            if let ShiftFocus::Upward { win_low } = focus
+                && sigma + 1.0 / theta < win_low - 1e-9 * win_low.abs().max(1.0)
+            {
+                continue; // below the march window: neither lock nor keep
             }
             if rank_i < check_count {
                 let mut u_col = Mat::<f64>::zeros(active_dim, 1);
@@ -669,7 +681,7 @@ fn run_single_shift_lanczos(
 
                 let contiguous_ok = match focus {
                     ShiftFocus::AboveOnly => newly_conv.len() == rank_i || exhausted,
-                    ShiftFocus::Interior { .. } => true,
+                    ShiftFocus::Interior { .. } | ShiftFocus::Upward { .. } => true,
                 };
                 if rel_ritz <= ritz_tol && contiguous_ok {
                     newly_conv.push(col_i);
@@ -1253,6 +1265,67 @@ pub fn sparse_step8_multi_shift_lanczos(
                 token,
             )?;
             engine.reclaim_spd_sym(fac_j);
+        }
+    }
+
+    // ND requested without V2 and still under-delivered after Shift 0 (+ interior jump): march
+    // upward with shifts placed just above the highest locked eigenvalue, locking only modes
+    // above it. Without this, the upper Sturm probe below would be placed just above the
+    // highest *found* mode and certify a short result (fewer than ND modes although more
+    // exist) as VERIFIED. If the Sturm count at the march shift already covers ND, the
+    // shortfall is a gap among locked modes and Phase C's bisection restarts recover it.
+    if sigma_v2_opt.is_none() {
+        let want_above = nd_target.min(mass_info.rank_bound.saturating_sub(nu_low));
+        let mut marches = 0usize;
+        loop {
+            let found_above = pool.approx_lams.iter().filter(|&&l| l > sigma_low).count();
+            if found_above >= want_above
+                || marches >= 6
+                || engine.probes_used + 2 >= engine.max_probes
+                || pool.len() >= mass_info.rank_bound
+            {
+                break;
+            }
+            let lam_hi = pool.approx_lams.iter().copied().fold(sigma_low, f64::max);
+            let span = (lam_hi - sigma_low).abs().max(lam_diag_min.abs().max(1e-3));
+            let sigma_m = lam_hi + 0.05 * span;
+            let Some((s_m, nu_m, mut fac_m, sv_m)) = engine.probe_sturm_count(sigma_m, 1.0)? else {
+                break;
+            };
+            if nu_m.saturating_sub(nu_low) >= want_above {
+                // Enough modes already lie below `s_m`: the missing ones are gaps among the
+                // locked modes, which the Sturm-triggered bisection restarts recover below.
+                engine.reclaim_spd_sym(fac_m);
+                break;
+            }
+            shifts_used += 1;
+            marches += 1;
+            let (n_new, _) = run_single_shift_lanczos(
+                s_m,
+                ShiftFocus::Upward { win_low: lam_hi },
+                want_above.saturating_sub(found_above) + b,
+                &mut fac_m,
+                &sv_m,
+                k_aa,
+                m_aa,
+                m_idx_opt,
+                n_store,
+                mass_info.rank_bound,
+                m_scale,
+                &k_diag,
+                &m_diag,
+                &k_rmax,
+                m_rmax,
+                a_dof_labels,
+                b,
+                &mut pool,
+                &mut rng,
+                token,
+            )?;
+            engine.reclaim_spd_sym(fac_m);
+            if n_new == 0 && pool.approx_lams.iter().copied().fold(sigma_low, f64::max) <= lam_hi {
+                break; // no progress at this shift; certification below will report honestly
+            }
         }
     }
 

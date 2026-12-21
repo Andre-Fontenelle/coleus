@@ -17,8 +17,8 @@ use thiserror::Error;
 pub use coord::{CoordCard, CoordKind, CoordSingularityFallback, CoordTable, EYE3, ResolvedCoord};
 pub use diagnostic::DiagnosticRecorder;
 pub use model::{
-    CBar, Conm2, DOF_LABELS, EigrlCard, GridTable, Mat1, Model, ModelParams, MpcEquation, MpcTerm,
-    NormMethod, PBar,
+    CBar, Conm2, DOF_LABELS, DeckRequest, EigrlCard, GridTable, Mat1, Model, ModelParams,
+    MpcEquation, MpcTerm, NormMethod, PBar, SubcaseSpec,
 };
 pub use uset::{ResolvedGeometry, USetTable, build_geometry_and_uset};
 
@@ -171,7 +171,7 @@ impl CancellationToken {
 }
 
 /// Reproducibility, memory, and threading controls for a single SOL 103 solve.
-#[derive(Copy, Clone, Debug)]
+#[derive(Clone, Debug)]
 pub struct SolveConfig {
     pub mode: SolveMode,
     /// Worker thread count for the scoped `rayon` pool (`None` => physical cores).
@@ -183,10 +183,15 @@ pub struct SolveConfig {
     /// Fail instead of falling back to Basic frame on `CORD2C`/`CORD2S` axis/pole.
     pub strict_coord_singularity: bool,
     /// Threshold `n_a <= dense_threshold` for dense `faer` eigensolver fallback (default `500`).
-    /// Set to `0` to force the sparse `FaerSpdCholesky` + Block Lanczos path for testing.
+    /// Set to `0` to force the sparse `SpdFactor` / `IndefiniteFactor` + Multi-Shift Block Lanczos path.
     pub dense_threshold: usize,
     /// Production-mode cutoff on `n_o * n_a` during Guyan static condensation (`SMP1`).
     pub smp_max_no_na: usize,
+    /// Optional path to a dynamic C-ABI v1 `IndefiniteFactor` plugin (`.dylib`/`.so`/`.dll`).
+    /// When `None`, uses the built-in pure-Rust delayed-pivot `MultifrontalLdlt`.
+    pub indefinite_plugin_path: Option<String>,
+    /// Hard cap on sparse Sturm/shift factorizations during Step 8 (default `24`).
+    pub max_sturm_probes: usize,
 }
 
 impl Default for SolveConfig {
@@ -199,6 +204,8 @@ impl Default for SolveConfig {
             strict_coord_singularity: false,
             dense_threshold: 500,
             smp_max_no_na: 50_000_000,
+            indefinite_plugin_path: None,
+            max_sturm_probes: 24,
         }
     }
 }

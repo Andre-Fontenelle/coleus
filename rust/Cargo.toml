@@ -10,6 +10,9 @@ members = [
     "crates/nastran-cli",
     "tools/phase0-spike",
 ]
+exclude = [
+    "plugins/nastran-rs-mumps",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -30,6 +33,7 @@ rayon = "1.10"
 memmap2 = "0.9"
 flate2 = "1.1"
 tar = "0.4"
+libloading = "0.8"
 metis-sys = { version = "0.3", default-features = false, features = ["vendored"] }
 
 # Internal workspace crates

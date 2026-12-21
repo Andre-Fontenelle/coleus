@@ -443,9 +443,47 @@ fn extract_model_from_py(py_model: &Bound<'_, PyAny>) -> PyResult<Model> {
     Ok(model)
 }
 
+/// Solved subcase wrapper returned by `_nastran_rs.run_bdf_file` / `run_bdf_str`.
+#[pyclass(name = "RustSubcaseResult")]
+pub struct PySubcaseResult {
+    subcase_id: u32,
+    label: String,
+    ema_reused: bool,
+    psi_transformed_grdpnt: bool,
+    result: Py<PySol103Result>,
+}
+
+#[pymethods]
+impl PySubcaseResult {
+    #[getter]
+    fn subcase_id(&self) -> u32 {
+        self.subcase_id
+    }
+
+    #[getter]
+    fn label(&self) -> &str {
+        &self.label
+    }
+
+    #[getter]
+    fn ema_reused(&self) -> bool {
+        self.ema_reused
+    }
+
+    #[getter]
+    fn psi_transformed_grdpnt(&self) -> bool {
+        self.psi_transformed_grdpnt
+    }
+
+    #[getter]
+    fn result(&self, py: Python<'_>) -> Py<PySol103Result> {
+        self.result.clone_ref(py)
+    }
+}
+
 /// Run the full 12-step Rust SOL 103 pipeline on a Python `NastranModel` with GIL released.
 #[pyfunction]
-#[pyo3(signature = (py_model, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, diagnostic = false))]
+#[pyo3(signature = (py_model, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, diagnostic = false, indefinite_plugin_path = None, max_sturm_probes = 24))]
 fn run_sol103(
     py: Python<'_>,
     py_model: &Bound<'_, PyAny>,
@@ -454,6 +492,8 @@ fn run_sol103(
     seed: u64,
     strict_coord_singularity: bool,
     diagnostic: bool,
+    indefinite_plugin_path: Option<String>,
+    max_sturm_probes: usize,
 ) -> PyResult<PySol103Result> {
     let model = extract_model_from_py(py_model)?;
     let config = SolveConfig {
@@ -467,6 +507,8 @@ fn run_sol103(
         memory_budget_bytes: None,
         strict_coord_singularity,
         dense_threshold,
+        indefinite_plugin_path,
+        max_sturm_probes,
         ..SolveConfig::default()
     };
 
@@ -475,6 +517,98 @@ fn run_sol103(
         .map_err(map_nastran_err)?;
 
     Ok(PySol103Result { inner: result })
+}
+
+/// Parse and solve a NASTRAN `.bdf` file (multi-SUBCASE, INCLUDE, small/large/free-field) with GIL released.
+#[pyfunction]
+#[pyo3(signature = (path, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, indefinite_plugin_path = None, max_sturm_probes = 24))]
+fn run_bdf_file(
+    py: Python<'_>,
+    path: String,
+    dense_threshold: usize,
+    num_threads: Option<usize>,
+    seed: u64,
+    strict_coord_singularity: bool,
+    indefinite_plugin_path: Option<String>,
+    max_sturm_probes: usize,
+) -> PyResult<Vec<PySubcaseResult>> {
+    let config = SolveConfig {
+        mode: SolveMode::Production,
+        num_threads,
+        seed,
+        memory_budget_bytes: None,
+        strict_coord_singularity,
+        dense_threshold,
+        indefinite_plugin_path,
+        max_sturm_probes,
+        ..SolveConfig::default()
+    };
+    let solved = py
+        .detach(move || {
+            let deck = nastran_bdf::parse_bdf_file(std::path::Path::new(&path))?;
+            nastran_sol103::run_sol103_deck(&deck, &config, &CancellationToken::new())
+        })
+        .map_err(map_nastran_err)?;
+
+    let mut out = Vec::with_capacity(solved.len());
+    for sc in solved {
+        let py_res = Py::new(py, PySol103Result { inner: sc.result })?;
+        out.push(PySubcaseResult {
+            subcase_id: sc.subcase_id,
+            label: sc.label,
+            ema_reused: sc.ema_reused,
+            psi_transformed_grdpnt: sc.psi_transformed_grdpnt,
+            result: py_res,
+        });
+    }
+    Ok(out)
+}
+
+/// Parse and solve an in-memory NASTRAN `.bdf` string (optional `base_dir` for relative `INCLUDE`) with GIL released.
+#[pyfunction]
+#[pyo3(signature = (content, *, base_dir = None, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, indefinite_plugin_path = None, max_sturm_probes = 24))]
+fn run_bdf_str(
+    py: Python<'_>,
+    content: String,
+    base_dir: Option<String>,
+    dense_threshold: usize,
+    num_threads: Option<usize>,
+    seed: u64,
+    strict_coord_singularity: bool,
+    indefinite_plugin_path: Option<String>,
+    max_sturm_probes: usize,
+) -> PyResult<Vec<PySubcaseResult>> {
+    let config = SolveConfig {
+        mode: SolveMode::Production,
+        num_threads,
+        seed,
+        memory_budget_bytes: None,
+        strict_coord_singularity,
+        dense_threshold,
+        indefinite_plugin_path,
+        max_sturm_probes,
+        ..SolveConfig::default()
+    };
+    let solved = py
+        .detach(move || {
+            let bd = base_dir.as_deref().map(std::path::Path::new);
+            let deck = nastran_bdf::parse_bdf_str(&content, bd)?;
+            nastran_sol103::run_sol103_deck(&deck, &config, &CancellationToken::new())
+        })
+        .map_err(map_nastran_err)?;
+
+    let mut out = Vec::with_capacity(solved.len());
+    for sc in solved {
+        let py_res = Py::new(py, PySol103Result { inner: sc.result })?;
+        out.push(PySubcaseResult {
+            subcase_id: sc.subcase_id,
+            label: sc.label,
+            ema_reused: sc.ema_reused,
+            psi_transformed_grdpnt: sc.psi_transformed_grdpnt,
+            result: py_res,
+        });
+    }
+    Ok(out)
 }
 
 /// Return build and capability metadata for `_nastran_rs`.
@@ -565,7 +699,10 @@ fn solve_spd_smoke<'py>(
 #[pymodule]
 fn _nastran_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySol103Result>()?;
+    m.add_class::<PySubcaseResult>()?;
     m.add_function(wrap_pyfunction!(run_sol103, m)?)?;
+    m.add_function(wrap_pyfunction!(run_bdf_file, m)?)?;
+    m.add_function(wrap_pyfunction!(run_bdf_str, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(verify_numpy_abi3, m)?)?;
     m.add_function(wrap_pyfunction!(solve_spd_smoke, m)?)?;

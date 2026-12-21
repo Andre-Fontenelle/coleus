@@ -1,0 +1,25 @@
+[package]
+name = "nastran-rs-mumps"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+description = "Optional dynamic IndefiniteFactor C-ABI plugin (sequential MUMPS + faer BLAS shim)"
+
+[lib]
+name = "nastran_rs_mumps"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+# Enable to link against sequential MUMPS (`libseq`, no OpenMP) using the bundled faer BLAS shim.
+# Resulting wheel carries CeCILL-C (MUMPS) and gfortran/ifx runtime notices and MUST be audited
+# with `scripts/audit_wheel_licenses.py --allow-mumps-plugin`.
+system-mumps = []
+# Export Fortran BLAS symbols (`dgemm_`, `dtrsm_`, `dsyrk_`, ...) backed by faer SIMD kernels.
+export-blas-shim = []
+
+[dependencies]
+faer = "=0.24.4"
+nastran-core = { path = "../../crates/nastran-core" }
+nastran-linalg = { path = "../../crates/nastran-linalg", features = ["metis"] }

@@ -59,6 +59,11 @@ jobs:
           cargo test --manifest-path rust/Cargo.toml
           --workspace --exclude nastran-py --all-features
 
+      - name: Build & test optional dynamic IndefiniteFactor C-ABI plugin (nastran-rs-mumps)
+        run: >
+          cargo test --manifest-path rust/plugins/nastran-rs-mumps/Cargo.toml &&
+          cargo build --manifest-path rust/plugins/nastran-rs-mumps/Cargo.toml
+
       - name: Install Python test dependencies & maturin
         run: python -m pip install --upgrade pip pytest numpy scipy maturin
 
@@ -74,7 +79,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --force-reinstall dist/*.whl
-          python -m pytest -q
+          python -m pytest -q --backend=both
 
   cargo-deny:
     name: Cargo Deny License & Advisory Audit

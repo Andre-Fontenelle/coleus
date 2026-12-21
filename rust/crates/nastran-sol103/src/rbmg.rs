@@ -4,11 +4,12 @@
 
 use std::collections::HashSet;
 
-use faer::{Mat, Par};
+use faer::{Mat, MatMut, Par};
 use nastran_core::{GIdx, NastranError, USetTable};
 use nastran_linalg::{
-    FaerSpdCholesky, FaerSymbolic, SpdFactor, SymCsc, UnionSymPattern, count_connected_components,
-    dense_sym_solve, equilibrated_eigh, partition_sym_csc, sym_csc_to_dense, symmetrize_dense,
+    FaerSpdCholesky, FaerSymbolic, IndefiniteFactor, MultifrontalLdlt, MultifrontalSymbolic,
+    SpdFactor, SymCsc, UnionSymPattern, count_connected_components, dense_sym_solve,
+    equilibrated_eigh, partition_sym_csc, sym_csc_to_dense, symmetrize_dense,
 };
 
 use crate::smp::SparseSmpResult;
@@ -27,8 +28,11 @@ pub struct RbmgResult {
 }
 
 /// Sparse Hager–Higham 1-norm condition number estimate `rcond = 1 / (||A||_1 * ||A^{-1}||_1)`
-/// for symmetric equilibrated `A = K_tilde_eq` using `FaerSpdCholesky`.
-fn hager_higham_rcond(a_eq: &SymCsc<u32>, fac: &FaerSpdCholesky, is_r_dof: &[bool]) -> f64 {
+/// for symmetric equilibrated `A = K_tilde_eq` using any SPD or indefinite solver.
+fn hager_higham_rcond<F>(a_eq: &SymCsc<u32>, mut solve_in_place: F, is_r_dof: &[bool]) -> f64
+where
+    F: FnMut(MatMut<'_, f64>) -> Result<(), NastranError>,
+{
     let n = a_eq.nrows;
     // Compute ||A_eq||_1 on l-set rows/cols
     let mut col_sums = vec![0.0f64; n];
@@ -72,7 +76,7 @@ fn hager_higham_rcond(a_eq: &SymCsc<u32>, fac: &FaerSpdCholesky, is_r_dof: &[boo
 
     for _ in 0..5 {
         let mut y = x.clone();
-        if fac.solve_in_place(y.as_mut()).is_err() {
+        if solve_in_place(y.as_mut()).is_err() {
             return 0.0;
         }
         let mut y_norm1 = 0.0;
@@ -93,7 +97,7 @@ fn hager_higham_rcond(a_eq: &SymCsc<u32>, fac: &FaerSpdCholesky, is_r_dof: &[boo
         est_inv_norm = y_norm1;
 
         let mut z = xi;
-        if fac.solve_in_place(z.as_mut()).is_err() {
+        if solve_in_place(z.as_mut()).is_err() {
             return 0.0;
         }
         let mut max_z = 0.0f64;
@@ -228,9 +232,31 @@ pub fn step7_rigid_body_support(
 
         let sym_taken = symbolic_opt.take().unwrap();
         let stats = sym_taken.stats;
-        let fac = match FaerSpdCholesky::factorize(sym_taken, &k_tilde_eq, par, memory_budget_bytes)
-        {
-            Ok(f) => f,
+        let k_rl = k_rl_sp.to_dense();
+        let mut rhs_full = Mat::<f64>::zeros(na, nr);
+        for (l_loc, &a_i) in l_in_a.iter().enumerate() {
+            let si = s_vec[a_i];
+            for c in 0..nr {
+                rhs_full[(a_i, c)] = -si * k_rl[(c, l_loc)];
+            }
+        }
+
+        match FaerSpdCholesky::factorize(sym_taken, &k_tilde_eq, par, memory_budget_bytes) {
+            Ok(fac) => {
+                // Hager–Higham 1-norm condition check on equilibrated K_ll (<= 1e-11 => singular)
+                let rcond = hager_higham_rcond(&k_tilde_eq, |m| fac.solve_in_place(m), &is_r_dof);
+                if rcond <= 1e-11 {
+                    return Err(NastranError::fatal_module(
+                        "RBMG2",
+                        format!(
+                            "Supported elastic stiffness K_ll is singular (Hager-Higham rcond={rcond:.2e} <= 1e-11) — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions."
+                        ),
+                    ));
+                }
+                fac.solve_in_place(rhs_full.as_mut())?;
+                // Drop numeric Step 7 factor values and hand exact FaerSymbolic back to Step 8!
+                *symbolic_opt = Some(fac.into_symbolic());
+            }
             Err(NastranError::MemoryBudgetExceeded { .. }) => {
                 return Err(NastranError::MemoryBudgetExceeded {
                     module: "RBMG2",
@@ -240,42 +266,30 @@ pub fn step7_rigid_body_support(
                 });
             }
             Err(_) => {
-                // Distinguish singular K_ll (under-determined SUPORT) vs indefinite K_ll
-                let has_neg_diag = (0..na).any(|i| !is_r_dof[i] && k_diag[i] < 0.0);
-                if has_neg_diag {
+                // Indefinite or singular K_ll: factor with certified delayed-pivot MultifrontalLdlt!
+                let mf_sym = MultifrontalSymbolic::analyze(&k_tilde_eq, stats.ordering)?;
+                let mf_fac = MultifrontalLdlt::factorize(&mf_sym, &k_tilde_eq, par, memory_budget_bytes)?;
+                if mf_fac.inertia().is_none() {
                     return Err(NastranError::fatal_module(
-                        "RBMG",
-                        "indefinite K_ll requires IndefiniteFactor (Phase 2).",
+                        "RBMG2",
+                        "Supported elastic stiffness K_ll is singular — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions.",
                     ));
                 }
-                return Err(NastranError::fatal_module(
-                    "RBMG2",
-                    "Supported elastic stiffness K_ll is singular — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions.",
-                ));
-            }
-        };
-
-        // Hager–Higham 1-norm condition check on equilibrated K_ll (<= 1e-11 => singular)
-        let rcond = hager_higham_rcond(&k_tilde_eq, &fac, &is_r_dof);
-        if rcond <= 1e-11 {
-            return Err(NastranError::fatal_module(
-                "RBMG2",
-                format!(
-                    "Supported elastic stiffness K_ll is singular (Hager-Higham rcond={rcond:.2e} <= 1e-11) — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions."
-                ),
-            ));
-        }
-
-        // Solve nr RHS with zero r-entries for DM = -K_ll^{-1} K_lr
-        let k_rl = k_rl_sp.to_dense();
-        let mut rhs_full = Mat::<f64>::zeros(na, nr);
-        for (l_loc, &a_i) in l_in_a.iter().enumerate() {
-            let si = s_vec[a_i];
-            for c in 0..nr {
-                rhs_full[(a_i, c)] = -si * k_rl[(c, l_loc)];
+                let rcond = hager_higham_rcond(&k_tilde_eq, |m| mf_fac.solve_in_place(m), &is_r_dof);
+                if rcond <= 1e-11 {
+                    return Err(NastranError::fatal_module(
+                        "RBMG2",
+                        format!(
+                            "Supported elastic stiffness K_ll is singular (Hager-Higham rcond={rcond:.2e} <= 1e-11) — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions."
+                        ),
+                    ));
+                }
+                mf_fac.solve_in_place(rhs_full.as_mut())?;
+                drop(mf_fac);
+                drop(mf_sym);
+                *symbolic_opt = Some(FaerSymbolic::analyze(&k_tilde_eq, stats.ordering)?);
             }
         }
-        fac.solve_in_place(rhs_full.as_mut())?;
 
         let mut dm_out = Mat::<f64>::zeros(nl, nr);
         for (l_loc, &a_i) in l_in_a.iter().enumerate() {
@@ -284,10 +298,6 @@ pub fn step7_rigid_body_support(
                 dm_out[(l_loc, c)] = si * rhs_full[(a_i, c)];
             }
         }
-
-        // Explicitly drop numeric Step 7 factor values and hand the exact same FaerSymbolic
-        // straight back to Step 8 (zero second symbolic analyze()!).
-        *symbolic_opt = Some(fac.into_symbolic());
         dm_out
     };
 

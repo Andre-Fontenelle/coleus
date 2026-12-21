@@ -27,19 +27,19 @@ use crate::rect_csc::{UnionSymPattern, extract_dense_principal_block};
 use crate::sym_csc::SymCsc;
 
 /// Deterministic splitmix64 PRNG (zero external RNG state drift across platforms).
-struct DetRng {
+pub(crate) struct DetRng {
     state: u64,
 }
 
 impl DetRng {
-    fn new(seed: u64) -> Self {
+    pub(crate) fn new(seed: u64) -> Self {
         Self {
             state: seed.wrapping_add(0x9e37_79b9_7f4a_7c15),
         }
     }
 
     #[inline]
-    fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -49,7 +49,7 @@ impl DetRng {
 
     /// Standard normal draw via Box–Muller.
     #[inline]
-    fn next_normal(&mut self) -> f64 {
+    pub(crate) fn next_normal(&mut self) -> f64 {
         let u1 = (((self.next_u64() >> 11) as f64) + 0.5) / ((1u64 << 53) as f64);
         let u2 = ((self.next_u64() >> 11) as f64) / ((1u64 << 53) as f64);
         (-2.0 * u1.ln()).sqrt() * (std::f64::consts::TAU * u2).cos()
@@ -149,7 +149,7 @@ pub fn analyze_mass_structure(m_aa: &SymCsc<u32>, node_block_id: &[u32]) -> Mass
 }
 
 /// Compute row-max absolute value for every row of a symmetric lower-triangle `SymCsc<u32>`.
-fn sym_row_max(a: &SymCsc<u32>) -> Vec<f64> {
+pub(crate) fn sym_row_max(a: &SymCsc<u32>) -> Vec<f64> {
     let n = a.nrows;
     let mut rmax = vec![0.0f64; n];
     for j in 0..n {
@@ -169,7 +169,7 @@ fn sym_row_max(a: &SymCsc<u32>) -> Vec<f64> {
 
 /// Build diagonal congruence equilibration vector `s_i = 1 / sqrt(d_i)` using exact fallback
 /// `|K_ii| + |sigma| |M_ii| -> row_max(K_sigma) -> 1.0`.
-fn build_equilibration_vec(
+pub(crate) fn build_equilibration_vec(
     k_diag: &[f64],
     m_diag: &[f64],
     k_rmax: &[f64],
@@ -195,7 +195,7 @@ fn build_equilibration_vec(
 /// Evaluate exact equilibrated Rayleigh ratios `(rho_K, rho_M)` using Python's fallback
 /// denominators (`|diag| -> row_max -> 1.0`) to prevent `0/0 = NaN` on zero rows and
 /// diagonal-scaling false positives after `RBE2`/MPC congruence.
-fn eval_mechanism_ratios(
+pub(crate) fn eval_mechanism_ratios(
     k_aa: &SymCsc<u32>,
     m_aa: &SymCsc<u32>,
     k_diag: &[f64],
@@ -241,7 +241,7 @@ fn eval_mechanism_ratios(
     (rho_k, rho_m, xkx, xmx)
 }
 
-fn format_dominant_dofs(x: MatRef<'_, f64>, labels: &[String]) -> String {
+pub(crate) fn format_dominant_dofs(x: MatRef<'_, f64>, labels: &[String]) -> String {
     let n = x.nrows();
     let vmax = (0..n).map(|i| x[(i, 0)].abs()).fold(0.0f64, f64::max);
     if vmax <= 0.0 {
@@ -261,7 +261,7 @@ fn format_dominant_dofs(x: MatRef<'_, f64>, labels: &[String]) -> String {
     dom.join(", ")
 }
 
-enum Stage2Diagnosis {
+pub(crate) enum Stage2Diagnosis {
     MasslessMechanism(String),
     IndefiniteStiffness { min_rayleigh_lam: f64 },
     NoMechanismFound,
@@ -270,7 +270,7 @@ enum Stage2Diagnosis {
 /// Stage 2: Regularized `faer` `ldlt` (`signs = None`, $\delta = \sqrt{\epsilon}$) used strictly
 /// as a preconditioner for small block LOBPCG on the smallest eigenpairs of $S K_\sigma S$.
 #[allow(clippy::too_many_arguments)]
-fn stage2_lobpcg_diagnose(
+pub(crate) fn stage2_lobpcg_diagnose(
     sym: &FaerSymbolic,
     k_aa: &SymCsc<u32>,
     m_aa: &SymCsc<u32>,
@@ -488,7 +488,7 @@ fn orthonormalize_euclidean(v: &mut Mat<f64>) -> usize {
 
 /// Sparse matrix multiply `out_sub = M * v_sub` where `m_indices` is `Some` for `m`-set
 /// storage optimization or `None` for full `na` storage.
-fn apply_mass(m_aa: &SymCsc<u32>, m_indices: Option<&[usize]>, v: MatRef<'_, f64>) -> Mat<f64> {
+pub(crate) fn apply_mass(m_aa: &SymCsc<u32>, m_indices: Option<&[usize]>, v: MatRef<'_, f64>) -> Mat<f64> {
     let k = v.ncols();
     match m_indices {
         None => {
@@ -584,7 +584,7 @@ fn apply_shift_invert(
 
 /// Double-pass DGKS $M$-orthogonalization of `v` against `(q_basis, mq_basis)`,
 /// updating `v` and `mv = M * v` consistently.
-fn dgks_m_orthogonalize(
+pub(crate) fn dgks_m_orthogonalize(
     v: &mut Mat<f64>,
     mv: &mut Mat<f64>,
     q_basis: &[Mat<f64>],
@@ -613,7 +613,7 @@ fn dgks_m_orthogonalize(
 /// Rank-revealing $M$-orthonormalization of `(v, mv)` using column-scaled Gram
 /// eigendecomposition `G = V^T M V` (SVQB), with strict `null(M)` noise rejection
 /// so zero-mass residual vectors are never amplified into `q_active`.
-fn m_orthonormalize_block(
+pub(crate) fn m_orthonormalize_block(
     m_aa: &SymCsc<u32>,
     m_idx_opt: Option<&[usize]>,
     m_scale: f64,
@@ -698,7 +698,7 @@ fn m_orthonormalize_block(
 }
 
 /// Concatenate a slice of column blocks into a single contiguous `Mat<f64>`.
-fn hstack(nrows: usize, blocks: &[Mat<f64>]) -> Mat<f64> {
+pub(crate) fn hstack(nrows: usize, blocks: &[Mat<f64>]) -> Mat<f64> {
     let total_cols: usize = blocks.iter().map(|b| b.ncols()).sum();
     let mut out = Mat::<f64>::zeros(nrows, total_cols);
     let mut off = 0usize;

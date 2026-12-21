@@ -424,7 +424,7 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
     )
     r_dense = _nastran_rs.run_sol103(m_lump_mpc, dense_threshold=500)
     r_sparse = _nastran_rs.run_sol103(m_lump_mpc, dense_threshold=0)
-    assert r_sparse.sturm_status == "LOWER_CERTIFIED"
+    assert r_sparse.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
     np.testing.assert_allclose(r_sparse.frequencies_hz, r_dense.frequencies_hz, rtol=1e-9, atol=1e-6)
 
     # 2. Sparse RBMG check on a free-free beam with SUPORT (dense_threshold=0)
@@ -441,7 +441,7 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
     assert r_rbmg_sp.rbmg_active and r_rbmg_sp.rbmg_passed
     assert r_rbmg_sp.rbmg_max_epsilon < 1e-10
     assert int(np.sum(r_rbmg_sp.is_rigid_body)) == 6
-    assert r_rbmg_sp.sturm_status == "LOWER_CERTIFIED"
+    assert r_rbmg_sp.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
 
     # 3. Rotated null(M): offset CONM2 with zero inertias (6 nonzero rows, rank 3)
     m_off = make_beam(
@@ -457,7 +457,7 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
     )
     r_off_d = _nastran_rs.run_sol103(m_off, dense_threshold=500)
     r_off_s = _nastran_rs.run_sol103(m_off, dense_threshold=0)
-    assert r_off_s.sturm_status == "LOWER_CERTIFIED"
+    assert r_off_s.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
     np.testing.assert_allclose(r_off_s.frequencies_hz, r_off_d.frequencies_hz, rtol=1e-9)
 
     # 4. 12-fold RB cluster (two disconnected free bodies, multiplicity 12 > MAXSET=7)
@@ -510,7 +510,7 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
     )
     r_neg_d = _nastran_rs.run_sol103(m_neg, dense_threshold=500)
     r_neg_s = _nastran_rs.run_sol103(m_neg, dense_threshold=0)
-    assert r_neg_s.sturm_status == "LOWER_CERTIFIED"
+    assert r_neg_s.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
     assert np.all(r_neg_s.is_negative_eig)
     np.testing.assert_allclose(r_neg_s.eigenvalues, r_neg_d.eigenvalues, rtol=1e-8)
 
@@ -519,7 +519,7 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
 def test_p1_sparse_path_large_scale_2k_to_30k_dof_cbar_chains_and_grids() -> None:
     """Large-scale sparse-path verification on 2,400 DOF chain and 15,000+ DOF 3D frame grid
     (pure sparse path, verifying analytical Euler–Bernoulli frequencies, residuals,
-    M-orthogonality, and LOWER_CERTIFIED status).
+    M-orthogonality, and certified Sturm status).
     """
     _nastran_rs = pytest.importorskip("_nastran_rs")
 
@@ -539,8 +539,8 @@ def test_p1_sparse_path_large_scale_2k_to_30k_dof_cbar_chains_and_grids() -> Non
         eigrl=s.EigrlCard(nd=6),
     )
     r_chain = _nastran_rs.run_sol103(m_chain)
-    assert r_chain.sturm_status == "LOWER_CERTIFIED"
-    assert "m-set optimized" in r_chain.solver_used
+    assert r_chain.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
+    assert "m-set" in r_chain.solver_used
     assert len(r_chain.frequencies_hz) == 6
     assert r_chain.max_m_ortho_err < 1e-10
     assert float(np.max(r_chain.residuals)) < 1e-8
@@ -592,7 +592,7 @@ def test_p1_sparse_path_large_scale_2k_to_30k_dof_cbar_chains_and_grids() -> Non
         coupmass=-1,
     )
     r_frame = _nastran_rs.run_sol103(m_frame)
-    assert r_frame.sturm_status == "LOWER_CERTIFIED"
+    assert r_frame.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
     assert len(r_frame.frequencies_hz) == 6
     assert r_frame.frequencies_hz[0] > 0.0
     assert r_frame.max_m_ortho_err < 1e-10

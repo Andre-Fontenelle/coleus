@@ -237,3 +237,43 @@ impl Model {
         self.grids.len() * 6 + self.spoint_ids.len()
     }
 }
+
+/// One resolved SOL 103 `SUBCASE` (produced by `nastran-bdf` or programmatic callers).
+#[derive(Clone, Debug)]
+pub struct SubcaseSpec {
+    pub id: u32,
+    pub label: String,
+    /// Active MPC set ID (`None` if no MPC).
+    pub mpc_sid: Option<u32>,
+    /// Active SPC set ID (`None` if no SPC).
+    pub spc_sid: Option<u32>,
+    /// Active EIGRL method ID (`None` if default).
+    pub method_sid: Option<u32>,
+    /// Active SUPORT1 set ID (`None` if only global `SUPORT` applies).
+    pub suport1_sid: Option<u32>,
+    /// Resolved SPC constraints for this subcase (after `SPCADD` expansion).
+    pub spcs: Vec<(u32, Vec<u8>)>,
+    /// Resolved MPC equations for this subcase (after `MPCADD` expansion).
+    pub mpcs: Vec<MpcEquation>,
+    /// Resolved SUPORT DOFs for this subcase.
+    pub suports: Vec<(u32, Vec<u8>)>,
+    /// Resolved EIGRL card for this subcase.
+    pub eigrl: EigrlCard,
+    /// Resolved `PARAM` values for this subcase (Case Control subcase > Case Control global > Bulk Data).
+    pub params: ModelParams,
+    /// Active output requests (`DISP`, `SPCFORCES`, `ELFORCE`, `MEFFMASS`).
+    pub output_requests: Vec<String>,
+}
+
+/// Complete multi-`SUBCASE` SOL 103 deck request decoupled from `nastran-bdf`.
+#[derive(Clone, Debug)]
+pub struct DeckRequest {
+    pub title: String,
+    pub sol: u32,
+    /// Base structural mesh (grids, SPOINTs, coords, materials, properties, elements, OMITs).
+    pub base_model: Model,
+    /// Ordered list of subcases (at least 1; a deck with no explicit `SUBCASE` produces a single default subcase `id = 1`).
+    pub subcases: Vec<SubcaseSpec>,
+    /// Non-fatal parser warnings to forward into results.
+    pub parse_warnings: Vec<String>,
+}

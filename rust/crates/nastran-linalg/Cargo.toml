@@ -16,4 +16,5 @@ nastran-core.workspace = true
 faer.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
+libloading.workspace = true
 metis-sys = { workspace = true, optional = true }

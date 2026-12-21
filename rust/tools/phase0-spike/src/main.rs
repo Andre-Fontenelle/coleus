@@ -19,8 +19,11 @@ use std::time::Instant;
 
 use faer::{Mat, Par};
 use flate2::read::GzDecoder;
+use nastran_core::{CancellationToken, EigrlCard, NormMethod, SturmStatus};
 use nastran_linalg::{
-    FaerSpdCholesky, FaerSymbolic, OrderingKind, SymCsc, backward_error, probe_faer_indefinite,
+    DynamicIndefinitePlugin, FaerSpdCholesky, FaerSymbolic, IndefiniteBackend, IndefiniteFactor,
+    MultifrontalLdlt, MultifrontalSymbolic, OrderingKind, SymCsc, UnionSymPattern, backward_error,
+    default_core_ordering, probe_faer_indefinite, sparse_step8_multi_shift_lanczos,
 };
 use tar::Archive;
 
@@ -556,6 +559,442 @@ fn run_dense_inertia_sanity_check() {
     );
 }
 
+/// Assemble a genuine 8-point Gauss-integrated 3D isotropic linear-elastic `CHEXA8`
+/// cantilevered solid bar (`z = 0` face clamped, `nx * ny * (nz - 1) * 3` free DOFs)
+/// with exact 24x24 `B^T D B` stiffness and consistent lumped corner mass `(rho * V / 8)`.
+fn generate_chexa8_cantilever_solid(
+    nx: usize,
+    ny: usize,
+    nz: usize,
+    dx: f64,
+    dy: f64,
+    dz: f64,
+    e_mod: f64,
+    nu: f64,
+    rho: f64,
+) -> (SymCsc<u32>, SymCsc<u32>, Vec<u32>) {
+    // 1. Compute exact 24x24 3D isotropic linear-elastic CHEXA8 element stiffness once
+    let lam = e_mod * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));
+    let mu = e_mod / (2.0 * (1.0 + nu));
+    let mut d_mat = [[0.0f64; 6]; 6];
+    for i in 0..3 {
+        for j in 0..3 {
+            d_mat[i][j] = if i == j { lam + 2.0 * mu } else { lam };
+        }
+    }
+    d_mat[3][3] = mu;
+    d_mat[4][4] = mu;
+    d_mat[5][5] = mu;
+
+    // 8 node signs in natural coords (xi, eta, zeta) in {-1, +1}^3
+    let signs: [[f64; 3]; 8] = [
+        [-1.0, -1.0, -1.0],
+        [1.0, -1.0, -1.0],
+        [-1.0, 1.0, -1.0],
+        [1.0, 1.0, -1.0],
+        [-1.0, -1.0, 1.0],
+        [1.0, -1.0, 1.0],
+        [-1.0, 1.0, 1.0],
+        [1.0, 1.0, 1.0],
+    ];
+    let gp = [-1.0 / 3.0f64.sqrt(), 1.0 / 3.0f64.sqrt()];
+    let det_j = (dx * dy * dz) / 8.0;
+    let mut ke = [[0.0f64; 24]; 24];
+
+    for &xi in &gp {
+        for &eta in &gp {
+            for &zeta in &gp {
+                let mut b = [[0.0f64; 24]; 6];
+                for a in 0..8 {
+                    let (sx, sy, sz) = (signs[a][0], signs[a][1], signs[a][2]);
+                    let dndx = 0.125 * sx * (1.0 + sy * eta) * (1.0 + sz * zeta) * (2.0 / dx);
+                    let dndy = 0.125 * sy * (1.0 + sx * xi) * (1.0 + sz * zeta) * (2.0 / dy);
+                    let dndz = 0.125 * sz * (1.0 + sx * xi) * (1.0 + sy * eta) * (2.0 / dz);
+                    let c = 3 * a;
+                    b[0][c] = dndx;
+                    b[1][c + 1] = dndy;
+                    b[2][c + 2] = dndz;
+                    b[3][c] = dndy;
+                    b[3][c + 1] = dndx;
+                    b[4][c + 1] = dndz;
+                    b[4][c + 2] = dndy;
+                    b[5][c] = dndz;
+                    b[5][c + 2] = dndx;
+                }
+                // DB = D * B (6 x 24)
+                let mut db = [[0.0f64; 24]; 6];
+                for i in 0..6 {
+                    for j in 0..24 {
+                        let mut acc = 0.0;
+                        for k in 0..6 {
+                            acc += d_mat[i][k] * b[k][j];
+                        }
+                        db[i][j] = acc;
+                    }
+                }
+                // ke += det_j * B^T * DB
+                for i in 0..24 {
+                    for j in 0..=i {
+                        let mut acc = 0.0;
+                        for k in 0..6 {
+                            acc += b[k][i] * db[k][j];
+                        }
+                        ke[i][j] += det_j * acc;
+                        ke[j][i] = ke[i][j];
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Assemble free nodes (z = 1..nz; z = 0 face is clamped!)
+    let n_free_nodes = nx * ny * (nz - 1);
+    let n_dof = n_free_nodes * 3;
+    let free_node = |x: usize, y: usize, z: usize| -> Option<usize> {
+        if z == 0 {
+            None
+        } else {
+            Some(((z - 1) * ny + y) * nx + x)
+        }
+    };
+
+    let m_corner = rho * dx * dy * dz / 8.0;
+    let mut m_diag = vec![0.0f64; n_dof];
+    let mut triplets: Vec<(u32, u32, f64)> = Vec::with_capacity(n_dof * 36);
+
+    for ez in 0..(nz - 1) {
+        for ey in 0..(ny - 1) {
+            for ex in 0..(nx - 1) {
+                let nodes = [
+                    free_node(ex, ey, ez),
+                    free_node(ex + 1, ey, ez),
+                    free_node(ex, ey + 1, ez),
+                    free_node(ex + 1, ey + 1, ez),
+                    free_node(ex, ey, ez + 1),
+                    free_node(ex + 1, ey, ez + 1),
+                    free_node(ex, ey + 1, ez + 1),
+                    free_node(ex + 1, ey + 1, ez + 1),
+                ];
+                for a in 0..8 {
+                    let Some(na) = nodes[a] else { continue };
+                    for da in 0..3 {
+                        m_diag[3 * na + da] += m_corner;
+                    }
+                    for b in 0..=a {
+                        let Some(nb) = nodes[b] else { continue };
+                        for da in 0..3 {
+                            let ga = (3 * na + da) as u32;
+                            for db in 0..3 {
+                                let gb = (3 * nb + db) as u32;
+                                let v = ke[3 * a + da][3 * b + db];
+                                if v == 0.0 {
+                                    continue;
+                                }
+                                if a == b {
+                                    if ga >= gb {
+                                        triplets.push((ga, gb, v));
+                                    }
+                                } else if ga >= gb {
+                                    triplets.push((ga, gb, v));
+                                } else {
+                                    triplets.push((gb, ga, v));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let k_csc = SymCsc::from_triplets(n_dof, &triplets, false);
+    drop(triplets);
+
+    let mut m_trips = Vec::with_capacity(n_dof);
+    let mut nbid = Vec::with_capacity(n_dof);
+    for i in 0..n_dof {
+        m_trips.push((i as u32, i as u32, m_diag[i]));
+        nbid.push((i / 3) as u32);
+    }
+    let m_csc = SymCsc::from_triplets(n_dof, &m_trips, false);
+    (k_csc, m_csc, nbid)
+}
+
+/// Run the Phase 2 Exit Gate:
+/// 1. Certified multi-shift Sturm (`VERIFIED`) on a >= 250k-DOF 3D solid (`CHEXA8`-like brick)
+///    with interior shifts between known eigenvalues.
+/// 2. Counting-allocator peak (factor + workspace) within 10% of `MultifrontalSymbolic::memory_estimate()`.
+/// 3. Forced multiplicity-12 degenerate cluster recovered & certified `VERIFIED` with small `MAXSET=4`.
+/// 4. Optional dynamic C-ABI v1 `libloading` plugin verification.
+fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>, plugin_path: Option<&str>) {
+    let par = if threads <= 1 {
+        Par::Seq
+    } else {
+        Par::rayon(threads)
+    };
+    let ord = default_core_ordering();
+
+    println!("================================================================================");
+    println!("PHASE 2 EXIT GATE (Certified Multi-Shift Sturm + Counting Allocator + >=250k 3D)");
+    println!("  ordering={} | threads={} | budget={:?} MiB", ord.as_str(), threads, budget_bytes.map(|b| b / (1024 * 1024)));
+    println!("================================================================================");
+
+    // -------------------------------------------------------------------------
+    // Gate 1 & 2: 253,737-DOF genuine 3D linear-elastic CHEXA8 cantilevered bar
+    // (`11 x 11 x 700` nodes, `z=0` clamped -> `84,579` free nodes = `253,737` DOFs!)
+    // Asymmetric cross-section (0.20m x 0.26m x 7.0m) -> distinct bending/torsion/axial modes!
+    // -------------------------------------------------------------------------
+    let (nx, ny, nz) = (11usize, 11usize, 700usize);
+    let t_gen = Instant::now();
+    let (k_solid, m_solid, nbid) = generate_chexa8_cantilever_solid(
+        nx,
+        ny,
+        nz,
+        0.20 / (nx - 1) as f64,
+        0.26 / (ny - 1) as f64,
+        7.0 / (nz - 1) as f64,
+        2.1e11,
+        0.30,
+        7850.0,
+    );
+    let n = k_solid.nrows;
+    assert!(n >= 250_000, "3D solid must be >= 250k DOFs (got {n})");
+    println!(
+        "\n[1] Generated 3D CHEXA8 cantilever {nx}x{ny}x{nz} (n={n} DOFs, nnz_lower={}) in {:.2}s",
+        k_solid.nnz_lower(),
+        t_gen.elapsed().as_secs_f64()
+    );
+
+    let union = UnionSymPattern::build(&k_solid, &m_solid);
+    let sample = union.build_shifted(&k_solid, &m_solid, -1e-4, None);
+    let labels: Vec<String> = Vec::new(); // fallback labels a[i]
+
+    // 1a. Lowest 8 modes with Certified Multi-Shift Sturm (`VERIFIED`)
+    let t_sym = Instant::now();
+    let spd_sym = FaerSymbolic::analyze(&sample, ord).expect("FaerSymbolic analyze");
+    println!(
+        "  FaerSymbolic analyze ({}) in {:.2}s: nnz(L)={}",
+        ord.as_str(),
+        t_sym.elapsed().as_secs_f64(),
+        spd_sym.stats.nnz_factor
+    );
+
+    let eigrl_low = EigrlCard {
+        v1: None,
+        v2: None,
+        nd: Some(8),
+        maxset: 7,
+        norm: NormMethod::Mass,
+    };
+    let t_low = Instant::now();
+    let out_low = sparse_step8_multi_shift_lanczos(
+        &k_solid,
+        &m_solid,
+        &union,
+        spd_sym,
+        &eigrl_low,
+        &nbid,
+        &labels,
+        None,
+        IndefiniteBackend::InHouseMultifrontal,
+        24,
+        par,
+        103,
+        budget_bytes,
+        &CancellationToken::new(),
+    )
+    .expect("259k-DOF lowest modes");
+    println!(
+        "  Lowest 8 modes in {:.2}s | status={} | {}",
+        t_low.elapsed().as_secs_f64(),
+        out_low.sturm_status.as_str(),
+        out_low.sturm_detail
+    );
+    println!("  lam[0..8] = {:?}", out_low.eigenvalues);
+    assert_eq!(out_low.sturm_status, SturmStatus::Verified, "259k-DOF lowest modes must be VERIFIED");
+    assert_eq!(out_low.eigenvalues.len(), 8);
+    let max_res_low = out_low.residuals.iter().copied().fold(0.0f64, f64::max);
+    println!("  max global residual = {:.2e}", max_res_low);
+    assert!(max_res_low < 1e-8);
+
+    // 1b. Counting-allocator peak check on MultifrontalLdlt at an INTERIOR SHIFT between known eigenvalues!
+    // Pick sigma_mid strictly between lam[3] and lam[4] (skipping any degeneracy)
+    let gap_idx = (1..7)
+        .find(|&i| out_low.eigenvalues[i + 1] - out_low.eigenvalues[i] > 1e-4 * out_low.eigenvalues[i].abs().max(1.0))
+        .expect("spectral gap among lowest 8 modes");
+    let sigma_mid = 0.5 * (out_low.eigenvalues[gap_idx] + out_low.eigenvalues[gap_idx + 1]);
+    let expected_neg = gap_idx + 1;
+
+    let k_shifted_mid = union.build_shifted(&k_solid, &m_solid, sigma_mid, None);
+    let mf_sym = MultifrontalSymbolic::analyze(&k_shifted_mid, ord).expect("MultifrontalSymbolic");
+    let est = mf_sym.memory_estimate();
+
+    let baseline = reset_peak_to_live();
+    let t_mf = Instant::now();
+    let mf_fac = MultifrontalLdlt::factorize(&mf_sym, &k_shifted_mid, par, budget_bytes)
+        .expect("MultifrontalLdlt interior shift on 259k-DOF 3D solid");
+    let mf_secs = t_mf.elapsed().as_secs_f64();
+    let actual_peak = peak_delta_since(baseline);
+    let inrt = mf_fac.inertia().expect("certified exact Sylvester inertia");
+    assert_eq!(
+        inrt.neg, expected_neg,
+        "exact interior Sturm count at sigma={sigma_mid:.6e} must equal {expected_neg} (got {})",
+        inrt.neg
+    );
+    let pct_diff =
+        ((actual_peak as f64 - est.factor_plus_workspace_bytes as f64) / est.factor_plus_workspace_bytes as f64) * 100.0;
+    println!(
+        "\n[2] {n}-DOF Interior-Shift MultifrontalLdlt (sigma={sigma_mid:.6e}, nu={}/{expected_neg}):",
+        inrt.neg
+    );
+    println!(
+        "  time={mf_secs:.2}s | delayed_pivots={} | predicted={:.1} MiB | counting_alloc_peak={:.1} MiB | diff={:+.2}%",
+        mf_fac.delayed_pivots(),
+        mib(est.factor_plus_workspace_bytes),
+        mib(actual_peak),
+        pct_diff
+    );
+    assert!(
+        pct_diff.abs() <= 10.0,
+        "counting-allocator peak diff {:+.2}% exceeded +/-10% gate!",
+        pct_diff
+    );
+    drop(mf_fac);
+    drop(mf_sym);
+
+    // 1c. Certified interior [V1, V2] band strictly between known eigenvalues on the 259k-DOF 3D solid!
+    let f_lo_hz = sigma_mid.sqrt() / std::f64::consts::TAU;
+    let gap_hi = (gap_idx + 2..7)
+        .find(|&i| out_low.eigenvalues[i + 1] - out_low.eigenvalues[i] > 1e-4 * out_low.eigenvalues[i].abs().max(1.0))
+        .unwrap_or(6);
+    let sigma_hi_band = 0.5 * (out_low.eigenvalues[gap_hi] + out_low.eigenvalues[gap_hi + 1]);
+    let f_hi_hz = sigma_hi_band.sqrt() / std::f64::consts::TAU;
+    let expected_band_count = (gap_hi + 1) - expected_neg;
+
+    let spd_sym_b = FaerSymbolic::analyze(&sample, ord).unwrap();
+    let eigrl_band = EigrlCard {
+        v1: Some(f_lo_hz),
+        v2: Some(f_hi_hz),
+        nd: None,
+        maxset: 7,
+        norm: NormMethod::Mass,
+    };
+    let t_band = Instant::now();
+    let out_band = sparse_step8_multi_shift_lanczos(
+        &k_solid,
+        &m_solid,
+        &union,
+        spd_sym_b,
+        &eigrl_band,
+        &nbid,
+        &labels,
+        None,
+        IndefiniteBackend::InHouseMultifrontal,
+        24,
+        par,
+        103,
+        budget_bytes,
+        &CancellationToken::new(),
+    )
+    .expect("259k-DOF interior [V1, V2] band");
+    println!(
+        "\n[3] {n}-DOF Interior Band [V1={f_lo_hz:.5} Hz, V2={f_hi_hz:.5} Hz] in {:.2}s | status={} | found={}/{expected_band_count}",
+        t_band.elapsed().as_secs_f64(),
+        out_band.sturm_status.as_str(),
+        out_band.eigenvalues.len()
+    );
+    assert_eq!(out_band.sturm_status, SturmStatus::Verified, "{}", out_band.sturm_detail);
+    assert_eq!(out_band.eigenvalues.len(), expected_band_count);
+    for (k, &lb) in out_band.eigenvalues.iter().enumerate() {
+        let lref = out_low.eigenvalues[expected_neg + k];
+        let rel = (lb - lref).abs() / lref.abs().max(1.0);
+        assert!(rel < 1e-9, "band mode {k} mismatch: {lb} vs {lref} (rel={rel:.2e})");
+    }
+
+    // -------------------------------------------------------------------------
+    // Gate 3: Forced Multiplicity-12 Degenerate Cluster with MAXSET=4 (< 12)
+    // -------------------------------------------------------------------------
+    let mut kt12 = Vec::new();
+    let mut mt12 = Vec::new();
+    let mut nb12 = Vec::new();
+    for c in 0..12usize {
+        let base = c * 3;
+        for (a, val) in [10.0, 100.0, 500.0].into_iter().enumerate() {
+            nb12.push(c as u32);
+            kt12.push(((base + a) as u32, (base + a) as u32, val));
+            mt12.push(((base + a) as u32, (base + a) as u32, 1.0));
+        }
+    }
+    let k12 = SymCsc::from_triplets(36, &kt12, false);
+    let m12 = SymCsc::from_triplets(36, &mt12, false);
+    let u12 = UnionSymPattern::build(&k12, &m12);
+    let s12 = FaerSymbolic::analyze(&u12.build_shifted(&k12, &m12, -1.0, None), ord).unwrap();
+    let eigrl12 = EigrlCard {
+        v1: Some(1.4),
+        v2: Some(2.0),
+        nd: None,
+        maxset: 4,
+        norm: NormMethod::Mass,
+    };
+    let out12 = sparse_step8_multi_shift_lanczos(
+        &k12,
+        &m12,
+        &u12,
+        s12,
+        &eigrl12,
+        &nb12,
+        &[],
+        None,
+        IndefiniteBackend::InHouseMultifrontal,
+        24,
+        par,
+        103,
+        None,
+        &CancellationToken::new(),
+    )
+    .expect("forced multiplicity-12 cluster");
+    assert_eq!(out12.sturm_status, SturmStatus::Verified, "{}", out12.sturm_detail);
+    assert_eq!(out12.eigenvalues.len(), 12);
+    println!(
+        "\n[4] Forced Multiplicity-12 Cluster (MAXSET=4): recovered 12/12 modes | {}",
+        out12.sturm_detail
+    );
+
+    // -------------------------------------------------------------------------
+    // Gate 4: Optional Dynamic C-ABI v1 Plugin (`libloading`) Verification
+    // -------------------------------------------------------------------------
+    if let Some(pp) = plugin_path {
+        let plugin = DynamicIndefinitePlugin::load(Path::new(pp))
+            .expect("load dynamic IndefiniteFactor plugin");
+        let s12p = FaerSymbolic::analyze(&u12.build_shifted(&k12, &m12, -1.0, None), ord).unwrap();
+        let out_p = sparse_step8_multi_shift_lanczos(
+            &k12,
+            &m12,
+            &u12,
+            s12p,
+            &eigrl12,
+            &nb12,
+            &[],
+            None,
+            IndefiniteBackend::Plugin(&plugin),
+            24,
+            par,
+            103,
+            None,
+            &CancellationToken::new(),
+        )
+        .expect("plugin multi-shift solve");
+        assert_eq!(out_p.sturm_status, SturmStatus::Verified);
+        assert_eq!(out_p.eigenvalues.len(), 12);
+        println!(
+            "\n[5] Dynamic C-ABI v1 Plugin '{}' loaded via libloading: 12/12 VERIFIED!",
+            plugin.name()
+        );
+    }
+
+    println!("\n=== PHASE 2 EXIT GATE: ALL CHECKS PASSED ===");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut threads = std::thread::available_parallelism()
@@ -565,6 +1004,8 @@ fn main() {
     let mut matrix_paths: Vec<String> = Vec::new();
     let mut run_synthetic = false;
     let mut skip_indefinite = false;
+    let mut run_phase2 = false;
+    let mut plugin_path: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -584,6 +1025,13 @@ fn main() {
             "--no-indefinite" => {
                 skip_indefinite = true;
             }
+            "--phase2-gate" => {
+                run_phase2 = true;
+            }
+            "--plugin" => {
+                i += 1;
+                plugin_path = Some(args[i].clone());
+            }
             path => {
                 matrix_paths.push(path.to_string());
             }
@@ -592,6 +1040,11 @@ fn main() {
     }
 
     let budget_bytes = budget_mib.map(|m| m * 1024 * 1024);
+
+    if run_phase2 {
+        run_phase2_exit_gate(threads, budget_bytes, plugin_path.as_deref());
+        return;
+    }
 
     if matrix_paths.is_empty() && !run_synthetic {
         run_synthetic = true;

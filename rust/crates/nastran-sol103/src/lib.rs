@@ -9,19 +9,19 @@ pub mod ofp;
 pub mod rbmg;
 pub mod smp;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::TAU;
 
 use faer::{Mat, Par};
 use nastran_core::{
-    CancellationToken, DiagnosticRecorder, Model, NastranError, NormMethod, SolveConfig,
-    SturmStatus, build_geometry_and_uset,
+    CancellationToken, DeckRequest, DiagnosticRecorder, Model, NastranError, NormMethod,
+    ResolvedGeometry, SolveConfig, SturmStatus, SubcaseSpec, USetTable, build_geometry_and_uset,
 };
 use nastran_elements::{eval_cbar_global, eval_cbar_local_forces, eval_conm2_global};
 use nastran_linalg::{
-    ElemEval, FaerSpdCholesky, FaerSymbolic, OrderingKind, SpdFactor, SymCsc, UnionSymPattern,
-    assemble_batched_ema, default_core_ordering, dense_step8_solve, sparse_mce_eliminate,
-    sparse_step8_lanczos, symmetrize_dense,
+    Csc, DynamicIndefinitePlugin, ElemEval, FaerSpdCholesky, FaerSymbolic, IndefiniteBackend,
+    OrderingKind, SpdFactor, SymCsc, UnionSymPattern, assemble_batched_ema, default_core_ordering,
+    dense_step8_solve, sparse_mce_eliminate, sparse_step8_multi_shift_lanczos, symmetrize_dense,
 };
 use rayon::prelude::*;
 
@@ -30,6 +30,18 @@ pub use gpwg::GpwgResult;
 pub use ofp::format_f06_output;
 pub use rbmg::RbmgResult;
 pub use smp::SparseSmpResult;
+
+/// Result of one solved `SUBCASE` inside [`run_sol103_deck`].
+#[derive(Clone, Debug)]
+pub struct SubcaseResult {
+    pub subcase_id: u32,
+    pub label: String,
+    pub result: Sol103Result,
+    /// True if this subcase reused `K_nn`/`M_nn` from its `(MPC, COUPMASS, WTMASS)` group.
+    pub ema_reused: bool,
+    /// True if `GRDPNT` was shifted via the exact $\Psi$ transform without retaining `M_gg`.
+    pub psi_transformed_grdpnt: bool,
+}
 
 /// Shared result contract mirrored by Python's `Sol103ResultView` protocol.
 #[derive(Clone, Debug)]
@@ -180,20 +192,173 @@ pub fn run_sol103(
     pool.install(|| run_sol103_inner(model, config, token, par))
 }
 
-fn run_sol103_inner(
-    model: &Model,
+/// Execute a multi-`SUBCASE` SOL 103 [`DeckRequest`], grouping subcases by distinct
+/// `(MPC, COUPMASS, WTMASS)` to rerun batched `EMA` only once per MPC group, dropping
+/// `K_gg`/`M_gg` immediately after `MCE2`, and applying the exact $\Psi$-transformation
+/// whenever `PARAM,GRDPNT` changes across subcases without retaining `M_gg`.
+pub fn run_sol103_deck(
+    deck: &DeckRequest,
+    config: &SolveConfig,
+    token: &CancellationToken,
+) -> Result<Vec<SubcaseResult>, NastranError> {
+    if token.is_cancelled() {
+        return Err(NastranError::Cancelled);
+    }
+    if deck.subcases.is_empty() {
+        return Err(NastranError::fatal_2101(
+            "EXEC",
+            "Deck contains 0 subcases to solve.",
+        ));
+    }
+
+    let n_threads = config.num_threads.unwrap_or_else(|| {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+    });
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(n_threads.max(1))
+        .build()
+        .map_err(|e| NastranError::fatal_2101("EXEC", format!("rayon pool init failed: {e}")))?;
+
+    let par = if n_threads <= 1 {
+        Par::Seq
+    } else {
+        Par::rayon(n_threads)
+    };
+
+    pool.install(|| run_sol103_deck_inner(deck, config, token, par))
+}
+
+fn materialize_subcase(deck: &DeckRequest, sc: &SubcaseSpec) -> Model {
+    let mut m = deck.base_model.clone();
+    m.title = if sc.label.is_empty() {
+        deck.title.clone()
+    } else {
+        format!("{} - {}", deck.title, sc.label)
+    };
+    m.spcs.extend(sc.spcs.iter().cloned());
+    m.mpcs = sc.mpcs.clone();
+    m.suports.extend(sc.suports.iter().cloned());
+    m.eigrl = sc.eigrl;
+    m.params = sc.params;
+    m.output_requests = sc.output_requests.clone();
+    m
+}
+
+fn run_sol103_deck_inner(
+    deck: &DeckRequest,
     config: &SolveConfig,
     token: &CancellationToken,
     par: Par,
-) -> Result<Sol103Result, NastranError> {
+) -> Result<Vec<SubcaseResult>, NastranError> {
+    let mut groups: BTreeMap<(Option<u32>, bool, u64), Vec<usize>> = BTreeMap::new();
+    for (idx, sc) in deck.subcases.iter().enumerate() {
+        let key = (sc.mpc_sid, sc.params.coupmass > 0, sc.params.wtmass.to_bits());
+        groups.entry(key).or_default().push(idx);
+    }
+
+    let mut out_slots: Vec<Option<SubcaseResult>> = vec![None; deck.subcases.len()];
+
+    for (_group_key, mut sc_indices) in groups {
+        if token.is_cancelled() {
+            return Err(NastranError::Cancelled);
+        }
+        sc_indices.sort_by_key(|&i| {
+            let sc = &deck.subcases[i];
+            (sc.spc_sid, sc.method_sid, sc.id)
+        });
+
+        let first_idx = sc_indices[0];
+        let first_model = materialize_subcase(deck, &deck.subcases[first_idx]);
+        let group_state = assemble_steps1_to_4(&first_model, config, token)?;
+        let base_grdpnt = first_model.params.grdpnt;
+
+        let n_in_group = sc_indices.len();
+        let mut k_nn_opt = Some(group_state.k_nn);
+        let mut m_nn_opt = Some(group_state.m_nn);
+
+        for (pos, &sc_idx) in sc_indices.iter().enumerate() {
+            let sc = &deck.subcases[sc_idx];
+            let sc_model = materialize_subcase(deck, sc);
+            let is_last = pos + 1 == n_in_group;
+            let k_nn = if is_last {
+                k_nn_opt.take().unwrap()
+            } else {
+                k_nn_opt.as_ref().unwrap().clone()
+            };
+            let m_nn = if is_last {
+                m_nn_opt.take().unwrap()
+            } else {
+                m_nn_opt.as_ref().unwrap().clone()
+            };
+
+            let (geom_sc, uset_sc) =
+                build_geometry_and_uset(&sc_model, config.strict_coord_singularity)?;
+
+            let (gpwg_sc, psi_used) = if sc.params.grdpnt != base_grdpnt {
+                (
+                    group_state
+                        .gpwg
+                        .shift_reference_point(sc.params.grdpnt, &geom_sc)?,
+                    true,
+                )
+            } else {
+                (group_state.gpwg.clone(), false)
+            };
+
+            let mut base_warnings = deck.parse_warnings.clone();
+            base_warnings.extend(geom_sc.warnings.iter().cloned());
+            base_warnings.extend(group_state.mce_warnings.iter().cloned());
+
+            let res = solve_steps5_to_12(
+                &sc_model,
+                &geom_sc,
+                &uset_sc,
+                gpwg_sc,
+                k_nn,
+                m_nn,
+                &group_state.g_m,
+                base_warnings,
+                config,
+                token,
+                par,
+            )?;
+
+            out_slots[sc_idx] = Some(SubcaseResult {
+                subcase_id: sc.id,
+                label: sc.label.clone(),
+                result: res,
+                ema_reused: pos > 0,
+                psi_transformed_grdpnt: psi_used,
+            });
+        }
+    }
+
+    Ok(out_slots.into_iter().map(|o| o.unwrap()).collect())
+}
+
+struct MpcGroupState {
+    geom: ResolvedGeometry,
+    uset: USetTable,
+    gpwg: GpwgResult,
+    k_nn: SymCsc<u32>,
+    m_nn: SymCsc<u32>,
+    g_m: Csc,
+    mce_warnings: Vec<String>,
+}
+
+fn assemble_steps1_to_4(
+    model: &Model,
+    config: &SolveConfig,
+    token: &CancellationToken,
+) -> Result<MpcGroupState, NastranError> {
     let mut recorder = DiagnosticRecorder::for_mode(config.mode);
-    let mut warnings: Vec<String> = Vec::new();
 
     // =========================================================================
     // STEP 1: Input Processing, Geometry (GP1) & DOF Set Classification (GP4)
     // =========================================================================
     let (geom, uset) = build_geometry_and_uset(model, config.strict_coord_singularity)?;
-    warnings.extend(geom.warnings.iter().cloned());
     recorder.record_note(1, format!("USET built: ng={}, m={}", uset.ng, uset.m_set.len()));
     if token.is_cancelled() {
         return Err(NastranError::Cancelled);
@@ -323,16 +488,63 @@ fn run_sol103_inner(
     // STEP 4: Multi-Point Constraint Elimination (MCE1, MCE2) — drops K_gg, M_gg
     // =========================================================================
     let mce = sparse_mce_eliminate(&model.mpcs, &uset, k_gg, m_gg)?;
-    warnings.extend(mce.warnings.iter().cloned());
-    let g_m = mce.g_m;
     if token.is_cancelled() {
         return Err(NastranError::Cancelled);
     }
 
+    Ok(MpcGroupState {
+        geom,
+        uset,
+        gpwg,
+        k_nn: mce.k_nn,
+        m_nn: mce.m_nn,
+        g_m: mce.g_m,
+        mce_warnings: mce.warnings,
+    })
+}
+
+fn run_sol103_inner(
+    model: &Model,
+    config: &SolveConfig,
+    token: &CancellationToken,
+    par: Par,
+) -> Result<Sol103Result, NastranError> {
+    let st = assemble_steps1_to_4(model, config, token)?;
+    let mut warnings = st.geom.warnings.clone();
+    warnings.extend(st.mce_warnings);
+    solve_steps5_to_12(
+        model,
+        &st.geom,
+        &st.uset,
+        st.gpwg,
+        st.k_nn,
+        st.m_nn,
+        &st.g_m,
+        warnings,
+        config,
+        token,
+        par,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_steps5_to_12(
+    model: &Model,
+    geom: &ResolvedGeometry,
+    uset: &USetTable,
+    gpwg: GpwgResult,
+    k_nn: SymCsc<u32>,
+    m_nn: SymCsc<u32>,
+    g_m: &Csc,
+    mut warnings: Vec<String>,
+    config: &SolveConfig,
+    token: &CancellationToken,
+    par: Par,
+) -> Result<Sol103Result, NastranError> {
     // =========================================================================
     // STEP 5: GPSP / AUTOSPC & SCE1 — drops K_nn, M_nn; keeps tiny K_sf, M_sf
     // =========================================================================
-    let mut sce = gpsp_sce::step5_gpsp_and_sce1(model, &uset, mce.k_nn, mce.m_nn)?;
+    let mut sce = gpsp_sce::step5_gpsp_and_sce1(model, uset, k_nn, m_nn)?;
     warnings.extend(sce.warnings.iter().cloned());
     if token.is_cancelled() {
         return Err(NastranError::Cancelled);
@@ -341,7 +553,7 @@ fn run_sol103_inner(
     // =========================================================================
     // STEP 6: Guyan Static Condensation (SMP1, SMP2) — drops K_ff, M_ff
     // =========================================================================
-    let smp = smp::step6_guyan_reduction(&uset, &mut sce, config)?;
+    let smp = smp::step6_guyan_reduction(uset, &mut sce, config)?;
     let na = smp.a_global.len();
     if token.is_cancelled() {
         return Err(NastranError::Cancelled);
@@ -365,7 +577,7 @@ fn run_sol103_inner(
     // STEP 7: Rigid-Body Support Check (RBMG1–RBMG4) — drops K_tilde before Step 8
     // =========================================================================
     let rbmg = rbmg::step7_rigid_body_support(
-        &uset,
+        uset,
         &smp,
         config.dense_threshold,
         union_opt.as_ref(),
@@ -398,7 +610,15 @@ fn run_sol103_inner(
                 if is_sp { id | 0x8000_0000 } else { id }
             })
             .collect();
-        sparse_step8_lanczos(
+        let loaded_plugin = match config.indefinite_plugin_path.as_deref() {
+            Some(path) => Some(DynamicIndefinitePlugin::load(std::path::Path::new(path))?),
+            None => None,
+        };
+        let indef_backend = match loaded_plugin.as_ref() {
+            Some(p) => IndefiniteBackend::Plugin(p),
+            None => IndefiniteBackend::InHouseMultifrontal,
+        };
+        sparse_step8_multi_shift_lanczos(
             &smp.k_aa,
             &smp.m_aa,
             union_opt.as_ref().unwrap(),
@@ -407,6 +627,8 @@ fn run_sol103_inner(
             &node_block_id,
             &a_dof_labels,
             Some(d_a.as_ref()),
+            indef_backend,
+            config.max_sturm_probes,
             par,
             config.seed,
             config.memory_budget_bytes,
@@ -619,7 +841,7 @@ fn run_sol103_inner(
                 for k in 0..12 {
                     u_e[k] = phi_g[(dofs[k], m)];
                 }
-                let f_loc = eval_cbar_local_forces(bar, prop, mat, &geom, &u_e)?;
+                let f_loc = eval_cbar_local_forces(bar, prop, mat, geom, &u_e)?;
                 forces_col_major[m * 12..(m + 1) * 12].copy_from_slice(&f_loc);
             }
             Ok((bar.eid, forces_col_major))
@@ -873,8 +1095,8 @@ mod tests {
             ..Default::default()
         };
         let r_sparse = run_sol103(&m, &cfg_sparse, &CancellationToken::new()).unwrap();
-        assert_eq!(r_sparse.sturm_status, SturmStatus::LowerCertified);
-        assert!(r_sparse.solver_used.contains("m-set optimized"));
+        assert_eq!(r_sparse.sturm_status, SturmStatus::Verified);
+        assert!(r_sparse.solver_used.contains("m-set"));
         for i in 0..8 {
             let rel = (r_sparse.frequencies_hz[i] - r_dense.frequencies_hz[i]).abs()
                 / r_dense.frequencies_hz[i];

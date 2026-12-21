@@ -1,0 +1,920 @@
+//! Flat shell elements: `CQUAD4` (MITC4) and `CTRIA3` (MITC3), both with Hughes–Brezzi
+//! drilling stiffness, `PSHELL` / `PCOMP` sections, `ZOFFS` offsets and fiber/ply
+//! stress recovery.
+//!
+//! # Kinematics & conventions
+//! Element-local DOFs per node are `[u, v, w, theta_x, theta_y, theta_z]`. Through-thickness
+//! displacement is `u(z) = u + z*beta_x`, `v(z) = v + z*beta_y` with `beta_x = theta_y`,
+//! `beta_y = -theta_x`, where `z` is measured from the **reference plane** (the plane of the
+//! grid points). Membrane strains `eps` live on the reference plane, curvatures are
+//! `kappa = [beta_x,x, beta_y,y, beta_x,y + beta_y,x]`.
+//!
+//! # Offset order (warping vs. `ZOFFS`)
+//! 1. Warping: a non-planar `CQUAD4` is projected onto its mean plane; each grid is joined to
+//!    its projected node by a rigid link `w_i = -h_i n` (exact rigid-body invariance).
+//! 2. `ZOFFS`: the mid-surface lies at `z0 = ZOFFS` along `+n` from the (projected) reference
+//!    plane; section matrices are transported to the reference plane:
+//!    `B' = B + z0 A`, `D' = D + 2 z0 B + z0^2 A` (with `z0` the mid-surface position; the
+//!    implementation plan writes the same transform with `z0` measured from mid-surface to
+//!    reference plane, i.e. opposite sign).
+//!
+//! # Mass policy
+//! Lumped (`COUPMASS <= 0`): translational mass `(rho t + NSM) * int N_i dA` per grid, no
+//! rotary inertia, offsets ignored. Consistent (`COUPMASS > 0`): `int N_i N_j` with the
+//! through-thickness moments `mu0, mu1, mu2` about the reference plane, so `ZOFFS` and
+//! unsymmetric laminates couple translations and rotations exactly.
+//!
+//! # Transverse shear
+//! `PSHELL` with blank `MID3` (and `PCOMP` with any ply lacking `G1Z`/`G2Z`) is rigid in
+//! transverse shear (Kirchhoff limit), realized as a penalty `1e3 * 12 * D_max / A_e`.
+
+use nastran_core::{
+    CQuad4, CTria3, GIdx, Model, NastranError, PComp, PShell, ResolvedGeometry, ShellOrient,
+    USetTable,
+};
+
+use crate::line::ElemMatrices;
+use crate::util::{
+    DMat, M3, NodeBlock, build_transform, cross3, dot3, grid_info, norm3, q_iso, scale3, sub3,
+    triangle_rule,
+};
+
+type Q3 = [[f64; 3]; 3];
+type G2 = [[f64; 2]; 2];
+
+/// Lyly–Stenberg stabilization coefficient for `CTRIA3` transverse shear.
+pub const MITC3_STENBERG_ALPHA: f64 = 0.1;
+
+#[derive(Copy, Clone, Debug)]
+struct ShellMat {
+    q: Q3,
+    /// `[[G1z, 0], [0, G2z]]` in material axes, `None` = rigid in shear.
+    gs: Option<G2>,
+    rho: f64,
+}
+
+fn shell_mat(model: &Model, mid: u32, pid: u32) -> Result<ShellMat, NastranError> {
+    if let Some(m) = model.materials.get(&mid) {
+        let g = m.shear_modulus()?;
+        return Ok(ShellMat { q: q_iso(m.e, m.nu), gs: Some([[g, 0.0], [0.0, g]]), rho: m.rho });
+    }
+    if let Some(m) = model.mat8s.get(&mid) {
+        if m.e1 <= 0.0 || m.e2 <= 0.0 {
+            return Err(NastranError::fatal_2101("EMG", format!("MAT8 {mid}: E1, E2 must be > 0.")));
+        }
+        let nu21 = m.nu12 * m.e2 / m.e1;
+        let den = 1.0 - m.nu12 * nu21;
+        if den <= 0.0 {
+            return Err(NastranError::fatal_2101("EMG", format!("MAT8 {mid}: 1 - nu12*nu21 must be > 0.")));
+        }
+        let q = [
+            [m.e1 / den, m.nu12 * m.e2 / den, 0.0],
+            [m.nu12 * m.e2 / den, m.e2 / den, 0.0],
+            [0.0, 0.0, m.g12],
+        ];
+        let gs = match (m.g1z, m.g2z) {
+            (Some(a), Some(b)) if a > 0.0 && b > 0.0 => Some([[a, 0.0], [0.0, b]]),
+            _ => None,
+        };
+        return Ok(ShellMat { q, gs, rho: m.rho });
+    }
+    Err(NastranError::fatal_2101(
+        "EMG",
+        format!("Shell property {pid} references undefined material {mid} (MAT1/MAT8)."),
+    ))
+}
+
+/// Rotate a plane-stress `Q` from material axes (axis 1 at angle `th` from element x) to element axes.
+fn rotate_q(q: &Q3, th: f64) -> Q3 {
+    let (c, s) = (th.cos(), th.sin());
+    // eps_mat = T eps_elem (engineering shear)
+    let t = [
+        [c * c, s * s, c * s],
+        [s * s, c * c, -c * s],
+        [-2.0 * c * s, 2.0 * c * s, c * c - s * s],
+    ];
+    let mut out = [[0.0; 3]; 3];
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut v = 0.0;
+            for a in 0..3 {
+                for b in 0..3 {
+                    v += t[a][i] * q[a][b] * t[b][j];
+                }
+            }
+            out[i][j] = v;
+        }
+    }
+    out
+}
+
+fn rotate_g(g: &G2, th: f64) -> G2 {
+    let (c, s) = (th.cos(), th.sin());
+    let r = [[c, s], [-s, c]];
+    let mut out = [[0.0; 2]; 2];
+    for i in 0..2 {
+        for j in 0..2 {
+            let mut v = 0.0;
+            for a in 0..2 {
+                for b in 0..2 {
+                    v += r[a][i] * g[a][b] * r[b][j];
+                }
+            }
+            out[i][j] = v;
+        }
+    }
+    out
+}
+
+fn add_scaled_q(dst: &mut Q3, src: &Q3, s: f64) {
+    for i in 0..3 {
+        for j in 0..3 {
+            dst[i][j] += s * src[i][j];
+        }
+    }
+}
+
+/// Stress-recovery layer: membrane material (element axes) at fiber `z` (from reference plane),
+/// optionally rotated into ply axes by `ply_angle`.
+#[derive(Copy, Clone, Debug)]
+struct RecoveryPoint {
+    z: f64,
+    q_elem: Q3,
+    ply_angle: Option<f64>,
+}
+
+/// Shell section about the reference (grid) plane, in element axes.
+#[derive(Clone, Debug)]
+struct ShellSection {
+    a: Q3,
+    b: Q3,
+    d: Q3,
+    /// Finite transverse-shear stiffness, or `None` (rigid).
+    ds: Option<G2>,
+    has_bending: bool,
+    t: f64,
+    /// Mass moments about the reference plane (per unit area).
+    mu0: f64,
+    mu1: f64,
+    mu2: f64,
+    recovery: Vec<RecoveryPoint>,
+}
+
+fn pshell_section(model: &Model, p: &PShell, th_mat: f64, zoffs: f64) -> Result<ShellSection, NastranError> {
+    if p.mid4.is_some() {
+        return Err(NastranError::NotImplemented(
+            "PSHELL MID4 membrane-bending coupling material (use ZOFFS or PCOMP)",
+        ));
+    }
+    let t = p.t;
+    if !(t > 0.0) {
+        return Err(NastranError::fatal_2101("EMG", format!("PSHELL {}: T must be > 0.", p.pid)));
+    }
+    let mut a = [[0.0; 3]; 3];
+    let mut d = [[0.0; 3]; 3];
+    let mut rho = 0.0;
+    let mut q1e = [[0.0; 3]; 3];
+    if let Some(m1) = p.mid1 {
+        let sm = shell_mat(model, m1, p.pid)?;
+        q1e = rotate_q(&sm.q, th_mat);
+        add_scaled_q(&mut a, &q1e, t);
+        rho = sm.rho;
+    }
+    let mut ds = None;
+    let mut has_bending = false;
+    if let Some(m2) = p.mid2 {
+        let sm = shell_mat(model, m2, p.pid)?;
+        add_scaled_q(&mut d, &rotate_q(&sm.q, th_mat), p.bend_ratio * t * t * t / 12.0);
+        has_bending = true;
+        if p.mid1.is_none() {
+            rho = sm.rho;
+        }
+        if let Some(m3) = p.mid3 {
+            let s3 = shell_mat(model, m3, p.pid)?;
+            ds = s3.gs.map(|g| {
+                let gr = rotate_g(&g, th_mat);
+                [[p.ts_t * t * gr[0][0], p.ts_t * t * gr[0][1]], [p.ts_t * t * gr[1][0], p.ts_t * t * gr[1][1]]]
+            });
+        }
+    }
+    let z0 = zoffs;
+    let mut sec = ShellSection {
+        a,
+        b: [[0.0; 3]; 3],
+        d,
+        ds,
+        has_bending,
+        t,
+        mu0: rho * t + p.nsm,
+        mu1: 0.0,
+        mu2: rho * t * t * t / 12.0,
+        recovery: Vec::new(),
+    };
+    apply_offset(&mut sec, z0);
+    let z1 = p.z1.unwrap_or(-0.5 * t);
+    let z2 = p.z2.unwrap_or(0.5 * t);
+    if p.mid1.is_some() {
+        sec.recovery.push(RecoveryPoint { z: z0 + z1, q_elem: q1e, ply_angle: None });
+        sec.recovery.push(RecoveryPoint { z: z0 + z2, q_elem: q1e, ply_angle: None });
+    }
+    Ok(sec)
+}
+
+/// Transport section & mass moments from the mid-surface (at `z0`) to the reference plane.
+fn apply_offset(sec: &mut ShellSection, z0: f64) {
+    if z0 == 0.0 {
+        return;
+    }
+    let (a, b, d) = (sec.a, sec.b, sec.d);
+    for i in 0..3 {
+        for j in 0..3 {
+            sec.b[i][j] = b[i][j] + z0 * a[i][j];
+            sec.d[i][j] = d[i][j] + 2.0 * z0 * b[i][j] + z0 * z0 * a[i][j];
+        }
+    }
+    let (m0, m1, m2) = (sec.mu0, sec.mu1, sec.mu2);
+    sec.mu1 = m1 + z0 * m0;
+    sec.mu2 = m2 + 2.0 * z0 * m1 + z0 * z0 * m0;
+}
+
+fn pcomp_section(model: &Model, p: &PComp, th_mat: f64, zoffs: f64) -> Result<ShellSection, NastranError> {
+    if p.plies.is_empty() {
+        return Err(NastranError::fatal_2101("EMG", format!("PCOMP {} has no plies.", p.pid)));
+    }
+    let t: f64 = p.plies.iter().map(|ply| ply.t).sum();
+    if !(t > 0.0) {
+        return Err(NastranError::fatal_2101("EMG", format!("PCOMP {}: total thickness must be > 0.", p.pid)));
+    }
+    let mut z = p.z0.unwrap_or(-0.5 * t);
+    let mut sec = ShellSection {
+        a: [[0.0; 3]; 3],
+        b: [[0.0; 3]; 3],
+        d: [[0.0; 3]; 3],
+        ds: None,
+        has_bending: true,
+        t,
+        mu0: 0.0,
+        mu1: 0.0,
+        mu2: 0.0,
+        recovery: Vec::new(),
+    };
+    let mut ds_sum = [[0.0; 2]; 2];
+    let mut shear_ok = true;
+    for ply in &p.plies {
+        if !(ply.t > 0.0) {
+            return Err(NastranError::fatal_2101("EMG", format!("PCOMP {}: ply thickness must be > 0.", p.pid)));
+        }
+        let sm = shell_mat(model, ply.mid, p.pid)?;
+        let th = th_mat + ply.theta_deg.to_radians();
+        let qb = rotate_q(&sm.q, th);
+        let (zb, zt) = (z, z + ply.t);
+        add_scaled_q(&mut sec.a, &qb, zt - zb);
+        add_scaled_q(&mut sec.b, &qb, 0.5 * (zt * zt - zb * zb));
+        add_scaled_q(&mut sec.d, &qb, (zt * zt * zt - zb * zb * zb) / 3.0);
+        match sm.gs {
+            Some(g) => {
+                let gr = rotate_g(&g, th);
+                for i in 0..2 {
+                    for j in 0..2 {
+                        ds_sum[i][j] += gr[i][j] * ply.t;
+                    }
+                }
+            }
+            None => shear_ok = false,
+        }
+        sec.mu0 += sm.rho * (zt - zb);
+        sec.mu1 += sm.rho * 0.5 * (zt * zt - zb * zb);
+        sec.mu2 += sm.rho * (zt * zt * zt - zb * zb * zb) / 3.0;
+        sec.recovery.push(RecoveryPoint { z: zoffs + 0.5 * (zb + zt), q_elem: qb, ply_angle: Some(th) });
+        z = zt;
+    }
+    if shear_ok {
+        sec.ds = Some([[5.0 / 6.0 * ds_sum[0][0], 5.0 / 6.0 * ds_sum[0][1]], [5.0 / 6.0 * ds_sum[1][0], 5.0 / 6.0 * ds_sum[1][1]]]);
+    }
+    sec.mu0 += p.nsm;
+    apply_offset(&mut sec, zoffs);
+    Ok(sec)
+}
+
+fn section_for(model: &Model, pid: u32, eid: u32, th_mat: f64, zoffs: f64) -> Result<ShellSection, NastranError> {
+    if let Some(p) = model.pshells.get(&pid) {
+        return pshell_section(model, p, th_mat, zoffs);
+    }
+    if let Some(p) = model.pcomps.get(&pid) {
+        return pcomp_section(model, p, th_mat, zoffs);
+    }
+    Err(NastranError::fatal_2101(
+        "EMG",
+        format!("Shell element {eid} references undefined PSHELL/PCOMP {pid}."),
+    ))
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+struct ShellGeom {
+    r: M3,
+    /// Flat local nodal coordinates.
+    xy: Vec<[f64; 2]>,
+    /// Out-of-plane warp heights (grid above projected node).
+    h: Vec<f64>,
+    normal: [f64; 3],
+    t_cd: Vec<M3>,
+    dofs: Vec<GIdx>,
+    th_mat: f64,
+}
+
+fn shell_geometry(
+    card: &str,
+    eid: u32,
+    grids: &[u32],
+    orient: ShellOrient,
+    geom: &ResolvedGeometry,
+    uset: &USetTable,
+) -> Result<ShellGeom, NastranError> {
+    let nn = grids.len();
+    let mut x = Vec::with_capacity(nn);
+    let mut t_cd = Vec::with_capacity(nn);
+    let mut dofs = Vec::with_capacity(6 * nn);
+    for (a, &g) in grids.iter().enumerate() {
+        if grids[..a].contains(&g) {
+            return Err(NastranError::fatal_2101("EMG", format!("{card} {eid} repeats GRID {g}.")));
+        }
+        let (_, xb, t) = grid_info(geom, g, card, eid)?;
+        x.push(xb);
+        t_cd.push(t);
+        for c in 1u8..=6 {
+            dofs.push(uset.resolve_dof(g, c, "EMG")?);
+        }
+    }
+    let mut xc = [0.0; 3];
+    for p in &x {
+        for k in 0..3 {
+            xc[k] += p[k] / nn as f64;
+        }
+    }
+    let (ex, n) = if nn == 4 {
+        let d1 = sub3(x[2], x[0]);
+        let d2 = sub3(x[3], x[1]);
+        let n = cross3(d1, d2);
+        let (l1, l2, ln) = (norm3(d1), norm3(d2), norm3(n));
+        if ln <= 1e-12 * l1 * l2 || l1 == 0.0 || l2 == 0.0 {
+            return Err(NastranError::fatal_2101("EMG", format!("{card} {eid} is degenerate (zero area).")));
+        }
+        let ex = sub3(scale3(d1, 1.0 / l1), scale3(d2, 1.0 / l2));
+        (scale3(ex, 1.0 / norm3(ex)), scale3(n, 1.0 / ln))
+    } else {
+        let e1 = sub3(x[1], x[0]);
+        let e2 = sub3(x[2], x[0]);
+        let n = cross3(e1, e2);
+        let ln = norm3(n);
+        if ln <= 1e-12 * norm3(e1) * norm3(e2) || ln == 0.0 {
+            return Err(NastranError::fatal_2101("EMG", format!("{card} {eid} is degenerate (zero area).")));
+        }
+        (scale3(e1, 1.0 / norm3(e1)), scale3(n, 1.0 / ln))
+    };
+    let ey = cross3(n, ex);
+    let r = [ex, ey, n];
+    let mut xy = Vec::with_capacity(nn);
+    let mut h = Vec::with_capacity(nn);
+    for p in &x {
+        let d = sub3(*p, xc);
+        xy.push([dot3(d, ex), dot3(d, ey)]);
+        h.push(dot3(d, n));
+    }
+    let th_mat = match orient {
+        ShellOrient::Theta(deg) => (xy[1][1] - xy[0][1]).atan2(xy[1][0] - xy[0][0]) + deg.to_radians(),
+        ShellOrient::Mcid(cid) => {
+            let (t, _) = geom.coord_table.displacement_frame(eid, cid, xc, false)?;
+            let e1 = [t[0][0], t[1][0], t[2][0]];
+            let (lx, ly) = (dot3(e1, ex), dot3(e1, ey));
+            if lx.hypot(ly) <= 1e-8 {
+                return Err(NastranError::fatal_2101(
+                    "EMG",
+                    format!("{card} {eid}: MCID {cid} x-axis is normal to the element."),
+                ));
+            }
+            ly.atan2(lx)
+        }
+    };
+    Ok(ShellGeom { r, xy, h, normal: n, t_cd, dofs, th_mat })
+}
+
+fn shell_transform(sg: &ShellGeom) -> DMat {
+    let blocks: Vec<NodeBlock> = (0..sg.xy.len())
+        .map(|i| NodeBlock::Grid6 { r: sg.r, w: scale3(sg.normal, -sg.h[i]), t_cd: sg.t_cd[i] })
+        .collect();
+    build_transform(&blocks)
+}
+
+// ---------------------------------------------------------------------------
+// Strain-displacement rows (local 6-DOF/node layout)
+// ---------------------------------------------------------------------------
+
+struct PointB {
+    bm: DMat,
+    bb: DMat,
+    drill: Vec<f64>,
+}
+
+fn membrane_bending_rows(n: &[f64], dnx: &[f64], dny: &[f64]) -> PointB {
+    let nn = n.len();
+    let nd = 6 * nn;
+    let mut bm = DMat::zeros(3, nd);
+    let mut bb = DMat::zeros(3, nd);
+    let mut drill = vec![0.0; nd];
+    for i in 0..nn {
+        let o = 6 * i;
+        bm.set(0, o, dnx[i]);
+        bm.set(1, o + 1, dny[i]);
+        bm.set(2, o, dny[i]);
+        bm.set(2, o + 1, dnx[i]);
+        bb.set(0, o + 4, dnx[i]);
+        bb.set(1, o + 3, -dny[i]);
+        bb.set(2, o + 4, dny[i]);
+        bb.set(2, o + 3, -dnx[i]);
+        drill[o + 5] = n[i];
+        drill[o + 1] = -0.5 * dnx[i];
+        drill[o] = 0.5 * dny[i];
+    }
+    PointB { bm, bb, drill }
+}
+
+/// Covariant transverse shear row `e_a = dw/da + beta . dx/da` at a point.
+fn covariant_shear_row(n: &[f64], dna: &[f64], xa: f64, ya: f64) -> Vec<f64> {
+    let nn = n.len();
+    let mut row = vec![0.0; 6 * nn];
+    for i in 0..nn {
+        let o = 6 * i;
+        row[o + 2] = dna[i];
+        row[o + 4] = n[i] * xa;
+        row[o + 3] = -n[i] * ya;
+    }
+    row
+}
+
+fn section_matrix(sec: &ShellSection) -> DMat {
+    let mut c = DMat::zeros(6, 6);
+    for i in 0..3 {
+        for j in 0..3 {
+            c.set(i, j, sec.a[i][j]);
+            c.set(i, 3 + j, sec.b[i][j]);
+            c.set(3 + i, j, sec.b[j][i]);
+            c.set(3 + i, 3 + j, sec.d[i][j]);
+        }
+    }
+    c
+}
+
+fn shear_matrix(sec: &ShellSection, area: f64, stenberg_h2: Option<f64>) -> DMat {
+    let mut ds = DMat::zeros(2, 2);
+    if !sec.has_bending {
+        return ds;
+    }
+    match sec.ds {
+        Some(g) => {
+            let f = match stenberg_h2 {
+                Some(h2) => sec.t * sec.t / (sec.t * sec.t + MITC3_STENBERG_ALPHA * h2),
+                None => 1.0,
+            };
+            for i in 0..2 {
+                for j in 0..2 {
+                    ds.set(i, j, f * g[i][j]);
+                }
+            }
+        }
+        None => {
+            let dmax = sec.d[0][0].max(sec.d[1][1]).max(1e-300);
+            let pen = 1e3 * 12.0 * dmax / area.max(1e-300);
+            ds.set(0, 0, pen);
+            ds.set(1, 1, pen);
+        }
+    }
+    ds
+}
+
+fn drilling_gamma(sec: &ShellSection, k6rot: f64) -> f64 {
+    (k6rot / 100.0) * 1e-3 * sec.a[2][2].max(0.0)
+}
+
+fn add_consistent_mass(m: &mut DMat, n: &[f64], w: f64, sec: &ShellSection) {
+    let nn = n.len();
+    for i in 0..nn {
+        for j in 0..nn {
+            let nij = n[i] * n[j] * w;
+            let (oi, oj) = (6 * i, 6 * j);
+            m.add(oi, oj, sec.mu0 * nij);
+            m.add(oi + 1, oj + 1, sec.mu0 * nij);
+            m.add(oi + 2, oj + 2, sec.mu0 * nij);
+            // u <-> beta_x = theta_y ; v <-> beta_y = -theta_x
+            m.add(oi, oj + 4, sec.mu1 * nij);
+            m.add(oi + 4, oj, sec.mu1 * nij);
+            m.add(oi + 1, oj + 3, -sec.mu1 * nij);
+            m.add(oi + 3, oj + 1, -sec.mu1 * nij);
+            m.add(oi + 3, oj + 3, sec.mu2 * nij);
+            m.add(oi + 4, oj + 4, sec.mu2 * nij);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// CQUAD4 (MITC4)
+// ---------------------------------------------------------------------------
+
+const XI4: [f64; 4] = [-1.0, 1.0, 1.0, -1.0];
+const ETA4: [f64; 4] = [-1.0, -1.0, 1.0, 1.0];
+
+fn q4_shape(xi: f64, eta: f64) -> ([f64; 4], [f64; 4], [f64; 4]) {
+    let mut n = [0.0; 4];
+    let mut dxi = [0.0; 4];
+    let mut deta = [0.0; 4];
+    for i in 0..4 {
+        n[i] = 0.25 * (1.0 + xi * XI4[i]) * (1.0 + eta * ETA4[i]);
+        dxi[i] = 0.25 * XI4[i] * (1.0 + eta * ETA4[i]);
+        deta[i] = 0.25 * ETA4[i] * (1.0 + xi * XI4[i]);
+    }
+    (n, dxi, deta)
+}
+
+fn q4_jac(xy: &[[f64; 2]], dxi: &[f64; 4], deta: &[f64; 4]) -> [[f64; 2]; 2] {
+    let mut j = [[0.0; 2]; 2];
+    for i in 0..4 {
+        j[0][0] += dxi[i] * xy[i][0];
+        j[0][1] += dxi[i] * xy[i][1];
+        j[1][0] += deta[i] * xy[i][0];
+        j[1][1] += deta[i] * xy[i][1];
+    }
+    j
+}
+
+fn inv2(j: &[[f64; 2]; 2]) -> ([[f64; 2]; 2], f64) {
+    let d = j[0][0] * j[1][1] - j[0][1] * j[1][0];
+    ([[j[1][1] / d, -j[0][1] / d], [-j[1][0] / d, j[0][0] / d]], d)
+}
+
+/// Strain rows at `(xi, eta)` for MITC4: `(bm, bb, bs (2 x 24), drill, detJ)`.
+fn q4_rows(xy: &[[f64; 2]], xi: f64, eta: f64) -> (PointB, DMat, f64) {
+    let (n, dxi, deta) = q4_shape(xi, eta);
+    let j = q4_jac(xy, &dxi, &deta);
+    let (ji, det) = inv2(&j);
+    let mut dnx = [0.0; 4];
+    let mut dny = [0.0; 4];
+    for i in 0..4 {
+        dnx[i] = ji[0][0] * dxi[i] + ji[0][1] * deta[i];
+        dny[i] = ji[1][0] * dxi[i] + ji[1][1] * deta[i];
+    }
+    let pb = membrane_bending_rows(&n, &dnx, &dny);
+    // MITC4 tying: e_xi at A(0,+1), C(0,-1); e_eta at B(+1,0), D(-1,0)
+    let tie_xi = |e: f64| {
+        let (nn, dx, de) = q4_shape(0.0, e);
+        let jj = q4_jac(xy, &dx, &de);
+        covariant_shear_row(&nn, &dx, jj[0][0], jj[0][1])
+    };
+    let tie_eta = |x: f64| {
+        let (nn, dx, de) = q4_shape(x, 0.0);
+        let jj = q4_jac(xy, &dx, &de);
+        covariant_shear_row(&nn, &de, jj[1][0], jj[1][1])
+    };
+    let (ea, ec) = (tie_xi(1.0), tie_xi(-1.0));
+    let (eb, ed) = (tie_eta(1.0), tie_eta(-1.0));
+    let mut bs = DMat::zeros(2, 24);
+    for k in 0..24 {
+        let exi = 0.5 * (1.0 + eta) * ea[k] + 0.5 * (1.0 - eta) * ec[k];
+        let eeta = 0.5 * (1.0 + xi) * eb[k] + 0.5 * (1.0 - xi) * ed[k];
+        bs.set(0, k, ji[0][0] * exi + ji[0][1] * eeta);
+        bs.set(1, k, ji[1][0] * exi + ji[1][1] * eeta);
+    }
+    (pb, bs, det)
+}
+
+struct ShellLocal {
+    sg: ShellGeom,
+    sec: ShellSection,
+    k: DMat,
+    m: DMat,
+}
+
+fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, coupmass: i32) -> Result<ShellLocal, NastranError> {
+    let sg = shell_geometry("CQUAD4", el.eid, &el.g, el.orient, geom, uset)?;
+    let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs)?;
+    let c6 = section_matrix(&sec);
+    let gp = crate::util::gauss_legendre(2);
+    // element area for shear penalty
+    let mut area = 0.0;
+    for a in 0..2 {
+        for b in 0..2 {
+            let (_, dxi, deta) = q4_shape(gp.0[a], gp.0[b]);
+            let det = inv2(&q4_jac(&sg.xy, &dxi, &deta)).1;
+            if !(det > 0.0) {
+                return Err(NastranError::fatal_2101(
+                    "EMG",
+                    format!("CQUAD4 {} has a non-positive Jacobian (check grid ordering / convexity).", el.eid),
+                ));
+            }
+            area += det * gp.1[a] * gp.1[b];
+        }
+    }
+    let ds = shear_matrix(&sec, area, None);
+    let gam = drilling_gamma(&sec, model.params.k6rot);
+    let mut k = DMat::zeros(24, 24);
+    let mut m = DMat::zeros(24, 24);
+    let mut lump = [0.0f64; 4];
+    for a in 0..2 {
+        for b in 0..2 {
+            let (xi, eta) = (gp.0[a], gp.0[b]);
+            let w = gp.1[a] * gp.1[b];
+            let (pb, bs, det) = q4_rows(&sg.xy, xi, eta);
+            let dv = w * det;
+            let mut bmb = DMat::zeros(6, 24);
+            bmb.data[..72].copy_from_slice(&pb.bm.data);
+            bmb.data[72..].copy_from_slice(&pb.bb.data);
+            k.add_btdb(&bmb, &c6, dv);
+            k.add_btdb(&bs, &ds, dv);
+            if gam > 0.0 {
+                for i in 0..24 {
+                    if pb.drill[i] == 0.0 {
+                        continue;
+                    }
+                    for j in 0..24 {
+                        k.add(i, j, gam * dv * pb.drill[i] * pb.drill[j]);
+                    }
+                }
+            }
+            let (n, _, _) = q4_shape(xi, eta);
+            if coupmass > 0 {
+                add_consistent_mass(&mut m, &n, dv, &sec);
+            } else {
+                for i in 0..4 {
+                    lump[i] += n[i] * dv;
+                }
+            }
+        }
+    }
+    if coupmass <= 0 {
+        for i in 0..4 {
+            for d in 0..3 {
+                m.set(6 * i + d, 6 * i + d, sec.mu0 * lump[i]);
+            }
+        }
+    }
+    k.symmetrize();
+    Ok(ShellLocal { sg, sec, k, m })
+}
+
+pub fn cquad4_matrices(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTable) -> Result<ElemMatrices, NastranError> {
+    let sl = quad_local(el, model, geom, uset, model.params.coupmass)?;
+    let t = shell_transform(&sl.sg);
+    Ok(ElemMatrices { k: Some(sl.k.congruence(&t)), m: Some(sl.m.congruence(&t)), dofs: sl.sg.dofs })
+}
+
+// ---------------------------------------------------------------------------
+// CTRIA3 (MITC3)
+// ---------------------------------------------------------------------------
+
+fn t3_rows(xy: &[[f64; 2]], r: f64, s: f64) -> (PointB, DMat, f64) {
+    let n = [1.0 - r - s, r, s];
+    let dr = [-1.0, 1.0, 0.0];
+    let ds = [-1.0, 0.0, 1.0];
+    let (xr, yr) = (xy[1][0] - xy[0][0], xy[1][1] - xy[0][1]);
+    let (xs, ys) = (xy[2][0] - xy[0][0], xy[2][1] - xy[0][1]);
+    let (ji, det) = inv2(&[[xr, yr], [xs, ys]]);
+    let mut dnx = [0.0; 3];
+    let mut dny = [0.0; 3];
+    for i in 0..3 {
+        dnx[i] = ji[0][0] * dr[i] + ji[0][1] * ds[i];
+        dny[i] = ji[1][0] * dr[i] + ji[1][1] * ds[i];
+    }
+    let pb = membrane_bending_rows(&n, &dnx, &dny);
+    let er = |rr: f64, ss: f64| covariant_shear_row(&[1.0 - rr - ss, rr, ss], &dr, xr, yr);
+    let es = |rr: f64, ss: f64| covariant_shear_row(&[1.0 - rr - ss, rr, ss], &ds, xs, ys);
+    let er1 = er(0.5, 0.0);
+    let es2 = es(0.0, 0.5);
+    let er3 = er(0.5, 0.5);
+    let es3 = es(0.5, 0.5);
+    let mut bs = DMat::zeros(2, 18);
+    for k in 0..18 {
+        let c = (er3[k] - er1[k]) - (es3[k] - es2[k]);
+        let ert = er1[k] + c * s;
+        let est = es2[k] - c * r;
+        bs.set(0, k, ji[0][0] * ert + ji[0][1] * est);
+        bs.set(1, k, ji[1][0] * ert + ji[1][1] * est);
+    }
+    (pb, bs, det)
+}
+
+fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, coupmass: i32) -> Result<ShellLocal, NastranError> {
+    let sg = shell_geometry("CTRIA3", el.eid, &el.g, el.orient, geom, uset)?;
+    let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs)?;
+    let c6 = section_matrix(&sec);
+    let xy = &sg.xy;
+    let area2 = (xy[1][0] - xy[0][0]) * (xy[2][1] - xy[0][1]) - (xy[2][0] - xy[0][0]) * (xy[1][1] - xy[0][1]);
+    if !(area2 > 0.0) {
+        return Err(NastranError::fatal_2101("EMG", format!("CTRIA3 {} has zero area.", el.eid)));
+    }
+    let mut h2 = 0.0f64;
+    for (a, b) in [(0, 1), (1, 2), (2, 0)] {
+        h2 = h2.max((xy[b][0] - xy[a][0]).powi(2) + (xy[b][1] - xy[a][1]).powi(2));
+    }
+    let ds = shear_matrix(&sec, 0.5 * area2, Some(h2));
+    let gam = drilling_gamma(&sec, model.params.k6rot);
+    let mut k = DMat::zeros(18, 18);
+    let mut m = DMat::zeros(18, 18);
+    for (r, s, w) in triangle_rule(2) {
+        let (pb, bs, det) = t3_rows(xy, r, s);
+        let dv = w * det;
+        let mut bmb = DMat::zeros(6, 18);
+        bmb.data[..54].copy_from_slice(&pb.bm.data);
+        bmb.data[54..].copy_from_slice(&pb.bb.data);
+        k.add_btdb(&bmb, &c6, dv);
+        k.add_btdb(&bs, &ds, dv);
+        if gam > 0.0 {
+            for i in 0..18 {
+                if pb.drill[i] == 0.0 {
+                    continue;
+                }
+                for j in 0..18 {
+                    k.add(i, j, gam * dv * pb.drill[i] * pb.drill[j]);
+                }
+            }
+        }
+        if coupmass > 0 {
+            add_consistent_mass(&mut m, &[1.0 - r - s, r, s], dv, &sec);
+        }
+    }
+    if coupmass <= 0 {
+        let a3 = sec.mu0 * area2 / 6.0;
+        for i in 0..3 {
+            for d in 0..3 {
+                m.set(6 * i + d, 6 * i + d, a3);
+            }
+        }
+    }
+    k.symmetrize();
+    Ok(ShellLocal { sg, sec, k, m })
+}
+
+pub fn ctria3_matrices(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTable) -> Result<ElemMatrices, NastranError> {
+    let sl = tria_local(el, model, geom, uset, model.params.coupmass)?;
+    let t = shell_transform(&sl.sg);
+    Ok(ElemMatrices { k: Some(sl.k.congruence(&t)), m: Some(sl.m.congruence(&t)), dofs: sl.sg.dofs })
+}
+
+// ---------------------------------------------------------------------------
+// Stress recovery (OES1)
+// ---------------------------------------------------------------------------
+
+fn recover(sl: &ShellLocal, bm: &DMat, bb: &DMat, u_e: &[f64]) -> Vec<f64> {
+    let t = shell_transform(&sl.sg);
+    let ul = t.matvec(u_e);
+    let eps = bm.matvec(&ul);
+    let kap = bb.matvec(&ul);
+    let mut out = Vec::with_capacity(3 * sl.sec.recovery.len());
+    for rp in &sl.sec.recovery {
+        let e = [eps[0] + rp.z * kap[0], eps[1] + rp.z * kap[1], eps[2] + rp.z * kap[2]];
+        let mut sig = [0.0; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                sig[i] += rp.q_elem[i][j] * e[j];
+            }
+        }
+        if let Some(th) = rp.ply_angle {
+            let (c, s) = (th.cos(), th.sin());
+            let s1 = c * c * sig[0] + s * s * sig[1] + 2.0 * c * s * sig[2];
+            let s2 = s * s * sig[0] + c * c * sig[1] - 2.0 * c * s * sig[2];
+            let t12 = -c * s * sig[0] + c * s * sig[1] + (c * c - s * s) * sig[2];
+            sig = [s1, s2, t12];
+        }
+        out.extend_from_slice(&sig);
+    }
+    out
+}
+
+/// Centroid stresses: `PSHELL` -> `[sx, sy, txy]` at `Z1` then `Z2` (element axes);
+/// `PCOMP` -> `[s1, s2, t12]` at each ply mid-thickness (ply axes).
+pub fn cquad4_stresses(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, u_e: &[f64]) -> Result<Vec<f64>, NastranError> {
+    let sl = quad_local(el, model, geom, uset, -1)?;
+    let (pb, _, _) = q4_rows(&sl.sg.xy, 0.0, 0.0);
+    Ok(recover(&sl, &pb.bm, &pb.bb, u_e))
+}
+
+pub fn ctria3_stresses(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, u_e: &[f64]) -> Result<Vec<f64>, NastranError> {
+    let sl = tria_local(el, model, geom, uset, -1)?;
+    let (pb, _, _) = t3_rows(&sl.sg.xy, 1.0 / 3.0, 1.0 / 3.0);
+    Ok(recover(&sl, &pb.bm, &pb.bb, u_e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::util::rigid_body_residuals;
+    use nastran_core::{Mat1, Mat8, Ply, build_geometry_and_uset};
+
+    fn base_model(pts: &[[f64; 3]]) -> Model {
+        let mut m = Model::default();
+        for (i, p) in pts.iter().enumerate() {
+            m.grids.push((i + 1) as u32, *p, 0, 0, &[]);
+        }
+        m.materials.insert(1, Mat1 { mid: 1, e: 7.0e10, nu: 0.33, rho: 2700.0 });
+        m.mat8s.insert(2, Mat8 { mid: 2, e1: 1.4e11, e2: 9e9, nu12: 0.3, g12: 5e9, g1z: Some(5e9), g2z: Some(3e9), rho: 1600.0 });
+        m.pshells.insert(1, PShell::isotropic(1, 1, 0.01));
+        m.pcomps.insert(
+            2,
+            PComp {
+                pid: 2,
+                z0: None,
+                nsm: 0.2,
+                plies: vec![
+                    Ply { mid: 2, t: 0.002, theta_deg: 0.0 },
+                    Ply { mid: 2, t: 0.002, theta_deg: 45.0 },
+                    Ply { mid: 2, t: 0.003, theta_deg: 90.0 },
+                ],
+            },
+        );
+        m
+    }
+
+    #[test]
+    fn warped_offset_quad_and_tria_have_zero_rigid_body_energy() {
+        let pts = [[0.0, 0.0, 0.0], [1.1, 0.1, 0.05], [1.0, 0.9, -0.04], [-0.1, 1.2, 0.06]];
+        let mut model = base_model(&pts);
+        model.params.coupmass = 1;
+        let (geom, uset) = build_geometry_and_uset(&model, false).unwrap();
+        for (pid, zoffs) in [(1u32, 0.0), (1, 0.004), (2, 0.0), (2, -0.003)] {
+            let q = CQuad4 { eid: 1, pid, g: [1, 2, 3, 4], orient: ShellOrient::Theta(10.0), zoffs };
+            let em = cquad4_matrices(&q, &model, &geom, &uset).unwrap();
+            let lay: Vec<_> = pts.iter().map(|&p| (p, 6)).collect();
+            let res = rigid_body_residuals(em.k.as_ref().unwrap(), &lay);
+            assert!(res.iter().all(|&r| r < 1e-12), "CQUAD4 pid={pid} zoffs={zoffs} RB {res:?}");
+            let t = CTria3 { eid: 2, pid, g: [1, 2, 3], orient: ShellOrient::Theta(0.0), zoffs };
+            let em = ctria3_matrices(&t, &model, &geom, &uset).unwrap();
+            let res = rigid_body_residuals(em.k.as_ref().unwrap(), &lay[..3]);
+            assert!(res.iter().all(|&r| r < 1e-12), "CTRIA3 pid={pid} RB {res:?}");
+        }
+    }
+
+    /// 4-element distorted membrane + bending patch with one interior node.
+    #[test]
+    fn mitc4_patch_test_constant_membrane_strain_and_curvature() {
+        let pts = [
+            [0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 2.0, 0.0], [0.0, 2.0, 0.0],
+            [1.0, 0.0, 0.0], [2.0, 1.0, 0.0], [1.0, 2.0, 0.0], [0.0, 1.0, 0.0],
+            [1.2, 0.85, 0.0],
+        ];
+        let mut model = base_model(&pts);
+        model.pshells.get_mut(&1).unwrap().mid3 = None; // Kirchhoff limit
+        let (geom, uset) = build_geometry_and_uset(&model, false).unwrap();
+        let quads = [[1, 5, 9, 8], [5, 2, 6, 9], [9, 6, 3, 7], [8, 9, 7, 4]];
+        let n = 6 * pts.len();
+        let mut kg = DMat::zeros(n, n);
+        for (e, g) in quads.iter().enumerate() {
+            let q = CQuad4 { eid: e as u32 + 1, pid: 1, g: *g, orient: ShellOrient::Theta(0.0), zoffs: 0.0 };
+            let em = cquad4_matrices(&q, &model, &geom, &uset).unwrap();
+            let k = em.k.unwrap();
+            for (a, da) in em.dofs.iter().enumerate() {
+                for (b, db) in em.dofs.iter().enumerate() {
+                    kg.add(da.as_usize(), db.as_usize(), k.at(a, b));
+                }
+            }
+        }
+        // Linear membrane field + constant curvature bending field (w = x^2/2 + xy/3 + y^2/4).
+        let mut u = vec![0.0; n];
+        for (i, p) in pts.iter().enumerate() {
+            let (x, y) = (p[0], p[1]);
+            u[6 * i] = 1e-3 * x + 2e-4 * y;
+            u[6 * i + 1] = -3e-4 * x + 5e-4 * y;
+            u[6 * i + 2] = 1e-3 * (0.5 * x * x + x * y / 3.0 + 0.25 * y * y);
+            let wx = 1e-3 * (x + y / 3.0);
+            let wy = 1e-3 * (x / 3.0 + 0.5 * y);
+            u[6 * i + 3] = wy; // theta_x = dw/dy
+            u[6 * i + 4] = -wx; // theta_y = -dw/dx
+            u[6 * i + 5] = 0.5 * (-3e-4 - 2e-4);
+        }
+        let f = kg.matvec(&u);
+        let fmax = f.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+        let interior = &f[6 * 8..6 * 9];
+        for (c, v) in interior.iter().enumerate() {
+            assert!(v.abs() < 1e-8 * fmax, "interior residual comp {c}: {v:e} (fmax {fmax:e})");
+        }
+    }
+
+    #[test]
+    fn consistent_mass_total_and_offset_coupling() {
+        let pts = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0]];
+        let mut model = base_model(&pts);
+        model.params.coupmass = 1;
+        let (geom, uset) = build_geometry_and_uset(&model, false).unwrap();
+        let q = CQuad4 { eid: 1, pid: 1, g: [1, 2, 3, 4], orient: ShellOrient::Theta(0.0), zoffs: 0.02 };
+        let m = cquad4_matrices(&q, &model, &geom, &uset).unwrap().m.unwrap();
+        let mut phi = vec![0.0; 24];
+        for i in 0..4 {
+            phi[6 * i] = 1.0;
+        }
+        let mp = m.matvec(&phi);
+        let tot: f64 = phi.iter().zip(&mp).map(|(a, b)| a * b).sum();
+        assert!((tot - 2700.0 * 0.01 * 2.0).abs() < 1e-9);
+        // x-translation couples to theta_y through ZOFFS: mu1 = rho t z0
+        let coupling: f64 = (0..4).map(|i| mp[6 * i + 4]).sum();
+        assert!((coupling - 2700.0 * 0.01 * 0.02 * 2.0).abs() < 1e-9);
+    }
+}

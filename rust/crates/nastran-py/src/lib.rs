@@ -25,6 +25,29 @@ fn map_nastran_err(err: NastranError) -> PyErr {
     }
 }
 
+/// Convert an `eid -> col-major (rows, n_modes)` table into a dict of row-major NumPy arrays.
+fn element_table_to_dict(
+    py: Python<'_>,
+    table: &HashMap<u32, Vec<f64>>,
+    nm: usize,
+    what: &str,
+) -> PyResult<Py<PyDict>> {
+    let dict = PyDict::new(py);
+    for (&eid, col_maj) in table {
+        let rows = if nm > 0 { col_maj.len() / nm } else { 0 };
+        let mut row_major = vec![0.0f64; rows * nm];
+        for m in 0..nm {
+            for r in 0..rows {
+                row_major[r * nm + m] = col_maj[m * rows + r];
+            }
+        }
+        let arr = numpy::ndarray::Array2::from_shape_vec((rows, nm), row_major)
+            .map_err(|e| PyRuntimeError::new_err(format!("{what} shape error: {e}")))?;
+        dict.set_item(eid, arr.into_pyarray(py))?;
+    }
+    Ok(dict.unbind())
+}
+
 /// Python-visible SOL 103 result object satisfying the `Sol103ResultView` protocol.
 #[pyclass(name = "RustSol103Result")]
 pub struct PySol103Result {
@@ -90,20 +113,13 @@ impl PySol103Result {
 
     #[getter]
     fn element_forces<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
-        let nm = self.inner.n_modes;
-        let dict = PyDict::new(py);
-        for (&eid, col_maj) in &self.inner.element_forces {
-            let mut row_major = vec![0.0f64; 12 * nm];
-            for m in 0..nm {
-                for r in 0..12 {
-                    row_major[r * nm + m] = col_maj[m * 12 + r];
-                }
-            }
-            let arr = numpy::ndarray::Array2::from_shape_vec((12, nm), row_major)
-                .map_err(|e| PyRuntimeError::new_err(format!("element_forces shape error: {e}")))?;
-            dict.set_item(eid, arr.into_pyarray(py))?;
-        }
-        Ok(dict.unbind())
+        element_table_to_dict(py, &self.inner.element_forces, self.inner.n_modes, "element_forces")
+    }
+
+    /// Element modal stresses (`OES1`): `eid -> (n_per_mode, n_modes)` array.
+    #[getter]
+    fn element_stresses<'py>(&self, py: Python<'py>) -> PyResult<Py<PyDict>> {
+        element_table_to_dict(py, &self.inner.element_stresses, self.inner.n_modes, "element_stresses")
     }
 
     #[getter]
@@ -438,6 +454,7 @@ fn extract_model_from_py(py_model: &Bound<'_, PyAny>) -> PyResult<Model> {
         autospc: py_model.getattr("autospc")?.extract()?,
         epzero: py_model.getattr("epzero")?.extract()?,
         grdpnt: py_model.getattr("grdpnt")?.extract()?,
+        ..ModelParams::default()
     };
 
     Ok(model)

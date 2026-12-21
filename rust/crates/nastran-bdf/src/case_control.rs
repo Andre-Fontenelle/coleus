@@ -28,6 +28,8 @@ pub struct ParsedCaseControl {
     pub title: String,
     pub global: CaseControlBlock,
     pub subcases: Vec<CaseControlBlock>,
+    /// `RIGID = LINEAR | LAGRAN | LGELIM` (uppercase) if present.
+    pub rigid: Option<String>,
 }
 
 /// Apply one `PARAM, NAME, VALUE` entry onto `ModelParams` (used for both Bulk Data
@@ -57,7 +59,14 @@ pub fn apply_param(
         "COUPMASS" => {
             params.coupmass = parse_nastran_i32(val)?;
         }
-        "PRGPST" | "K6ROT" | "POST" | "BAILOUT" | "MAXRATIO" | "RESVEC" => {
+        "K6ROT" => {
+            let v = parse_nastran_f64(val)?;
+            if !(v >= 0.0) {
+                return Err(NastranError::fatal_2101("IFP", format!("PARAM,K6ROT must be >= 0 (got {v}).")));
+            }
+            params.k6rot = v;
+        }
+        "PRGPST" | "POST" | "BAILOUT" | "MAXRATIO" | "RESVEC" => {
             // Recognized NASTRAN parameters
         }
         _ => {
@@ -77,6 +86,7 @@ pub fn parse_case_control(lines: &[(usize, String)]) -> Result<ParsedCaseControl
     };
     let mut subcases: Vec<CaseControlBlock> = Vec::new();
     let mut in_subcase = false;
+    let mut rigid: Option<String> = None;
 
     for (line_no, line) in lines {
         let trimmed = line.trim();
@@ -191,6 +201,12 @@ pub fn parse_case_control(lines: &[(usize, String)]) -> Result<ParsedCaseControl
                 "MEFFMASS" => {
                     record_output_req(&mut target.output_requests, "MEFFMASS", &rhs_up);
                 }
+                "STRESS" | "ELSTRESS" => {
+                    record_output_req(&mut target.output_requests, "STRESS", &rhs_up);
+                }
+                "RIGID" => {
+                    rigid = Some(rhs_up.clone());
+                }
                 _ => {}
             }
         }
@@ -200,6 +216,7 @@ pub fn parse_case_control(lines: &[(usize, String)]) -> Result<ParsedCaseControl
         title,
         global,
         subcases,
+        rigid,
     })
 }
 

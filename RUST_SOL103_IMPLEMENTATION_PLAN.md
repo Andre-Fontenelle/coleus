@@ -249,16 +249,30 @@ Accounting for **all live allocations during Step 8** (with `KGG`/`MGG` dropped 
 
 ### Phase 3: Commercial Element Library & Rigid Constraints
 **Goal:** Industrial element formulations free of locking, hourglassing, negative lumped mass, and rigid-body pollution.
-- [ ] **1D Enhancements:** `CBEAM` (rigid-link `WA`/`WB` offsets on $K$ and $M$, element-level `PA`/`PB` pin-flag condensation, shear-center vs. neutral-axis & mass CG offsets, 7th warping `SPOINT` DOF checked by $1\times 1$ `GPSP` and zeroed in $D_g$), `CROD`/`CONROD`, `CELAS1/2`, `CBUSH`.
-- [ ] **Rigid & Multi-Point Elements:** `RBE2` and `RBE3` built in Basic and transformed to each grid's `CD` frame (tested on rotated cylindrical/spherical `CD`), with clique-size warnings; optional `RIGID=LAGRAN` gated on `IndefiniteFactor`.
-- [ ] **2D Shell Elements:**
-  - `CQUAD4`: MITC4 with **warping rigid-offset correction**, **Hughes–Brezzi `K6ROT`** ($\theta_z - \frac{1}{2}(\partial_x v - \partial_y u)$, zero rigid-rotation strain energy), documented warping vs. `ZOFFS` offset order and offset-mass policy.
-  - `CTRIA3`: shear-locking-free **MITC3** or **DSG3** (with Lyly–Stenberg stabilization), validated on a thin-plate NAFEMS case.
-  - `PSHELL` & `PCOMP`: full $A, B', D'$ unsymmetric layup + `ZOFFS` transform ($B' = B - z_0 A$, $D' = D - 2 z_0 B + z_0^2 A$), transverse shear from `G1Z`/`G2Z` (blank = rigid in shear per MSC), `NSM` & layer density, `OES1` stresses.
-- [ ] **3D Solid Elements:**
-  - `CHEXA8`: **Taylor–Beresford–Wilson QM6 ($J_0$)** OR **Simo–Rifai EAS ($J_0$)** (not redundantly combined with B-bar; massless internal modes condensed at element level and re-condensed in `SDR2`; **zero hourglass modes**); `CHEXA20`; `CPENTA6`/`CPENTA15`.
-  - `CTETRA10`: **HRZ diagonal mass lumping** (never row-sum, which yields negative corner masses) + mid-node Jacobian checks; `CTETRA4` supported for legacy meshes but excluded from coarse-mesh NAFEMS gates.
-- [ ] **Exit Gate:** Pass **NAFEMS Free Vibration Benchmarks** (`FV2`, `FV4`, `FV12`, `FV15`, `FV16`, `FV22`, `FV32`, `FV41`, `FV52` + thin-plate triangle case) on official NAFEMS reference meshes/targets, plus element patch & relative zero-energy RB tests ($< 10^{-12} \|k_e\|$).
+- [x] **1D Enhancements** (`nastran-elements/src/line.rs`): `CBEAM` (rigid-link `WA`/`WB` offsets on $K$ and $M$ given in each grid's `CD` frame, element-level `PA`/`PB` pin-flag static condensation, neutral-axis (`N1/N2`) and mass-CG (`M1/M2`) offsets, principal-axis rotation for `I12`, Vlasov warping via 7th `SPOINT` DOFs `SA`/`SB` with Hermite-consistent torsional inertia when `COUPMASS>0`), `CROD`/`CONROD` (axial + torsion), `CELAS1/2` (grid or `SPOINT`), `CBUSH` (`CID`, orientation vector, or Basic for coincident grids; spring location `S`). `PBEAM` uses the A/B end average and warns on taper; `OFFT` other than `GGG` → `NotImplemented`.
+- [x] **Rigid & Multi-Point Elements** (`nastran-core/src/rigid.rs`): `RBE2` and `RBE3` built in Basic and transformed to each grid's `CD` frame (unit tests on rotated cylindrical/spherical `CD`, plus an end-to-end eigenvalue-invariance test across all element types). `RBE3` uses a weighted least-squares fit with rotational weights scaled by $L_c^2$ and is fatal if a `REFC` component is undetermined (for example, collinear masters). Clique-size warnings appear above 500 grids. `RIGID=LAGRAN` is accepted with a warning and solved by exact elimination, which gives identical eigenpairs for linear SOL 103. Lagrange augmentation is not implemented.
+- [x] **2D Shell Elements** (`nastran-elements/src/shell.rs`):
+  - `CQUAD4`: MITC4 with a **warping rigid-offset correction** (corner nodes linked rigidly to the mean plane) and **Hughes–Brezzi `K6ROT`** penalty $\gamma = (\mathrm{K6ROT}/100)\cdot 10^{-3} A_{33}$ on $\theta_z - \tfrac12(\partial_x v - \partial_y u)$ (zero rigid-rotation energy). **Order:** `ZOFFS` enters the section ($A, B', D'$) on the mean plane, and the warping link then maps the mean plane to the grids. **Offset mass:** consistent mass integrates the through-thickness moments $\mu_0, \mu_1, \mu_2$ about the reference plane, so `ZOFFS` couples translations and rotations. Lumped mass (`COUPMASS≤0`) is translational only and ignores the offset.
+  - `CTRIA3`: **MITC3** with **Lyly–Stenberg** shear stabilization $t^2/(t^2+0.1h^2)$, validated on the FV16 thin-plate triangle case.
+  - `PSHELL` & `PCOMP` (+ `MAT8`): full $A, B', D'$ unsymmetric layup. **Sign convention:** with $z_0$ the mid-surface position relative to the reference plane, $B' = B + z_0 A$ and $D' = D + 2 z_0 B + z_0^2 A$. This is equivalent to the formula written earlier in this plan with $z_0 \to -z_0$, and the ZOFFS/`PCOMP` equivalence test checks it. Transverse shear comes from `G1Z`/`G2Z`, and blank means rigid in shear via a $10^3\cdot 12 D_{max}/A$ penalty. Also supported: `NSM` and layer density. `OES1` stresses are recovered at `Z1`/`Z2` for `PSHELL` and per ply in material axes for `PCOMP`. `MID4` → `NotImplemented`.
+- [x] **3D Solid Elements** (`nastran-elements/src/solid.rs`):
+  - `CHEXA8`: **Taylor–Beresford–Wilson QM6 ($J_0$-scaled, 9 incompatible modes)**, not combined with B-bar. The modes are condensed at element level and recovered again during stress recovery. **Zero hourglass modes** were verified as exactly 6 zero eigenvalues, and the element passes a distorted 8-element patch test. `CHEXA20`, `CPENTA6`/`CPENTA15`.
+  - `CTETRA10`: **HRZ diagonal mass lumping** (all positive) plus Jacobian-sign and midside-offset (>25%) quality warnings. `CTETRA4` is supported. The minimum quadrature (collapsed Gauss $n=2$) integrates the element volume exactly, and the uniform-strain energy test guards this. CTETRA4 and CPENTA6 lock in bending and are kept out of the coarse-mesh gates.
+- [x] **Exit Gate** (`rust/crates/nastran-cli/tests/phase3_exit_gate.rs`, 12 tests, plus `nastran-elements`/`nastran-core` unit tests). Meshes are generated programmatically. The official NAFEMS R0015 decks are not redistributable, so targets come from the published reference values.
+  1. **NAFEMS FV2** (pin-ended double cross, `CBEAM`): all 16 modes within 1%.
+  2. **NAFEMS FV12** (free thin square plate, `CQUAD4` 16×16): 6 modes within 2% of NAFEMS. At 32×32, lumped and consistent mass converge to the exact Leissa thin-plate values within 0.6%. The NAFEMS targets sit about 0.3–1% above the converged thin-plate solution.
+  3. **NAFEMS FV16** (cantilevered thin square plate): `CQUAD4` within 2%, with mode 1 within 0.3% of exact at 32×32. The **thin-plate triangle case** uses `CTRIA3` 20×20 and is within 3%.
+  4. **NAFEMS FV32** (cantilevered tapered membrane, `CQUAD4` 16×8): 6 modes within 1.5%.
+  5. **FV4, FV15, FV22, FV41, FV52 are not gated** because no target values could be confirmed from a citable source (and FV52 attributions conflict between sources). Analytical checks replace them:
+     - Exact dilatational modes of a roller-constrained box for all 6 solid topologies (0.001–0.23%).
+     - Free-free solid-bar bending/torsion cross-checks: quadratic solids agree within 1.5%, and all agree with Euler–Bernoulli beam theory (which has no rotary inertia) within 4%.
+     - `CBEAM` warping torsion vs the Vlasov closed form (0.3%).
+     - Closed-form `CROD`/`CELAS`/`CBUSH` checks.
+     - `ZOFFS` free-plate invariance and isotropic-`PCOMP` ≡ `PSHELL`.
+     - `CD`-frame invariance with `RBE2`/`RBE3`.
+     - A BDF round trip of every Phase 3 card.
+     These should be upgraded to real NAFEMS gates once licensed R0015 targets are available.
+  6. **Patch & RB tests:** MITC4 membrane + constant-curvature patch, QM6 distorted patch, and rigid-body residuals $< 10^{-12}\|k_e\|$ for every element type, including warped/offset shells and offset/pinned `CBEAM`.
 
 ### Phase 4: `server.py` Integration, Binary Streaming & Output Formats
 **Goal:** Seamless FastAPI/Three.js integration with zero Python/JSON memory blowups and clean thread isolation.

@@ -16,8 +16,12 @@ use faer::{Mat, Par};
 use nastran_core::{
     CancellationToken, DeckRequest, DiagnosticRecorder, Model, NastranError, NormMethod,
     ResolvedGeometry, SolveConfig, SturmStatus, SubcaseSpec, USetTable, build_geometry_and_uset,
+    expand_rigid_elements, model_with_rigid_mpcs,
 };
-use nastran_elements::{eval_cbar_global, eval_cbar_local_forces, eval_conm2_global};
+use nastran_elements::{
+    OutputKind, collect_elements, element_dofs, element_quality_warnings, eval_element, output_kind,
+    recover_element,
+};
 use nastran_linalg::{
     Csc, DynamicIndefinitePlugin, ElemEval, FaerSpdCholesky, FaerSymbolic, IndefiniteBackend,
     OrderingKind, SpdFactor, SymCsc, UnionSymPattern, assemble_batched_ema, default_core_ordering,
@@ -74,8 +78,14 @@ pub struct Sol103Result {
     pub phi_g_col_major: Vec<f64>,
     /// Column-major modal SPC reaction forces $Q_g$ of shape `(n_g_dofs, n_modes)`.
     pub q_g_col_major: Vec<f64>,
-    /// Per-CBAR element local modal forces: `eid -> col-major (12, n_modes)`.
+    /// Element modal forces (`OEF1`): `eid -> col-major (n_per_mode, n_modes)`
+    /// (`CBAR`/`CBEAM`: 12 local end forces (14 with warping), `CROD`: `[axial, torque]`,
+    /// `CBUSH`: 6 element-frame forces, `CELAS`: 1).
     pub element_forces: HashMap<u32, Vec<f64>>,
+    /// Element modal stresses (`OES1`): `eid -> col-major (n_per_mode, n_modes)`
+    /// (`PSHELL`: `[sx, sy, txy]` at `Z1`, `Z2`; `PCOMP`: `[s1, s2, t12]` per ply;
+    /// solids: 6 centroid stresses in Basic).
+    pub element_stresses: HashMap<u32, Vec<f64>>,
     /// Row-major `(n_modes, 6)` modal participation factors.
     pub participation_row_major: Vec<f64>,
     /// Row-major `(n_modes, 6)` modal effective masses (WTMASS-scaled).
@@ -230,7 +240,11 @@ pub fn run_sol103_deck(
     pool.install(|| run_sol103_deck_inner(deck, config, token, par))
 }
 
-fn materialize_subcase(deck: &DeckRequest, sc: &SubcaseSpec) -> Model {
+fn materialize_subcase(
+    deck: &DeckRequest,
+    sc: &SubcaseSpec,
+    strict: bool,
+) -> Result<(Model, Vec<String>), NastranError> {
     let mut m = deck.base_model.clone();
     m.title = if sc.label.is_empty() {
         deck.title.clone()
@@ -243,7 +257,11 @@ fn materialize_subcase(deck: &DeckRequest, sc: &SubcaseSpec) -> Model {
     m.eigrl = sc.eigrl;
     m.params = sc.params;
     m.output_requests = sc.output_requests.clone();
-    m
+    let (eqs, warnings) = expand_rigid_elements(&m, strict)?;
+    m.mpcs.extend(eqs);
+    m.rbe2s.clear();
+    m.rbe3s.clear();
+    Ok((m, warnings))
 }
 
 fn run_sol103_deck_inner(
@@ -270,7 +288,8 @@ fn run_sol103_deck_inner(
         });
 
         let first_idx = sc_indices[0];
-        let first_model = materialize_subcase(deck, &deck.subcases[first_idx]);
+        let (first_model, rigid_warnings) =
+            materialize_subcase(deck, &deck.subcases[first_idx], config.strict_coord_singularity)?;
         let group_state = assemble_steps1_to_4(&first_model, config, token)?;
         let base_grdpnt = first_model.params.grdpnt;
 
@@ -280,7 +299,7 @@ fn run_sol103_deck_inner(
 
         for (pos, &sc_idx) in sc_indices.iter().enumerate() {
             let sc = &deck.subcases[sc_idx];
-            let sc_model = materialize_subcase(deck, sc);
+            let (sc_model, _) = materialize_subcase(deck, sc, config.strict_coord_singularity)?;
             let is_last = pos + 1 == n_in_group;
             let k_nn = if is_last {
                 k_nn_opt.take().unwrap()
@@ -309,6 +328,7 @@ fn run_sol103_deck_inner(
 
             let mut base_warnings = deck.parse_warnings.clone();
             base_warnings.extend(geom_sc.warnings.iter().cloned());
+            base_warnings.extend(rigid_warnings.iter().cloned());
             base_warnings.extend(group_state.mce_warnings.iter().cloned());
 
             let res = solve_steps5_to_12(
@@ -367,62 +387,11 @@ fn assemble_steps1_to_4(
     // =========================================================================
     // STEPS 2 & 3: Batched Matrix-Free EMG + Deterministic Parallel EMA + GPWG
     // =========================================================================
-    // Build unified element index sorted by (kind_order, eid) for deterministic EMA.
-    enum ElemRef {
-        CBar(usize),
-        Conm2(usize),
-    }
-    let mut elem_list: Vec<(u32, ElemRef)> =
-        Vec::with_capacity(model.cbars.len() + model.conm2s.len());
-    for (idx, bar) in model.cbars.iter().enumerate() {
-        elem_list.push((bar.eid, ElemRef::CBar(idx)));
-    }
-    for (idx, cm) in model.conm2s.iter().enumerate() {
-        elem_list.push((cm.eid, ElemRef::Conm2(idx)));
-    }
-    elem_list.sort_by_key(|(eid, _)| *eid);
-
+    // Unified element index sorted by element ID for deterministic EMA (all Phase 3 elements).
+    let elem_list = collect_elements(model)?;
     let mut elem_dofs: Vec<Vec<u32>> = Vec::with_capacity(elem_list.len());
-    for (_, er) in &elem_list {
-        match *er {
-            ElemRef::CBar(idx) => {
-                let bar = &model.cbars[idx];
-                if !geom.gid_to_idx.contains_key(&bar.ga) {
-                    return Err(NastranError::fatal_2101(
-                        "EMG",
-                        format!("CBAR {} references undefined GA={}.", bar.eid, bar.ga),
-                    ));
-                }
-                if !geom.gid_to_idx.contains_key(&bar.gb) {
-                    return Err(NastranError::fatal_2101(
-                        "EMG",
-                        format!("CBAR {} references undefined GB={}.", bar.eid, bar.gb),
-                    ));
-                }
-                let mut d = Vec::with_capacity(12);
-                for c in 1u8..=6u8 {
-                    d.push(uset.dof_index[&(bar.ga, c)].as_u32());
-                }
-                for c in 1u8..=6u8 {
-                    d.push(uset.dof_index[&(bar.gb, c)].as_u32());
-                }
-                elem_dofs.push(d);
-            }
-            ElemRef::Conm2(idx) => {
-                let cm = &model.conm2s[idx];
-                if !geom.gid_to_idx.contains_key(&cm.gid) {
-                    return Err(NastranError::fatal_2101(
-                        "EMG",
-                        format!("CONM2 {} references undefined GRID {}.", cm.eid, cm.gid),
-                    ));
-                }
-                let mut d = Vec::with_capacity(6);
-                for c in 1u8..=6u8 {
-                    d.push(uset.dof_index[&(cm.gid, c)].as_u32());
-                }
-                elem_dofs.push(d);
-            }
-        }
+    for &(_, er) in &elem_list {
+        elem_dofs.push(element_dofs(model, &uset, er)?.iter().map(|g| g.as_u32()).collect());
     }
 
     let (k_gg, m_gg) = assemble_batched_ema(
@@ -431,49 +400,12 @@ fn assemble_steps1_to_4(
         model.params.wtmass,
         64 * 1024 * 1024,
         |pos| -> Result<ElemEval, NastranError> {
-            match elem_list[pos].1 {
-                ElemRef::CBar(idx) => {
-                    let bar = &model.cbars[idx];
-                    let prop = model.pbars.get(&bar.pid).ok_or_else(|| {
-                        NastranError::fatal_2101(
-                            "EMG",
-                            format!("CBAR {} references undefined PBAR {}.", bar.eid, bar.pid),
-                        )
-                    })?;
-                    let mat = model.materials.get(&prop.mid).ok_or_else(|| {
-                        NastranError::fatal_2101(
-                            "EMG",
-                            format!("PBAR {} references undefined MAT1 {}.", prop.pid, prop.mid),
-                        )
-                    })?;
-                    let (dofs, k_g, m_g) =
-                        eval_cbar_global(bar, prop, mat, &geom, &uset, model.params.coupmass)?;
-                    let mut k_flat = Vec::with_capacity(144);
-                    let mut m_flat = Vec::with_capacity(144);
-                    for i in 0..12 {
-                        k_flat.extend_from_slice(&k_g[i]);
-                        m_flat.extend_from_slice(&m_g[i]);
-                    }
-                    Ok(ElemEval {
-                        dofs: dofs.iter().map(|g| g.as_u32()).collect(),
-                        k_local_flat: k_flat,
-                        m_local_flat: m_flat,
-                    })
-                }
-                ElemRef::Conm2(idx) => {
-                    let cm = &model.conm2s[idx];
-                    let (dofs, m_g) = eval_conm2_global(cm, &geom, &uset)?;
-                    let mut m_flat = Vec::with_capacity(36);
-                    for i in 0..6 {
-                        m_flat.extend_from_slice(&m_g[i]);
-                    }
-                    Ok(ElemEval {
-                        dofs: dofs.iter().map(|g| g.as_u32()).collect(),
-                        k_local_flat: Vec::new(),
-                        m_local_flat: m_flat,
-                    })
-                }
-            }
+            let em = eval_element(model, &geom, &uset, elem_list[pos].1)?;
+            Ok(ElemEval {
+                dofs: em.dofs.iter().map(|g| g.as_u32()).collect(),
+                k_local_flat: em.k.map(|k| k.data).unwrap_or_default(),
+                m_local_flat: em.m.map(|m| m.data).unwrap_or_default(),
+            })
         },
     )?;
 
@@ -492,6 +424,8 @@ fn assemble_steps1_to_4(
         return Err(NastranError::Cancelled);
     }
 
+    let mut mce_warnings = element_quality_warnings(model, &geom);
+    mce_warnings.extend(mce.warnings);
     Ok(MpcGroupState {
         geom,
         uset,
@@ -499,7 +433,7 @@ fn assemble_steps1_to_4(
         k_nn: mce.k_nn,
         m_nn: mce.m_nn,
         g_m: mce.g_m,
-        mce_warnings: mce.warnings,
+        mce_warnings,
     })
 }
 
@@ -509,8 +443,11 @@ fn run_sol103_inner(
     token: &CancellationToken,
     par: Par,
 ) -> Result<Sol103Result, NastranError> {
+    let (model_rb, rigid_warnings) = model_with_rigid_mpcs(model, config.strict_coord_singularity)?;
+    let model: &Model = &model_rb;
     let st = assemble_steps1_to_4(model, config, token)?;
     let mut warnings = st.geom.warnings.clone();
+    warnings.extend(rigid_warnings);
     warnings.extend(st.mce_warnings);
     solve_steps5_to_12(
         model,
@@ -823,31 +760,37 @@ fn solve_steps5_to_12(
         }
     }
 
-    // 11.2 Element local modal forces (OEF1) computed in parallel on the fly!
-    let elem_force_vec: Vec<(u32, Vec<f64>)> = model
-        .cbars
+    // 11.2 Element forces (OEF1) & stresses (OES1) recomputed in parallel on the fly.
+    let elem_list = collect_elements(model)?;
+    let recovered: Vec<(u32, OutputKind, Vec<f64>)> = elem_list
         .par_iter()
-        .map(|bar| -> Result<(u32, Vec<f64>), NastranError> {
-            let prop = &model.pbars[&bar.pid];
-            let mat = &model.materials[&prop.mid];
-            let mut dofs = [0usize; 12];
-            for c in 0..6 {
-                dofs[c] = uset.dof_index[&(bar.ga, (c + 1) as u8)].as_usize();
-                dofs[6 + c] = uset.dof_index[&(bar.gb, (c + 1) as u8)].as_usize();
-            }
-            let mut forces_col_major = vec![0.0f64; 12 * n_modes];
+        .filter(|(_, er)| output_kind(*er) != OutputKind::None)
+        .map(|&(eid, er)| -> Result<(u32, OutputKind, Vec<f64>), NastranError> {
+            let dofs = element_dofs(model, uset, er)?;
+            let mut out = Vec::new();
+            let mut u_e = vec![0.0f64; dofs.len()];
             for m in 0..n_modes {
-                let mut u_e = [0.0f64; 12];
-                for k in 0..12 {
-                    u_e[k] = phi_g[(dofs[k], m)];
+                for (k, g) in dofs.iter().enumerate() {
+                    u_e[k] = phi_g[(g.as_usize(), m)];
                 }
-                let f_loc = eval_cbar_local_forces(bar, prop, mat, geom, &u_e)?;
-                forces_col_major[m * 12..(m + 1) * 12].copy_from_slice(&f_loc);
+                out.extend(recover_element(model, geom, uset, er, &u_e)?);
             }
-            Ok((bar.eid, forces_col_major))
+            Ok((eid, output_kind(er), out))
         })
         .collect::<Result<Vec<_>, NastranError>>()?;
-    let element_forces: HashMap<u32, Vec<f64>> = elem_force_vec.into_iter().collect();
+    let mut element_forces: HashMap<u32, Vec<f64>> = HashMap::new();
+    let mut element_stresses: HashMap<u32, Vec<f64>> = HashMap::new();
+    for (eid, kind, vals) in recovered {
+        match kind {
+            OutputKind::Force => {
+                element_forces.insert(eid, vals);
+            }
+            OutputKind::Stress => {
+                element_stresses.insert(eid, vals);
+            }
+            OutputKind::None => {}
+        }
+    }
 
     // 11.3 Modal participation factors & MEFFMASS directly from saved V_M = M_gg * D_g!
     let mut participation_row_major = vec![0.0f64; n_modes * 6];
@@ -894,6 +837,7 @@ fn solve_steps5_to_12(
         phi_g_col_major,
         q_g_col_major,
         element_forces,
+        element_stresses,
         participation_row_major,
         effective_mass_row_major,
         is_rigid_body: read_out.is_rigid_body,

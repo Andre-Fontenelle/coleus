@@ -2,6 +2,11 @@
 
 pub mod cbar;
 pub mod conm2;
+pub mod dispatch;
+pub mod line;
+pub mod shell;
+pub mod solid;
+pub mod util;
 
 use nastran_core::GIdx;
 
@@ -10,6 +15,12 @@ pub use cbar::{
     eval_cbar_local_forces,
 };
 pub use conm2::{Conm2Kernel, Mat6, conm2_local_mass, eval_conm2_global};
+pub use dispatch::{
+    ElemRef, OutputKind, collect_elements, element_dofs, element_id, element_quality_warnings,
+    eval_element, output_kind, recover_element,
+};
+pub use line::ElemMatrices;
+pub use util::DMat;
 
 /// Contract shared by all finite element kernels (supporting both 6-DOF `GRID`s and 1-DOF `SPOINT`s).
 pub trait ElementKernel {

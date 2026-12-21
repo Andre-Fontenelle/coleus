@@ -8,9 +8,16 @@
 //! - Bulk Data small-field (8-char), large-field (16-char `*`), and free-field (`,`)
 //!   with explicit (`+TAG`/`*TAG`) and implicit/blank continuations and NASTRAN implicit
 //!   exponent floats (`1.0-5`, `1.-5`, `1.5D-4`)
-//! - Cards: `GRID` (+ `PS`), `SPOINT` (+ `THRU`), `CORD2R/C/S`, `MAT1`, `PBAR`,
+//! - Cards: `GRID` (+ `PS`), `SPOINT` (+ `THRU`), `CORD2R/C/S`, `MAT1`, `MAT8`, `PBAR`,
 //!   `CBAR` (+ orientation grid `G0`), `CONM2`, `SPC`, `SPC1` (+ `THRU`), `SPCADD`,
-//!   `MPC`, `MPCADD`, `OMIT`, `OMIT1` (+ `THRU`), `SUPORT`, `SUPORT1`, `EIGRL`, `PARAM`.
+//!   `MPC`, `MPCADD`, `OMIT`, `OMIT1` (+ `THRU`), `SUPORT`, `SUPORT1`, `EIGRL`, `PARAM`
+//!   (incl. `K6ROT`).
+//! - Phase 3 element cards: `PROD`/`CROD`/`CONROD`, `PELAS`/`CELAS1`/`CELAS2`,
+//!   `PBUSH`/`CBUSH`, `PBEAM` (end-station average; taper warns) / `CBEAM` (`OFFT=GGG` only,
+//!   `PA`/`PB`, `WA`/`WB`, warping `SA`/`SB`), `PSHELL` (no `MID4`) / `PCOMP` (+ `SYM`),
+//!   `CQUAD4`/`CTRIA3` (`THETA` or `MCID`, `ZOFFS`), `PSOLID`, `CHEXA` (8/20), `CPENTA` (6/15),
+//!   `CTETRA` (4/10), `RBE2`, `RBE3` (no `UM`). Orientation vectors are read in `GA`'s `CD`
+//!   frame. Case Control adds `STRESS`/`ELSTRESS` and `RIGID`.
 
 pub mod case_control;
 pub mod lexer;
@@ -19,8 +26,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use nastran_core::{
-    CBar, Conm2, CoordCard, CoordKind, DeckRequest, EigrlCard, Mat1, Model, ModelParams,
-    MpcEquation, MpcTerm, NastranError, NormMethod, PBar, SubcaseSpec,
+    CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CoordCard, CoordKind,
+    DeckRequest, EigrlCard, Mat1, Mat8, Model, ModelParams, MpcEquation, MpcTerm, NastranError,
+    NormMethod, Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbe2, Rbe3,
+    Rbe3Group, ShellOrient, SolidKind, SubcaseSpec,
 };
 
 use crate::case_control::{CaseControlBlock, apply_param, parse_case_control};
@@ -96,18 +105,28 @@ fn expand_add_set(
     Ok(())
 }
 
-/// Temporary record for `CBAR` while `G0` orientation grids await full `GRID` table resolution.
-struct PendingCBar {
-    eid: u32,
-    pid: u32,
-    ga: u32,
-    gb: u32,
-    v_or_g0: CBarOrient,
+/// Orientation specification awaiting full `GRID`/`CORD` resolution.
+enum CBarOrient {
+    /// Vector components in the displacement frame of `GA`.
+    Vec([f64; 3]),
+    /// Orientation grid `G0` (vector from `GA` to `G0`).
+    Grid(u32),
 }
 
-enum CBarOrient {
-    Vec([f64; 3]),
-    Grid(u32),
+#[derive(Copy, Clone)]
+enum OrientTarget {
+    CBar(usize),
+    CBeam(usize),
+    CBush(usize),
+}
+
+/// 1D element orientation resolved after all Bulk Data is read.
+struct PendingOrient {
+    target: OrientTarget,
+    card: &'static str,
+    eid: u32,
+    ga: u32,
+    spec: CBarOrient,
 }
 
 fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, NastranError> {
@@ -118,7 +137,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
     let mut base = Model::default();
     base.title = cc.title.clone();
 
-    let mut pending_cbars: Vec<PendingCBar> = Vec::new();
+    let mut pending_orients: Vec<PendingOrient> = Vec::new();
     let mut grid_coords: HashMap<u32, (u32, [f64; 3])> = HashMap::new();
     let mut spc_sets: HashMap<u32, Vec<(u32, Vec<u8>)>> = HashMap::new();
     let mut spcadd_sets: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -132,7 +151,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
         parse_bulk_card(
             card,
             &mut base,
-            &mut pending_cbars,
+            &mut pending_orients,
             &mut grid_coords,
             &mut spc_sets,
             &mut spcadd_sets,
@@ -145,46 +164,56 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
         )?;
     }
 
-    // Resolve CBAR orientation (including G0 grid -> vector in GA basic frame)
-    // Build temporary CoordTable if any G0 is used so coordinates are accurate!
-    let has_g0 = pending_cbars
-        .iter()
-        .any(|c| matches!(c.v_or_g0, CBarOrient::Grid(_)));
-    let coord_table_opt = if has_g0 {
-        Some(nastran_core::CoordTable::build(&base.coords)?)
-    } else {
-        None
-    };
-
-    for pc in pending_cbars {
-        let v = match pc.v_or_g0 {
-            CBarOrient::Vec(v) => v,
-            CBarOrient::Grid(g0) => {
-                let &(cp_a, xa) = grid_coords.get(&pc.ga).ok_or_else(|| {
-                    NastranError::fatal_2101(
-                        "IFP",
-                        format!("CBAR {} references undefined GA={}.", pc.eid, pc.ga),
-                    )
-                })?;
-                let &(cp_0, x0) = grid_coords.get(&g0).ok_or_else(|| {
-                    NastranError::fatal_2101(
-                        "IFP",
-                        format!("CBAR {} references undefined orientation grid G0={g0}.", pc.eid),
-                    )
-                })?;
-                let ct = coord_table_opt.as_ref().unwrap();
-                let pa = ct.to_basic(cp_a, xa)?;
-                let p0 = ct.to_basic(cp_0, x0)?;
-                [p0[0] - pa[0], p0[1] - pa[1], p0[2] - pa[2]]
-            }
+    // Resolve 1D orientation vectors (X in GA's displacement frame, or G0) into Basic.
+    if !pending_orients.is_empty() {
+        let ct = nastran_core::CoordTable::build(&base.coords)?;
+        let mut grid_cd: HashMap<u32, u32> = HashMap::with_capacity(base.grids.len());
+        for i in 0..base.grids.len() {
+            grid_cd.insert(base.grids.ids[i], base.grids.cd[i]);
+        }
+        let basic_of = |gid: u32, card: &str, eid: u32| -> Result<[f64; 3], NastranError> {
+            let &(cp, x) = grid_coords.get(&gid).ok_or_else(|| {
+                NastranError::fatal_2101("IFP", format!("{card} {eid} references undefined GRID {gid}."))
+            })?;
+            ct.to_basic(cp, x)
         };
-        base.cbars.push(CBar {
-            eid: pc.eid,
-            pid: pc.pid,
-            ga: pc.ga,
-            gb: pc.gb,
-            v,
-        });
+        for po in pending_orients {
+            let pa = basic_of(po.ga, po.card, po.eid)?;
+            let v = match po.spec {
+                CBarOrient::Vec(x) => {
+                    let cd = grid_cd.get(&po.ga).copied().unwrap_or(0);
+                    if cd == 0 {
+                        x
+                    } else {
+                        let (t, _) = ct.displacement_frame(po.ga, cd, pa, false)?;
+                        [
+                            t[0][0] * x[0] + t[0][1] * x[1] + t[0][2] * x[2],
+                            t[1][0] * x[0] + t[1][1] * x[1] + t[1][2] * x[2],
+                            t[2][0] * x[0] + t[2][1] * x[1] + t[2][2] * x[2],
+                        ]
+                    }
+                }
+                CBarOrient::Grid(g0) => {
+                    let p0 = basic_of(g0, po.card, po.eid)?;
+                    [p0[0] - pa[0], p0[1] - pa[1], p0[2] - pa[2]]
+                }
+            };
+            match po.target {
+                OrientTarget::CBar(i) => base.cbars[i].v = v,
+                OrientTarget::CBeam(i) => base.cbeams[i].v = v,
+                OrientTarget::CBush(i) => base.cbushes[i].orient = Orient::Vector(v),
+            }
+        }
+    }
+
+    if let Some(r) = cc.rigid.as_deref() {
+        match r {
+            "LINEAR" | "LGELIM" => {}
+            "LAGRAN" => warnings.push(
+                "RIGID=LAGRAN: rigid elements are eliminated exactly (identical eigenpairs for linear SOL 103); Lagrange-multiplier augmentation is not implemented.".to_string(),
+            ),
+            other => warnings.push(format!("Ignoring unrecognized RIGID={other} (using exact elimination).")),
+        }
     }
 
     // Materialize subcases (or 1 default subcase if none explicitly declared)
@@ -300,7 +329,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
 fn parse_bulk_card(
     card: &RawCard,
     base: &mut Model,
-    pending_cbars: &mut Vec<PendingCBar>,
+    pending_orients: &mut Vec<PendingOrient>,
     grid_coords: &mut HashMap<u32, (u32, [f64; 3])>,
     spc_sets: &mut HashMap<u32, Vec<(u32, Vec<u8>)>>,
     spcadd_sets: &mut HashMap<u32, Vec<u32>>,
@@ -410,25 +439,9 @@ fn parse_bulk_card(
             let pid = if get(1).is_empty() { eid } else { parse_nastran_u32(get(1))? };
             let ga = parse_nastran_u32(get(2))?;
             let gb = parse_nastran_u32(get(3))?;
-            let f4 = get(4);
-            let f5 = get(5);
-            let f6 = get(6);
-            let v_or_g0 = if f5.is_empty() && f6.is_empty() && !f4.is_empty() && !f4.contains('.') {
-                CBarOrient::Grid(parse_nastran_u32(f4)?)
-            } else {
-                CBarOrient::Vec([
-                    parse_opt_f64(f, 4, 0.0)?,
-                    parse_opt_f64(f, 5, 0.0)?,
-                    parse_opt_f64(f, 6, 0.0)?,
-                ])
-            };
-            pending_cbars.push(PendingCBar {
-                eid,
-                pid,
-                ga,
-                gb,
-                v_or_g0,
-            });
+            let spec = parse_orient_spec(f, 4)?;
+            pending_orients.push(PendingOrient { target: OrientTarget::CBar(base.cbars.len()), card: "CBAR", eid, ga, spec });
+            base.cbars.push(CBar { eid, pid, ga, gb, v: [0.0; 3] });
         }
         "CONM2" => {
             let eid = parse_nastran_u32(get(0))?;
@@ -636,6 +649,316 @@ fn parse_bulk_card(
                 },
             );
         }
+        "MAT8" => {
+            let mid = parse_nastran_u32(get(0))?;
+            base.mat8s.insert(
+                mid,
+                Mat8 {
+                    mid,
+                    e1: parse_opt_f64(f, 1, 0.0)?,
+                    e2: parse_opt_f64(f, 2, 0.0)?,
+                    nu12: parse_opt_f64(f, 3, 0.0)?,
+                    g12: parse_opt_f64(f, 4, 0.0)?,
+                    g1z: parse_some_f64(f, 5)?,
+                    g2z: parse_some_f64(f, 6)?,
+                    rho: parse_opt_f64(f, 7, 0.0)?,
+                },
+            );
+        }
+        "PROD" => {
+            let pid = parse_nastran_u32(get(0))?;
+            base.prods.insert(
+                pid,
+                PRod {
+                    pid,
+                    mid: parse_nastran_u32(get(1))?,
+                    area: parse_opt_f64(f, 2, 0.0)?,
+                    j: parse_opt_f64(f, 3, 0.0)?,
+                    nsm: parse_opt_f64(f, 5, 0.0)?,
+                },
+            );
+        }
+        "CROD" => {
+            let eid = parse_nastran_u32(get(0))?;
+            let pid = if get(1).is_empty() { eid } else { parse_nastran_u32(get(1))? };
+            base.crods.push(CRod {
+                eid,
+                ga: parse_nastran_u32(get(2))?,
+                gb: parse_nastran_u32(get(3))?,
+                pid: Some(pid),
+                inline: None,
+            });
+        }
+        "CONROD" => {
+            let eid = parse_nastran_u32(get(0))?;
+            let mid = parse_nastran_u32(get(3))?;
+            base.crods.push(CRod {
+                eid,
+                ga: parse_nastran_u32(get(1))?,
+                gb: parse_nastran_u32(get(2))?,
+                pid: None,
+                inline: Some(PRod {
+                    pid: eid,
+                    mid,
+                    area: parse_opt_f64(f, 4, 0.0)?,
+                    j: parse_opt_f64(f, 5, 0.0)?,
+                    nsm: parse_opt_f64(f, 7, 0.0)?,
+                }),
+            });
+        }
+        "PELAS" => {
+            for base_i in [0usize, 4] {
+                if !get(base_i).is_empty() {
+                    let pid = parse_nastran_u32(get(base_i))?;
+                    base.pelas.insert(
+                        pid,
+                        PElas { pid, k: parse_opt_f64(f, base_i + 1, 0.0)?, ge: parse_opt_f64(f, base_i + 2, 0.0)? },
+                    );
+                }
+            }
+        }
+        "CELAS1" | "CELAS2" => {
+            let eid = parse_nastran_u32(get(0))?;
+            let (pid, k) = if card.name == "CELAS1" {
+                (Some(if get(1).is_empty() { eid } else { parse_nastran_u32(get(1))? }), 0.0)
+            } else {
+                (None, parse_nastran_f64(get(1))?)
+            };
+            let comp = |s: &str| -> Result<u8, NastranError> {
+                if s.is_empty() { Ok(0) } else { Ok(parse_nastran_u32(s)? as u8) }
+            };
+            let g2 = if get(4).is_empty() { 0 } else { parse_nastran_u32(get(4))? };
+            base.celas.push(CElas {
+                eid,
+                pid,
+                k,
+                g1: parse_nastran_u32(get(2))?,
+                c1: comp(get(3))?,
+                g2: if g2 == 0 { None } else { Some(g2) },
+                c2: comp(get(5))?,
+            });
+        }
+        "PBUSH" => {
+            let pid = parse_nastran_u32(get(0))?;
+            let mut k = [0.0; 6];
+            let mut i = 1usize;
+            while i < f.len() {
+                if get(i).eq_ignore_ascii_case("K") {
+                    for c in 0..6 {
+                        k[c] = parse_opt_f64(f, i + 1 + c, 0.0)?;
+                    }
+                }
+                i += 8;
+            }
+            base.pbushes.insert(pid, PBush { pid, k });
+        }
+        "CBUSH" => {
+            let eid = parse_nastran_u32(get(0))?;
+            let pid = if get(1).is_empty() { eid } else { parse_nastran_u32(get(1))? };
+            let ga = parse_nastran_u32(get(2))?;
+            let gb = if get(3).is_empty() { None } else { Some(parse_nastran_u32(get(3))?) };
+            let cid = if get(7).is_empty() { None } else { Some(parse_nastran_i32(get(7))?.max(0) as u32) };
+            let s = parse_opt_f64(f, 8, 0.5)?;
+            let has_orient = !(get(4).is_empty() && get(5).is_empty() && get(6).is_empty());
+            if has_orient && cid.is_none() {
+                let spec = parse_orient_spec(f, 4)?;
+                pending_orients.push(PendingOrient { target: OrientTarget::CBush(base.cbushes.len()), card: "CBUSH", eid, ga, spec });
+            }
+            base.cbushes.push(CBush { eid, pid, ga, gb, orient: Orient::None, cid, s });
+        }
+        "PBEAM" => {
+            parse_pbeam(f, &mut base.pbeams, warnings)?;
+        }
+        "CBEAM" => {
+            let eid = parse_nastran_u32(get(0))?;
+            let pid = if get(1).is_empty() { eid } else { parse_nastran_u32(get(1))? };
+            let ga = parse_nastran_u32(get(2))?;
+            let gb = parse_nastran_u32(get(3))?;
+            let spec = parse_orient_spec(f, 4)?;
+            let offt = get(7).to_ascii_uppercase();
+            if !offt.is_empty() && offt != "GGG" {
+                if offt.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                    return Err(NastranError::NotImplemented("CBEAM OFFT other than GGG"));
+                }
+                warnings.push(format!("CBEAM {eid}: BIT field ignored (tapered-beam spline not supported)."));
+            }
+            let pin = |s: &str| -> Result<u8, NastranError> {
+                Ok(parse_dof_comps(s)?.iter().fold(0u8, |m, &c| m | (1u8 << (c - 1))))
+            };
+            let sa = if get(16).is_empty() { None } else { Some(parse_nastran_u32(get(16))?) };
+            let sb = if get(17).is_empty() { None } else { Some(parse_nastran_u32(get(17))?) };
+            pending_orients.push(PendingOrient { target: OrientTarget::CBeam(base.cbeams.len()), card: "CBEAM", eid, ga, spec });
+            base.cbeams.push(CBeam {
+                eid,
+                pid,
+                ga,
+                gb,
+                v: [0.0; 3],
+                pa: pin(get(8))?,
+                pb: pin(get(9))?,
+                wa: [parse_opt_f64(f, 10, 0.0)?, parse_opt_f64(f, 11, 0.0)?, parse_opt_f64(f, 12, 0.0)?],
+                wb: [parse_opt_f64(f, 13, 0.0)?, parse_opt_f64(f, 14, 0.0)?, parse_opt_f64(f, 15, 0.0)?],
+                sa,
+                sb,
+            });
+        }
+        "PSHELL" => {
+            let pid = parse_nastran_u32(get(0))?;
+            let opt_id = |s: &str| -> Result<Option<u32>, NastranError> {
+                if s.is_empty() { Ok(None) } else { Ok(Some(parse_nastran_u32(s)?)) }
+            };
+            base.pshells.insert(
+                pid,
+                PShell {
+                    pid,
+                    mid1: opt_id(get(1))?,
+                    t: parse_opt_f64(f, 2, 0.0)?,
+                    mid2: opt_id(get(3))?,
+                    bend_ratio: parse_opt_f64(f, 4, 1.0)?,
+                    mid3: opt_id(get(5))?,
+                    ts_t: parse_opt_f64(f, 6, 0.833_333)?,
+                    nsm: parse_opt_f64(f, 7, 0.0)?,
+                    z1: parse_some_f64(f, 8)?,
+                    z2: parse_some_f64(f, 9)?,
+                    mid4: opt_id(get(10))?,
+                },
+            );
+        }
+        "PCOMP" => {
+            let pid = parse_nastran_u32(get(0))?;
+            let lam = get(7).to_ascii_uppercase();
+            let mut plies: Vec<Ply> = Vec::new();
+            let mut i = 8usize;
+            while i < f.len() {
+                let (sm, st, sth) = (get(i), get(i + 1), get(i + 2));
+                if sm.is_empty() && st.is_empty() && sth.is_empty() {
+                    i += 4;
+                    continue;
+                }
+                let prev = plies.last().copied();
+                let mid = if sm.is_empty() {
+                    prev.map(|p| p.mid).ok_or_else(|| NastranError::fatal_2101("IFP", format!("PCOMP {pid}: first ply needs MID.")))?
+                } else {
+                    parse_nastran_u32(sm)?
+                };
+                let t = if st.is_empty() {
+                    prev.map(|p| p.t).ok_or_else(|| NastranError::fatal_2101("IFP", format!("PCOMP {pid}: first ply needs T.")))?
+                } else {
+                    parse_nastran_f64(st)?
+                };
+                plies.push(Ply { mid, t, theta_deg: parse_opt_f64(f, i + 2, 0.0)? });
+                i += 4;
+            }
+            match lam.as_str() {
+                "" => {}
+                "SYM" => {
+                    let mirrored: Vec<Ply> = plies.iter().rev().copied().collect();
+                    plies.extend(mirrored);
+                }
+                _ => return Err(NastranError::NotImplemented("PCOMP LAM options other than blank/SYM")),
+            }
+            base.pcomps.insert(pid, PComp { pid, z0: parse_some_f64(f, 1)?, nsm: parse_opt_f64(f, 2, 0.0)?, plies });
+        }
+        "CQUAD4" | "CTRIA3" => {
+            let eid = parse_nastran_u32(get(0))?;
+            let pid = if get(1).is_empty() { eid } else { parse_nastran_u32(get(1))? };
+            let nn = if card.name == "CQUAD4" { 4 } else { 3 };
+            let mut g = [0u32; 4];
+            for k in 0..nn {
+                g[k] = parse_nastran_u32(get(2 + k))?;
+            }
+            let th = get(2 + nn);
+            let orient = if th.is_empty() {
+                ShellOrient::Theta(0.0)
+            } else if th.contains('.') || th.contains(['E', 'e', 'D', 'd']) {
+                ShellOrient::Theta(parse_nastran_f64(th)?)
+            } else {
+                ShellOrient::Mcid(parse_nastran_u32(th)?)
+            };
+            let zoffs = parse_opt_f64(f, 3 + nn, 0.0)?;
+            if nn == 4 {
+                base.cquad4s.push(CQuad4 { eid, pid, g, orient, zoffs });
+            } else {
+                base.ctria3s.push(CTria3 { eid, pid, g: [g[0], g[1], g[2]], orient, zoffs });
+            }
+        }
+        "PSOLID" => {
+            let pid = parse_nastran_u32(get(0))?;
+            base.psolids.insert(pid, PSolid { pid, mid: parse_nastran_u32(get(1))? });
+        }
+        "CHEXA" | "CPENTA" | "CTETRA" => {
+            let eid = parse_nastran_u32(get(0))?;
+            let pid = parse_nastran_u32(get(1))?;
+            let raw: Vec<&str> = f.iter().skip(2).map(|s| s.trim()).collect();
+            let last = raw.iter().rposition(|s| !s.is_empty()).map(|p| p + 1).unwrap_or(0);
+            if raw[..last].iter().any(|s| s.is_empty()) {
+                return Err(NastranError::NotImplemented("solid elements with partially deleted mid-side nodes"));
+            }
+            let nodes: Vec<u32> = raw[..last].iter().map(|s| parse_nastran_u32(s)).collect::<Result<_, _>>()?;
+            let kind = match (card.name.as_str(), nodes.len()) {
+                ("CHEXA", 8) => SolidKind::Hexa8,
+                ("CHEXA", 20) => SolidKind::Hexa20,
+                ("CPENTA", 6) => SolidKind::Penta6,
+                ("CPENTA", 15) => SolidKind::Penta15,
+                ("CTETRA", 4) => SolidKind::Tetra4,
+                ("CTETRA", 10) => SolidKind::Tetra10,
+                (name, n) => {
+                    return Err(NastranError::fatal_2101(
+                        "IFP",
+                        format!("{name} {eid} (line {}) has {n} nodes (unsupported topology).", card.line_no),
+                    ));
+                }
+            };
+            base.csolids.push(CSolid { eid, pid, kind, nodes });
+        }
+        "RBE2" => {
+            let eid = parse_nastran_u32(get(0))?;
+            let gn = parse_nastran_u32(get(1))?;
+            let cm = parse_dof_comps(get(2))?;
+            let toks: Vec<String> = f
+                .iter()
+                .skip(3)
+                .map(|s| s.trim().to_string())
+                .take_while(|s| !s.contains('.'))
+                .collect();
+            let mut gm = Vec::new();
+            parse_id_list_with_thru(&toks, 0, &mut gm)?;
+            base.rbe2s.push(Rbe2 { eid, gn, cm, gm });
+        }
+        "RBE3" => {
+            let eid = parse_nastran_u32(get(0))?;
+            let refgrid = parse_nastran_u32(get(2))?;
+            let refc = parse_dof_comps(get(3))?;
+            let toks: Vec<&str> = f.iter().skip(4).map(|s| s.trim()).filter(|s| !s.is_empty()).collect();
+            let mut groups: Vec<Rbe3Group> = Vec::new();
+            let mut k = 0usize;
+            while k < toks.len() {
+                let t = toks[k].to_ascii_uppercase();
+                if t == "UM" {
+                    return Err(NastranError::NotImplemented("RBE3 UM (user-specified dependent DOFs)"));
+                }
+                if t == "ALPHA" || t == "TREF" {
+                    break;
+                }
+                if toks[k].contains('.') {
+                    let weight = parse_nastran_f64(toks[k])?;
+                    let comps = parse_dof_comps(toks.get(k + 1).copied().unwrap_or(""))?;
+                    k += 2;
+                    let mut grids = Vec::new();
+                    while k < toks.len() && !toks[k].contains('.') && !toks[k].chars().next().is_some_and(|c| c.is_ascii_alphabetic()) {
+                        grids.push(parse_nastran_u32(toks[k])?);
+                        k += 1;
+                    }
+                    groups.push(Rbe3Group { weight, comps, grids });
+                } else {
+                    return Err(NastranError::fatal_2101(
+                        "IFP",
+                        format!("RBE3 {eid} (line {}): expected real weight, found '{}'.", card.line_no, toks[k]),
+                    ));
+                }
+            }
+            base.rbe3s.push(Rbe3 { eid, refgrid, refc, groups });
+        }
         "PARAM" => {
             apply_param(bulk_params, get(0), get(1), warnings)?;
         }
@@ -646,6 +969,96 @@ fn parse_bulk_card(
             ));
         }
     }
+    Ok(())
+}
+
+/// Parse a 1D orientation field triple (`X1 X2 X3` vector or `G0` grid) starting at `idx`.
+fn parse_orient_spec(f: &[String], idx: usize) -> Result<CBarOrient, NastranError> {
+    let g = |i: usize| f.get(i).map(|s| s.trim()).unwrap_or("");
+    let (f4, f5, f6) = (g(idx), g(idx + 1), g(idx + 2));
+    if f5.is_empty() && f6.is_empty() && !f4.is_empty() && !f4.contains('.') {
+        Ok(CBarOrient::Grid(parse_nastran_u32(f4)?))
+    } else {
+        Ok(CBarOrient::Vec([parse_opt_f64(f, idx, 0.0)?, parse_opt_f64(f, idx + 1, 0.0)?, parse_opt_f64(f, idx + 2, 0.0)?]))
+    }
+}
+
+/// Parse `PBEAM` (end A + optional intermediate/end-B stations + final shear/warping/offset lines).
+/// Properties are averaged between end A and end B (warning when tapered).
+fn parse_pbeam(
+    f: &[String],
+    pbeams: &mut HashMap<u32, PBeam>,
+    warnings: &mut Vec<String>,
+) -> Result<(), NastranError> {
+    let g = |i: usize| f.get(i).map(|s| s.trim().to_ascii_uppercase()).unwrap_or_default();
+    let pid = parse_nastran_u32(&g(0))?;
+    let mid = parse_nastran_u32(&g(1))?;
+    let a = [
+        parse_opt_f64(f, 2, 0.0)?,
+        parse_opt_f64(f, 3, 0.0)?,
+        parse_opt_f64(f, 4, 0.0)?,
+        parse_opt_f64(f, 5, 0.0)?,
+        parse_opt_f64(f, 6, 0.0)?,
+        parse_opt_f64(f, 7, 0.0)?,
+    ];
+    let mut b = a;
+    let mut idx = 16usize;
+    while idx < f.len() && matches!(g(idx).as_str(), "YES" | "YESA" | "NO") {
+        let so = g(idx);
+        let x = parse_opt_f64(f, idx + 1, 1.0)?;
+        if (x - 1.0).abs() < 1e-12 {
+            for k in 0..6 {
+                b[k] = parse_opt_f64(f, idx + 2 + k, a[k])?;
+            }
+        }
+        idx += if so == "YES" { 16 } else { 8 };
+    }
+    let k1 = parse_opt_f64(f, idx, 1.0)?;
+    let k2 = parse_opt_f64(f, idx + 1, 1.0)?;
+    let nsi_a = parse_opt_f64(f, idx + 4, 0.0)?;
+    let nsi_b = parse_opt_f64(f, idx + 5, nsi_a)?;
+    let cw_a = parse_opt_f64(f, idx + 6, 0.0)?;
+    let cw_b = parse_opt_f64(f, idx + 7, cw_a)?;
+    let m1a = parse_opt_f64(f, idx + 8, 0.0)?;
+    let m2a = parse_opt_f64(f, idx + 9, 0.0)?;
+    let m1b = parse_opt_f64(f, idx + 10, m1a)?;
+    let m2b = parse_opt_f64(f, idx + 11, m2a)?;
+    let n1a = parse_opt_f64(f, idx + 12, 0.0)?;
+    let n2a = parse_opt_f64(f, idx + 13, 0.0)?;
+    let n1b = parse_opt_f64(f, idx + 14, n1a)?;
+    let n2b = parse_opt_f64(f, idx + 15, n2a)?;
+    let tapered = (0..6).any(|k| (a[k] - b[k]).abs() > 1e-12 * a[k].abs().max(1e-300))
+        || cw_a != cw_b
+        || nsi_a != nsi_b
+        || m1a != m1b
+        || m2a != m2b
+        || n1a != n1b
+        || n2a != n2b;
+    if tapered {
+        warnings.push(format!("PBEAM {pid}: tapered section approximated by the average of end A and end B properties."));
+    }
+    let avg = |x: f64, y: f64| 0.5 * (x + y);
+    pbeams.insert(
+        pid,
+        PBeam {
+            pid,
+            mid,
+            area: avg(a[0], b[0]),
+            i1: avg(a[1], b[1]),
+            i2: avg(a[2], b[2]),
+            i12: avg(a[3], b[3]),
+            j: avg(a[4], b[4]),
+            nsm: avg(a[5], b[5]),
+            k1,
+            k2,
+            nsi: avg(nsi_a, nsi_b),
+            cw: avg(cw_a, cw_b),
+            m1: avg(m1a, m1b),
+            m2: avg(m2a, m2b),
+            n1: avg(n1a, n1b),
+            n2: avg(n2a, n2b),
+        },
+    );
     Ok(())
 }
 

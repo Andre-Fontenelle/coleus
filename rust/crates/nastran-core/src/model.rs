@@ -169,6 +169,339 @@ impl Default for EigrlCard {
     }
 }
 
+// ============================================================================
+// Phase 3: Commercial element library & rigid constraint cards
+// ============================================================================
+
+/// Orthotropic plane-stress shell material (`MAT8`).
+#[derive(Copy, Clone, Debug)]
+pub struct Mat8 {
+    pub mid: u32,
+    pub e1: f64,
+    pub e2: f64,
+    pub nu12: f64,
+    pub g12: f64,
+    /// Transverse shear modulus in the 1-Z plane (`None` = blank = rigid in shear).
+    pub g1z: Option<f64>,
+    /// Transverse shear modulus in the 2-Z plane (`None` = blank = rigid in shear).
+    pub g2z: Option<f64>,
+    pub rho: f64,
+}
+
+/// Rod property (`PROD`).
+#[derive(Copy, Clone, Debug)]
+pub struct PRod {
+    pub pid: u32,
+    pub mid: u32,
+    pub area: f64,
+    pub j: f64,
+    pub nsm: f64,
+}
+
+/// Tension/compression/torsion rod (`CROD` references a `PROD`; `CONROD` carries
+/// its own section, stored with `pid = None`).
+#[derive(Copy, Clone, Debug)]
+pub struct CRod {
+    pub eid: u32,
+    pub ga: u32,
+    pub gb: u32,
+    /// `Some(pid)` for `CROD`, `None` for `CONROD` (uses `inline`).
+    pub pid: Option<u32>,
+    /// Inline `CONROD` section (`pid` field unused).
+    pub inline: Option<PRod>,
+}
+
+/// Scalar spring property (`PELAS`).
+#[derive(Copy, Clone, Debug)]
+pub struct PElas {
+    pub pid: u32,
+    pub k: f64,
+    pub ge: f64,
+}
+
+/// Scalar spring (`CELAS1` via `PELAS`, `CELAS2` with inline stiffness).
+/// Components act in each grid's displacement (`CD`) frame; `c = 0` for `SPOINT`s.
+#[derive(Copy, Clone, Debug)]
+pub struct CElas {
+    pub eid: u32,
+    /// `Some(pid)` for `CELAS1`, `None` for `CELAS2`.
+    pub pid: Option<u32>,
+    /// Inline stiffness for `CELAS2`.
+    pub k: f64,
+    pub g1: u32,
+    pub c1: u8,
+    /// `None` => grounded second end.
+    pub g2: Option<u32>,
+    pub c2: u8,
+}
+
+/// Generalized spring/bushing property (`PBUSH`, stiffness `K1..K6` only).
+#[derive(Copy, Clone, Debug)]
+pub struct PBush {
+    pub pid: u32,
+    pub k: [f64; 6],
+}
+
+/// Orientation of a 1D element: explicit vector (in `GA`'s displacement frame) or grid `G0`.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Orient {
+    /// Orientation vector `v` (already resolved to Basic by the parser or caller).
+    Vector([f64; 3]),
+    /// Not specified (allowed for `CBUSH` with `CID` or coincident grids).
+    None,
+}
+
+/// Generalized spring-damper (`CBUSH`).
+#[derive(Copy, Clone, Debug)]
+pub struct CBush {
+    pub eid: u32,
+    pub pid: u32,
+    pub ga: u32,
+    /// `None` => grounded.
+    pub gb: Option<u32>,
+    /// Orientation vector in Basic (used when `cid` is `None`).
+    pub orient: Orient,
+    /// Element coordinate system (`Some(0)` = Basic).
+    pub cid: Option<u32>,
+    /// Spring location as fraction of `GA -> GB` (default `0.5`).
+    pub s: f64,
+}
+
+/// Beam section property (`PBEAM`), constant along the element (end-A/end-B averaged).
+#[derive(Copy, Clone, Debug)]
+pub struct PBeam {
+    pub pid: u32,
+    pub mid: u32,
+    pub area: f64,
+    /// `I1`: bending in plane 1 (about element z).
+    pub i1: f64,
+    /// `I2`: bending in plane 2 (about element y).
+    pub i2: f64,
+    pub i12: f64,
+    pub j: f64,
+    pub nsm: f64,
+    /// Shear stiffness factors (PBEAM default `1.0`; `0.0` => rigid in shear).
+    pub k1: f64,
+    pub k2: f64,
+    /// Non-structural mass moment of inertia per unit length about the NSM CG.
+    pub nsi: f64,
+    /// Warping coefficient `CW` (used only when warping `SPOINT`s `SA`/`SB` are given).
+    pub cw: f64,
+    /// Non-structural mass CG offset from the shear center (element y, z).
+    pub m1: f64,
+    pub m2: f64,
+    /// Neutral-axis offset from the shear center (element y, z).
+    pub n1: f64,
+    pub n2: f64,
+}
+
+impl PBeam {
+    /// Convenience constructor for a doubly-symmetric section (no offsets, no NSM).
+    pub fn simple(pid: u32, mid: u32, area: f64, i1: f64, i2: f64, j: f64) -> Self {
+        Self {
+            pid,
+            mid,
+            area,
+            i1,
+            i2,
+            i12: 0.0,
+            j,
+            nsm: 0.0,
+            k1: 0.0,
+            k2: 0.0,
+            nsi: 0.0,
+            cw: 0.0,
+            m1: 0.0,
+            m2: 0.0,
+            n1: 0.0,
+            n2: 0.0,
+        }
+    }
+}
+
+/// 2-node beam with offsets, pin flags and optional warping `SPOINT`s (`CBEAM`).
+#[derive(Copy, Clone, Debug)]
+pub struct CBeam {
+    pub eid: u32,
+    pub pid: u32,
+    pub ga: u32,
+    pub gb: u32,
+    /// Orientation vector in Basic.
+    pub v: [f64; 3],
+    /// Pin flags at end A / B as bitmasks over element components `1..=6` (`bit c-1`).
+    pub pa: u8,
+    pub pb: u8,
+    /// Rigid offset vectors from GA / GB to the beam ends, in each grid's displacement frame.
+    pub wa: [f64; 3],
+    pub wb: [f64; 3],
+    /// Warping scalar points at end A / B (7th DOF `dtheta_x/dx`).
+    pub sa: Option<u32>,
+    pub sb: Option<u32>,
+}
+
+/// One ply of a `PCOMP` layup (bottom to top).
+#[derive(Copy, Clone, Debug)]
+pub struct Ply {
+    pub mid: u32,
+    pub t: f64,
+    /// Fiber angle in degrees relative to the element material axis.
+    pub theta_deg: f64,
+}
+
+/// Homogeneous shell property (`PSHELL`).
+#[derive(Copy, Clone, Debug)]
+pub struct PShell {
+    pub pid: u32,
+    pub mid1: Option<u32>,
+    pub t: f64,
+    pub mid2: Option<u32>,
+    /// `12 I / T^3` bending stiffness ratio (default `1.0`).
+    pub bend_ratio: f64,
+    pub mid3: Option<u32>,
+    /// `TS / T` transverse shear thickness ratio (default `0.833333`).
+    pub ts_t: f64,
+    pub nsm: f64,
+    /// Fiber distances for stress recovery (default `-T/2`, `+T/2`).
+    pub z1: Option<f64>,
+    pub z2: Option<f64>,
+    pub mid4: Option<u32>,
+}
+
+impl PShell {
+    /// Isotropic plate with membrane, bending and transverse shear all on one `MAT1`.
+    pub fn isotropic(pid: u32, mid: u32, t: f64) -> Self {
+        Self {
+            pid,
+            mid1: Some(mid),
+            t,
+            mid2: Some(mid),
+            bend_ratio: 1.0,
+            mid3: Some(mid),
+            ts_t: 0.833_333,
+            nsm: 0.0,
+            z1: None,
+            z2: None,
+            mid4: None,
+        }
+    }
+}
+
+/// Composite laminate shell property (`PCOMP`).
+#[derive(Clone, Debug)]
+pub struct PComp {
+    pub pid: u32,
+    /// Distance from the reference plane to the bottom surface (default `-T/2`).
+    pub z0: Option<f64>,
+    pub nsm: f64,
+    /// Fully expanded plies (bottom to top; `LAM=SYM` already mirrored).
+    pub plies: Vec<Ply>,
+}
+
+/// In-plane material orientation of a shell element.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum ShellOrient {
+    /// `THETA` in degrees, measured from the `G1 -> G2` edge.
+    Theta(f64),
+    /// Material coordinate system `MCID` (its x-axis projected onto the element).
+    Mcid(u32),
+}
+
+/// 4-node shell (`CQUAD4`, MITC4 + drilling).
+#[derive(Copy, Clone, Debug)]
+pub struct CQuad4 {
+    pub eid: u32,
+    pub pid: u32,
+    pub g: [u32; 4],
+    pub orient: ShellOrient,
+    pub zoffs: f64,
+}
+
+/// 3-node shell (`CTRIA3`, MITC3 + drilling).
+#[derive(Copy, Clone, Debug)]
+pub struct CTria3 {
+    pub eid: u32,
+    pub pid: u32,
+    pub g: [u32; 3],
+    pub orient: ShellOrient,
+    pub zoffs: f64,
+}
+
+/// Solid property (`PSOLID`, isotropic `MAT1`).
+#[derive(Copy, Clone, Debug)]
+pub struct PSolid {
+    pub pid: u32,
+    pub mid: u32,
+}
+
+/// Solid element topology.
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub enum SolidKind {
+    Hexa8,
+    Hexa20,
+    Penta6,
+    Penta15,
+    Tetra4,
+    Tetra10,
+}
+
+impl SolidKind {
+    pub const fn n_nodes(self) -> usize {
+        match self {
+            Self::Hexa8 => 8,
+            Self::Hexa20 => 20,
+            Self::Penta6 => 6,
+            Self::Penta15 => 15,
+            Self::Tetra4 => 4,
+            Self::Tetra10 => 10,
+        }
+    }
+
+    pub const fn card_name(self) -> &'static str {
+        match self {
+            Self::Hexa8 | Self::Hexa20 => "CHEXA",
+            Self::Penta6 | Self::Penta15 => "CPENTA",
+            Self::Tetra4 | Self::Tetra10 => "CTETRA",
+        }
+    }
+}
+
+/// Solid element (`CHEXA`, `CPENTA`, `CTETRA`) with NASTRAN node ordering.
+#[derive(Clone, Debug)]
+pub struct CSolid {
+    pub eid: u32,
+    pub pid: u32,
+    pub kind: SolidKind,
+    pub nodes: Vec<u32>,
+}
+
+/// Rigid element (`RBE2`): dependent grids `gm` follow independent grid `gn` rigidly
+/// on components `cm`.
+#[derive(Clone, Debug)]
+pub struct Rbe2 {
+    pub eid: u32,
+    pub gn: u32,
+    pub cm: Vec<u8>,
+    pub gm: Vec<u32>,
+}
+
+/// One weighted group of independent grids on an `RBE3`.
+#[derive(Clone, Debug)]
+pub struct Rbe3Group {
+    pub weight: f64,
+    pub comps: Vec<u8>,
+    pub grids: Vec<u32>,
+}
+
+/// Interpolation element (`RBE3`): reference grid motion is the weighted
+/// least-squares average of the independent grids.
+#[derive(Clone, Debug)]
+pub struct Rbe3 {
+    pub eid: u32,
+    pub refgrid: u32,
+    pub refc: Vec<u8>,
+    pub groups: Vec<Rbe3Group>,
+}
+
 /// Global NASTRAN `PARAM` settings.
 #[derive(Copy, Clone, Debug)]
 pub struct ModelParams {
@@ -182,6 +515,8 @@ pub struct ModelParams {
     pub epzero: f64,
     /// `PARAM,GRDPNT` (`0` = Basic origin, `-1` = skip GPWG, `> 0` = grid ID).
     pub grdpnt: i32,
+    /// `PARAM,K6ROT`: shell drilling stiffness scale (default `100.0`).
+    pub k6rot: f64,
 }
 
 impl Default for ModelParams {
@@ -192,6 +527,7 @@ impl Default for ModelParams {
             autospc: true,
             epzero: 1e-8,
             grdpnt: 0,
+            k6rot: 100.0,
         }
     }
 }
@@ -208,6 +544,23 @@ pub struct Model {
     pub pbars: HashMap<u32, PBar>,
     pub cbars: Vec<CBar>,
     pub conm2s: Vec<Conm2>,
+    pub mat8s: HashMap<u32, Mat8>,
+    pub prods: HashMap<u32, PRod>,
+    pub crods: Vec<CRod>,
+    pub pelas: HashMap<u32, PElas>,
+    pub celas: Vec<CElas>,
+    pub pbushes: HashMap<u32, PBush>,
+    pub cbushes: Vec<CBush>,
+    pub pbeams: HashMap<u32, PBeam>,
+    pub cbeams: Vec<CBeam>,
+    pub pshells: HashMap<u32, PShell>,
+    pub pcomps: HashMap<u32, PComp>,
+    pub cquad4s: Vec<CQuad4>,
+    pub ctria3s: Vec<CTria3>,
+    pub psolids: HashMap<u32, PSolid>,
+    pub csolids: Vec<CSolid>,
+    pub rbe2s: Vec<Rbe2>,
+    pub rbe3s: Vec<Rbe3>,
     /// `(gid_or_spid, comps)` single-point constraints (`SPC`/`SPC1`).
     pub spcs: Vec<(u32, Vec<u8>)>,
     pub mpcs: Vec<MpcEquation>,

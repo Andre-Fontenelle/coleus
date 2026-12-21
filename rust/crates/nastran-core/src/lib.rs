@@ -2,8 +2,10 @@
 //! `DiagnosticRecorder`, and error types for the NASTRAN SOL 103 Rust core solver.
 
 pub mod coord;
+pub mod dense;
 pub mod diagnostic;
 pub mod model;
+pub mod rigid;
 pub mod uset;
 
 use std::sync::{
@@ -17,9 +19,12 @@ use thiserror::Error;
 pub use coord::{CoordCard, CoordKind, CoordSingularityFallback, CoordTable, EYE3, ResolvedCoord};
 pub use diagnostic::DiagnosticRecorder;
 pub use model::{
-    CBar, Conm2, DOF_LABELS, DeckRequest, EigrlCard, GridTable, Mat1, Model, ModelParams,
-    MpcEquation, MpcTerm, NormMethod, PBar, SubcaseSpec,
+    CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, DOF_LABELS, DeckRequest,
+    EigrlCard, GridTable, Mat1, Mat8, Model, ModelParams, MpcEquation, MpcTerm, NormMethod,
+    Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbe2, Rbe3, Rbe3Group,
+    ShellOrient, SolidKind, SubcaseSpec,
 };
+pub use rigid::{expand_rigid_elements, model_with_rigid_mpcs};
 pub use uset::{ResolvedGeometry, USetTable, build_geometry_and_uset};
 
 macro_rules! define_set_index {

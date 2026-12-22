@@ -766,3 +766,47 @@ fn audit2_c16_negative_corner_jacobian_is_a_warning() {
     let bad: String = flipped.iter().enumerate().map(|(i, h)| hexa(i, h)).collect();
     assert!(refusal(&deck("METHOD = 1\nSPC = 1\n", &format!("{bulk}{bad}")), "inverted element").contains("Jacobian"));
 }
+
+/// AUDIT 2 FINDING C-19 (Low): the f06 left out requested results and mass digits.
+///
+/// - Location: `nastran-sol103/src/ofp.rs:87-97, 142`; `nastran-sol103/src/output/mod.rs:209-212`.
+/// - Defect: (a) SPCFORCES, ELFORCE, STRESS and MEFFMASS requests gave no table and no notice;
+///   (b) the eigenvector table of small models skipped scalar points; (c) mass, CG and inertia
+///   had six fixed decimals.
+/// - Consequence: missing results looked like an unsupported request or a zero, and a mass of
+///   4.565e-5 t printed as 0.000046. The npy files hold no total mass.
+/// - Expected: (a) a notice naming each table; (b) the static shape of the spring chain, 0.75
+///   and 0.5 of the grid motion; (c) at least four correct digits of 4.56e-5 + 6.37 x 7.85e-9.
+#[test]
+fn audit2_c19_f06_reports_missing_tables_spoints_and_small_masses() {
+    let chain = "GRID,1,,0.,0.,0.,,23456\nSPOINT,10,11\nCELAS2,1,1000.,1,1,10\nCELAS2,2,1000.,10,,11\nCELAS2,3,500.,11\n\
+                 CONM2,4,1,,1.\nEIGRL,1,,,1\n";
+    let case = "METHOD = 1\nDISP = ALL\nSPCFORCES = ALL\nELFORCE = ALL\nSTRESS = ALL\nMEFFMASS = ALL\nESE = ALL\n";
+    let (ok, err, f06) = cli("c19a", &deck(case, chain));
+    assert!(ok, "{err}");
+    let rows: Vec<(u32, f64)> = f06
+        .lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            (w.len() > 2 && w[1] == "S").then(|| (w[0].parse().unwrap(), w[2].parse().unwrap()))
+        })
+        .collect();
+    let ids: Vec<u32> = rows.iter().map(|r| r.0).collect();
+    assert_eq!(ids, [10, 11], "scalar points in the f06");
+    assert_close(rows[0].1.abs(), 0.75, 1e-5, "SPOINT 10");
+    assert_close(rows[1].1.abs(), 0.5, 1e-5, "SPOINT 11");
+    for table in ["SPCFORCES", "ELFORCE", "STRESS", "MEFFMASS", "ESE"] {
+        assert!(f06.lines().any(|l| l.contains("NOTICE") && l.contains(table)), "no notice for {table}");
+    }
+    let (_, _, plain) = cli("c19b", &deck("METHOD = 1\nDISP = ALL\n", chain));
+    assert!(!plain.contains("NOTICE"), "notice without a request");
+
+    let small = "MAT1,1,2.1+5,,.3,7.85-9\nPBAR,1,1,6.37,1.,1.,1.\nEIGRL,1,,,1\nGRID,1,,0.,0.,0.,,123456\nGRID,2,,1.,0.,0.\n\
+                 CBAR,1,1,1,2,0.,1.,0.\nCONM2,2,2,,4.56-5\n,4.-6,,4.-6,,,4.-6\n";
+    let (_, _, f06) = cli("c19c", &deck("METHOD = 1\n", small));
+    let line = f06.lines().find(|l| l.contains("Total Weight/Mass")).unwrap();
+    let mass: f64 = line.split("Mass:").nth(1).unwrap().split_whitespace().next().unwrap().parse().unwrap();
+    assert_close(mass, 4.56e-5 + 6.37 * 7.85e-9, 1e-5, "printed mass");
+    let line = f06.lines().find(|l| l.contains("Principal Inertias")).unwrap();
+    assert!(!line.contains("0.000004"), "inertia printed with one digit: {line}");
+}

@@ -78,6 +78,13 @@ const COMMANDS: &[(Action, &[&str])] = &[
     ),
 ];
 
+/// `Quiet` commands that ask for a results table.
+const TABLES: &[&str] = &[
+    "STRAIN", "ELSTRAIN", "STRFIELD", "GPSTRESS", "GPSTRAIN", "GPFORCE", "GPKE", "GPSDCON", "ELSDCON", "ESE", "EKE", "EDE",
+    "OLOAD", "MPCFORCES", "ACCELERATION", "VELOCITY", "SVECTOR", "SDISPLACEMENT", "SVELOCITY", "SACCELERATION", "ELSUM",
+    "WEIGHTCHECK", "GROUNDCHECK", "EQUILIBRIUM", "MODALKE", "MODALSE", "MCFRACTION",
+];
+
 /// Full name and action of a command. Names may be shortened to four or more letters.
 /// `Ok(None)`: unknown. `Err`: the names that an ambiguous abbreviation could mean.
 fn find_command(cmd: &str) -> Result<Option<(&'static str, Action)>, Vec<(&'static str, Action)>> {
@@ -250,6 +257,10 @@ pub fn parse_case_control(lines: &[(usize, String)]) -> Result<ParsedCaseControl
                 return fatal(&format!("{cmd} changes the model or the solution and is not supported. Remove it to run without it."));
             }
             Action::Quiet => {
+                // Remembered only so that the f06 can say that the table is missing.
+                if let (true, Some(v)) = (TABLES.contains(&cmd), rhs) {
+                    record_output_req(&mut target.output_requests, cmd, &v.to_ascii_uppercase());
+                }
                 plotter = cmd == "OUTPUT" && (lhs_up.contains("PLOT") || lhs_up.contains("XYOUT"));
                 continue;
             }

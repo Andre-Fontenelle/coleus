@@ -34,7 +34,7 @@ fn check(name: &str, got: &[f64], target: &[f64], tol: f64) {
 }
 
 fn steel() -> Mat1 {
-    Mat1 { mid: 1, e: 200e9, nu: 0.3, rho: 8000.0 }
+    Mat1 { mid: 1, e: 200e9, nu: 0.3, rho: 8000.0, ..Default::default() }
 }
 
 // ---------------------------------------------------------------------------
@@ -65,11 +65,11 @@ fn plate_elements(model: &mut Model, nx: usize, ny: usize, pid: u32, tri: bool) 
             if tri {
                 // alternate diagonal direction for a symmetric "union-jack"-free pattern
                 let (a, b) = if (i + j) % 2 == 0 { ([g[0], g[1], g[2]], [g[0], g[2], g[3]]) } else { ([g[0], g[1], g[3]], [g[1], g[2], g[3]]) };
-                model.ctria3s.push(CTria3 { eid, pid, g: a, orient: ShellOrient::Theta(0.0), zoffs: 0.0 });
-                model.ctria3s.push(CTria3 { eid: eid + 1, pid, g: b, orient: ShellOrient::Theta(0.0), zoffs: 0.0 });
+                model.ctria3s.push(CTria3 { eid, pid, g: a, orient: ShellOrient::Theta(0.0), zoffs: 0.0, ..Default::default() });
+                model.ctria3s.push(CTria3 { eid: eid + 1, pid, g: b, orient: ShellOrient::Theta(0.0), zoffs: 0.0, ..Default::default() });
                 eid += 2;
             } else {
-                model.cquad4s.push(CQuad4 { eid, pid, g, orient: ShellOrient::Theta(0.0), zoffs: 0.0 });
+                model.cquad4s.push(CQuad4 { eid, pid, g, orient: ShellOrient::Theta(0.0), zoffs: 0.0, ..Default::default() });
                 eid += 1;
             }
         }
@@ -228,7 +228,7 @@ fn solid_bar(kind: SolidKind, nx: usize) -> Model {
     let (mx, my, mz) = (2 * nx + 1, 2 * ny + 1, 2 * nz + 1);
     let lid = |i: usize, j: usize, k: usize| (1 + i + mx * (j + my * k)) as u32;
     let mut m = Model::default();
-    m.materials.insert(1, Mat1 { mid: 1, e: 2.0e11, nu: 0.3, rho: 7800.0 });
+    m.materials.insert(1, Mat1 { mid: 1, e: 2.0e11, nu: 0.3, rho: 7800.0, ..Default::default() });
     m.psolids.insert(1, PSolid { pid: 1, mid: 1 });
     m.params.coupmass = 1;
     let mut used: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
@@ -299,16 +299,16 @@ fn solid_bar(kind: SolidKind, nx: usize) -> Model {
 fn beam_reference() -> Vec<f64> {
     let mut m = Model::default();
     let (e, nu) = (2.0e11, 0.3);
-    m.materials.insert(1, Mat1 { mid: 1, e, nu, rho: 7800.0 });
+    m.materials.insert(1, Mat1 { mid: 1, e, nu, rho: 7800.0, ..Default::default() });
     let kc = 10.0 * (1.0 + nu) / (12.0 + 11.0 * nu);
-    m.pbars.insert(1, PBar { pid: 1, mid: 1, area: 1.0, iz: 1.0 / 12.0, iy: 1.0 / 12.0, j: 0.140577, k1: Some(kc), k2: Some(kc) });
+    m.pbars.insert(1, PBar { pid: 1, mid: 1, area: 1.0, iz: 1.0 / 12.0, iy: 1.0 / 12.0, j: 0.140577, k1: Some(kc), k2: Some(kc), ..Default::default() });
     m.params.coupmass = 1;
     let n = 200;
     for i in 0..=n {
         m.grids.push(i as u32 + 1, [10.0 * i as f64 / n as f64, 0.5, 0.5], 0, 0, &[]);
     }
     for i in 0..n {
-        m.cbars.push(CBar { eid: i as u32 + 1, pid: 1, ga: i as u32 + 1, gb: i as u32 + 2, v: [0.0, 1.0, 0.0] });
+        m.cbars.push(CBar { eid: i as u32 + 1, pid: 1, ga: i as u32 + 1, gb: i as u32 + 2, v: [0.0, 1.0, 0.0], ..Default::default() });
     }
     m.eigrl = EigrlCard { nd: Some(11), ..Default::default() };
     elastic(&solve(&m))
@@ -399,7 +399,7 @@ fn solid_elements_roller_box_dilatational_modes_exact() {
 #[test]
 fn cbeam_warping_torsion_matches_vlasov_closed_form() {
     let (l, n) = (4.0, 40usize);
-    let mat = Mat1 { mid: 1, e: 2.0e11, nu: 0.3, rho: 7850.0 };
+    let mat = Mat1 { mid: 1, e: 2.0e11, nu: 0.3, rho: 7850.0, ..Default::default() };
     let g = mat.e / 2.6;
     let (area, i1, i2, j, cw) = (5.0e-3, 8.0e-5, 2.0e-5, 2.0e-7, 4.0e-8);
     let mut m = Model::default();
@@ -437,7 +437,7 @@ fn cbeam_warping_torsion_matches_vlasov_closed_form() {
 fn crod_celas_cbush_match_closed_form() {
     // Fixed-free CROD bar: f_n = (2n-1)/(4L) sqrt(E/rho)
     let mut m = Model::default();
-    let mat = Mat1 { mid: 1, e: 7.0e10, nu: 0.33, rho: 2700.0 };
+    let mat = Mat1 { mid: 1, e: 7.0e10, nu: 0.33, rho: 2700.0, ..Default::default() };
     m.materials.insert(1, mat);
     m.prods.insert(1, PRod { pid: 1, mid: 1, area: 1e-4, j: 0.0, nsm: 0.0 });
     m.params.coupmass = 1;
@@ -461,8 +461,8 @@ fn crod_celas_cbush_match_closed_form() {
     s.pelas.insert(9, PElas { pid: 9, k: 2.0e4, ge: 0.0 });
     s.celas.push(CElas { eid: 1, pid: None, k: 1.0e4, g1: 50, c1: 0, g2: None, c2: 0 });
     s.celas.push(CElas { eid: 2, pid: Some(9), k: 0.0, g1: 50, c1: 0, g2: Some(1), c2: 1 });
-    s.pbushes.insert(3, PBush { pid: 3, k: [0.0, 4.0e4, 5.0e4, 1.0e3, 1.0e3, 1.0e3] });
-    s.cbushes.push(CBush { eid: 3, pid: 3, ga: 1, gb: None, orient: Orient::None, cid: Some(0), s: 0.5 });
+    s.pbushes.insert(3, PBush { pid: 3, k: [0.0, 4.0e4, 5.0e4, 1.0e3, 1.0e3, 1.0e3], ..Default::default() });
+    s.cbushes.push(CBush { eid: 3, pid: 3, ga: 1, gb: None, orient: Orient::None, cid: Some(0), s: 0.5, ..Default::default() });
     s.conm2s.push(Conm2 { eid: 4, gid: 1, cid: 0, m: 2.0, offset: [0.0; 3], ixx: 0.1, iyy: 0.1, izz: 0.1, iyx: 0.0, izx: 0.0, izy: 0.0 });
     s.mpcs.clear();
     // Lump mass on the SPOINT via a scalar mass: represent with a stiff CELAS-free CONM2 alternative:
@@ -501,7 +501,7 @@ fn mixed_free_model(cd: u32) -> Model {
     let mut m = Model::default();
     m.coords.push(CoordCard { cid: 7, kind: CoordKind::Cylindrical, rid: 0, a: [0.3, -0.2, 0.1], b: [0.5, 0.4, 1.2], c: [1.5, 0.1, 0.0] });
     m.coords.push(CoordCard { cid: 8, kind: CoordKind::Spherical, rid: 0, a: [-1.0, 0.5, -0.5], b: [-0.8, 0.7, 0.5], c: [0.0, 0.0, 0.0] });
-    m.materials.insert(1, Mat1 { mid: 1, e: 7.0e10, nu: 0.33, rho: 2700.0 });
+    m.materials.insert(1, Mat1 { mid: 1, e: 7.0e10, nu: 0.33, rho: 2700.0, ..Default::default() });
     m.pshells.insert(1, PShell::isotropic(1, 1, 0.01));
     m.psolids.insert(2, PSolid { pid: 2, mid: 1 });
     m.pbeams.insert(3, PBeam { nsm: 0.5, m1: 0.01, n2: 0.005, ..PBeam::simple(3, 1, 4e-4, 2e-8, 1e-8, 5e-9) });
@@ -534,8 +534,8 @@ fn mixed_free_model(cd: u32) -> Model {
     m.rbe3s.push(Rbe3 { eid: 800, refgrid: 201, refc: vec![1, 2, 3, 4, 5, 6], groups: vec![Rbe3Group { weight: 1.0, comps: vec![1, 2, 3, 4, 5, 6], grids: vec![200, 25, 24] }] });
     m.conm2s.push(Conm2 { eid: 900, gid: 201, cid: 0, m: 0.3, offset: [0.0, 0.05, 0.0], ixx: 1e-3, iyy: 2e-3, izz: 1e-3, iyx: 0.0, izx: 0.0, izy: 0.0 });
     m.crods.push(CRod { eid: 901, ga: 1, gb: 200, pid: None, inline: Some(PRod { pid: 0, mid: 1, area: 1e-5, j: 0.0, nsm: 0.0 }) });
-    m.pbushes.insert(4, PBush { pid: 4, k: [1e5, 1e5, 1e5, 10.0, 10.0, 10.0] });
-    m.cbushes.push(CBush { eid: 902, pid: 4, ga: 21, gb: Some(103), orient: Orient::None, cid: Some(0), s: 0.5 });
+    m.pbushes.insert(4, PBush { pid: 4, k: [1e5, 1e5, 1e5, 10.0, 10.0, 10.0], ..Default::default() });
+    m.cbushes.push(CBush { eid: 902, pid: 4, ga: 21, gb: Some(103), orient: Orient::None, cid: Some(0), s: 0.5, ..Default::default() });
     m.eigrl = EigrlCard { nd: Some(16), ..Default::default() };
     m
 }
@@ -564,7 +564,7 @@ fn rbe2_rbe3_and_all_elements_invariant_under_rotated_cylindrical_spherical_cd()
 fn free_plate_6x4(zoffs: f64, pid: u32) -> Model {
     let mut m = Model::default();
     plate_grid(&mut m, 6, 4, [[0.0, 0.0], [3.0, 0.0], [3.0, 2.0], [0.0, 2.0]]);
-    m.materials.insert(1, Mat1 { mid: 1, e: 7.0e10, nu: 0.3, rho: 2700.0 });
+    m.materials.insert(1, Mat1 { mid: 1, e: 7.0e10, nu: 0.3, rho: 2700.0, ..Default::default() });
     let g = 7.0e10 / 2.6;
     m.mat8s.insert(2, Mat8 { mid: 2, e1: 7.0e10, e2: 7.0e10, nu12: 0.3, g12: g, g1z: Some(g), g2z: Some(g), rho: 2700.0 });
     m.pshells.insert(1, PShell::isotropic(1, 1, 0.02));

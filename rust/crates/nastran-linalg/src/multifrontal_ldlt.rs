@@ -529,9 +529,12 @@ impl MultifrontalLdlt {
                 );
             };
 
-            // Threshold schedule: standard Duff–Reid u for non-root; at root allow fallback
-            // if all candidates were delayed once (complete symmetric Bunch–Kaufman at root).
-            let mut root_relaxed = false;
+            // The root has no parent to delay to. Columns delayed there are retried after the
+            // others are eliminated; if a whole pass accepts nothing, the threshold is relaxed
+            // to 1e-8, at which the largest remaining entry always gives a 1x1 or 2x2 pivot
+            // unless the matrix holds non-finite values.
+            let mut u_root = threshold;
+            let mut pass_start = 0usize;
 
             // Clean, exact, BLAS-3 blocked Duff–Reid factorization using `updated_to` per column:
             let mut updated_to = vec![0usize; m_f];
@@ -630,7 +633,21 @@ impl MultifrontalLdlt {
                 }
             };
 
-            while p < cand_end {
+            loop {
+                if p >= cand_end {
+                    if !is_root || p >= n_elim {
+                        break;
+                    }
+                    if p == pass_start {
+                        if u_root <= 1e-8 {
+                            break; // non-finite front: reported by `solve_in_place`
+                        }
+                        u_root = 1e-8;
+                    }
+                    pass_start = p;
+                    cand_end = n_elim;
+                }
+
                 // Flush trailing block via SIMD BLAS-3 GEMM every PANEL_BLOCK accepted pivots!
                 if p - panel_start >= PANEL_BLOCK {
                     flush_trailing_gemm(&mut f, &mut updated_to, panel_start, p, &piv_d, &piv_sub);
@@ -640,7 +657,7 @@ impl MultifrontalLdlt {
                 // Update column p to current pivot step
                 update_col(&mut f, &mut updated_to, p, p, &piv_d, &piv_sub);
 
-                let u_cur = if root_relaxed { 1e-8 } else { threshold };
+                let u_cur = if is_root { u_root } else { threshold };
                 let app = f[p * m_f + p];
 
                 // Scan column p across all remaining rows (p+1..m_f)
@@ -802,11 +819,6 @@ impl MultifrontalLdlt {
                 cand_end -= 1;
                 if p < cand_end {
                     swap_front_with_meta(&mut f, &mut front_rows, &mut updated_to, p, cand_end);
-                } else if is_root && !root_relaxed {
-                    // At root supernode, if all remaining candidates were deferred at u=0.01,
-                    // re-open them with relaxed threshold (standard complete pivoting fallback).
-                    cand_end = n_elim;
-                    root_relaxed = true;
                 }
             }
 
@@ -909,6 +921,13 @@ impl IndefiniteFactor for MultifrontalLdlt {
         assert_eq!(rhs.nrows(), n);
         if n == 0 || nrhs == 0 {
             return Ok(());
+        }
+        let eliminated: usize = self.fronts.iter().map(|f| f.n_piv).sum();
+        if eliminated != n {
+            return Err(NastranError::fatal_2101(
+                "DCMP",
+                format!("Indefinite factorization is incomplete ({eliminated} of {n} columns)."),
+            ));
         }
 
         // 1. Permute RHS: x_perm[new] = rhs[perm_fwd[new]]

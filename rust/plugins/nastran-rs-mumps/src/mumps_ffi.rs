@@ -4,100 +4,12 @@
 
 #![cfg(feature = "system-mumps")]
 
-use std::ffi::{c_char, c_int};
+use std::ffi::c_int;
+
+use crate::mumps_struct::DmumpsStrucC;
 
 /// Sequential MUMPS Fortran communicator sentinel (`USE_COMM_WORLD`).
 const USE_COMM_WORLD: c_int = -987654;
-
-/// Subset of `DMUMPS_STRUC_C` (MUMPS 5.6/5.7 ABI). Kept isolated inside this
-/// optional CeCILL-C plugin crate so the core solver wheel never links MUMPS.
-#[repr(C)]
-pub struct DmumpsStrucC {
-    pub sym: c_int,
-    pub par: c_int,
-    pub job: c_int,
-    pub comm_fortran: c_int,
-    pub icntl: [c_int; 60],
-    pub keep: [c_int; 500],
-    pub cntl: [f64; 15],
-    pub dkeep: [f64; 230],
-    pub keep8: [i64; 150],
-    pub n: c_int,
-    pub nblk: c_int,
-    pub nz_alloc: c_int,
-    pub nz: c_int,
-    pub nnz: i64,
-    pub irn: *mut c_int,
-    pub jcn: *mut c_int,
-    pub a: *mut f64,
-    pub nz_loc: c_int,
-    pub nnz_loc: i64,
-    pub irn_loc: *mut c_int,
-    pub jcn_loc: *mut c_int,
-    pub a_loc: *mut f64,
-    pub nelt: c_int,
-    pub eltptr: *mut c_int,
-    pub eltvar: *mut c_int,
-    pub a_elt: *mut f64,
-    pub blkptr: *mut c_int,
-    pub blkvar: *mut c_int,
-    pub perm_in: *mut c_int,
-    pub sym_perm: *mut c_int,
-    pub uns_perm: *mut c_int,
-    pub colsca: *mut f64,
-    pub rowsca: *mut f64,
-    pub colsca_from_mumps: c_int,
-    pub rowsca_from_mumps: c_int,
-    pub colsca_loc: *mut f64,
-    pub rowsca_loc: *mut f64,
-    pub rowind: *mut c_int,
-    pub colind: *mut c_int,
-    pub pivnul_list: *mut c_int,
-    pub mapping: *mut c_int,
-    pub singular_values: *mut f64,
-    pub rhs: *mut f64,
-    pub redrhs: *mut f64,
-    pub rhs_sparse: *mut f64,
-    pub sol_loc: *mut f64,
-    pub rhs_loc: *mut f64,
-    pub irhs_sparse: *mut c_int,
-    pub irhs_ptr: *mut c_int,
-    pub isol_loc: *mut c_int,
-    pub irhs_loc: *mut c_int,
-    pub nrhs: c_int,
-    pub lrhs: c_int,
-    pub lredrhs: c_int,
-    pub nz_rhs: c_int,
-    pub lsol_loc: c_int,
-    pub nloc_rhs: c_int,
-    pub lrhs_loc: c_int,
-    pub nsol_loc: c_int,
-    pub schur_mloc: c_int,
-    pub schur_nloc: c_int,
-    pub schur_lld: c_int,
-    pub mblock: c_int,
-    pub nblock: c_int,
-    pub nprow: c_int,
-    pub npcol: c_int,
-    pub lwk_user: c_int,
-    pub info: [c_int; 80],
-    pub infog: [c_int; 80],
-    pub rinfo: [f64; 40],
-    pub rinfog: [f64; 40],
-    pub deficiency: c_int,
-    pub size_schur: c_int,
-    pub listvar_schur: *mut c_int,
-    pub schur: *mut f64,
-    pub wk_user: *mut f64,
-    pub version_number: [c_char; 32],
-    pub ooc_tmpdir: [c_char; 1024],
-    pub ooc_prefix: [c_char; 256],
-    pub write_problem: [c_char; 1024],
-    pub save_dir: [c_char; 1024],
-    pub save_prefix: [c_char; 256],
-    pub metis_options: [c_int; 40],
-    pub instance_number: c_int,
-}
 
 unsafe extern "C" {
     pub fn dmumps_c(id: *mut DmumpsStrucC);

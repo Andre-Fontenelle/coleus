@@ -50,17 +50,23 @@ impl GridTable {
 }
 
 /// Isotropic linear elastic material (`MAT1`).
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct Mat1 {
     pub mid: u32,
     pub e: f64,
+    /// Shear modulus, only when `E`, `G` and `NU` were all given (`None` => `E / (2 (1 + nu))`).
+    /// Used for torsion and transverse shear, not for solids or in-plane shell behavior.
+    pub g: Option<f64>,
     pub nu: f64,
     pub rho: f64,
 }
 
 impl Mat1 {
-    /// Shear modulus $G = E / (2 (1 + \nu))$ with NASTRAN $\nu > -1$ guard.
+    /// Shear modulus: explicit `G` if given, else $G = E / (2 (1 + \nu))$ with NASTRAN $\nu > -1$ guard.
     pub fn shear_modulus(&self) -> Result<f64, NastranError> {
+        if let Some(g) = self.g {
+            return Ok(g);
+        }
         if !self.nu.is_finite() || self.nu <= -1.0 {
             return Err(NastranError::fatal_2101(
                 "IFP",
@@ -75,7 +81,7 @@ impl Mat1 {
 }
 
 /// Beam section property (`PBAR`) supporting Euler–Bernoulli and optional Timoshenko shear.
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct PBar {
     pub pid: u32,
     pub mid: u32,
@@ -90,16 +96,26 @@ pub struct PBar {
     pub k1: Option<f64>,
     /// Optional Timoshenko shear factor in plane 2 (xz); `None` or `<= 0` => rigid shear (Euler–Bernoulli).
     pub k2: Option<f64>,
+    /// Non-structural mass per unit length.
+    pub nsm: f64,
+    /// Product of inertia `I12` (couples the two bending planes).
+    pub i12: f64,
 }
 
 /// 2-node 3D beam element (`CBAR`).
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct CBar {
     pub eid: u32,
     pub pid: u32,
     pub ga: u32,
     pub gb: u32,
     pub v: [f64; 3],
+    /// Pin flags at end A / B as bitmasks over element components `1..=6` (`bit c-1`).
+    pub pa: u8,
+    pub pb: u8,
+    /// Rigid offset vectors from GA / GB to the bar ends, in each grid's displacement frame.
+    pub wa: [f64; 3],
+    pub wb: [f64; 3],
 }
 
 /// Concentrated mass with CG offset & rotational inertia tensor (`CONM2`).
@@ -235,11 +251,13 @@ pub struct CElas {
     pub c2: u8,
 }
 
-/// Generalized spring/bushing property (`PBUSH`, stiffness `K1..K6` only).
-#[derive(Copy, Clone, Debug)]
+/// Generalized spring/bushing property (`PBUSH`, stiffness `K1..K6` and mass `M`).
+#[derive(Copy, Clone, Debug, Default)]
 pub struct PBush {
     pub pid: u32,
     pub k: [f64; 6],
+    /// Total bushing mass, lumped half to each grid (all to `GA` when grounded).
+    pub m: f64,
 }
 
 /// Orientation of a 1D element: explicit vector (in `GA`'s displacement frame) or grid `G0`.
@@ -263,11 +281,19 @@ pub struct CBush {
     pub orient: Orient,
     /// Element coordinate system (`Some(0)` = Basic).
     pub cid: Option<u32>,
-    /// Spring location as fraction of `GA -> GB` (default `0.5`).
+    /// Spring location as fraction of `GA -> GB` (default `0.5`), used when `offset` is `None`.
     pub s: f64,
+    /// Spring location `S1..S3` relative to `GA` in coordinate system `OCID >= 0`.
+    pub offset: Option<(u32, [f64; 3])>,
 }
 
-/// Beam section property (`PBEAM`), constant along the element (end-A/end-B averaged).
+impl Default for CBush {
+    fn default() -> Self {
+        Self { eid: 0, pid: 0, ga: 0, gb: None, orient: Orient::None, cid: None, s: 0.5, offset: None }
+    }
+}
+
+/// Beam section property (`PBEAM`), constant along the element (length-weighted mean of all stations).
 #[derive(Copy, Clone, Debug)]
 pub struct PBeam {
     pub pid: u32,
@@ -406,24 +432,56 @@ pub enum ShellOrient {
     Mcid(u32),
 }
 
+impl Default for ShellOrient {
+    fn default() -> Self {
+        Self::Theta(0.0)
+    }
+}
+
+/// Corner thicknesses `T1..T4` of a shell element (all blank = use the `PSHELL` thickness).
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+pub struct CornerThickness {
+    /// `TFLAG = 1`: the values are fractions of the `PSHELL` thickness.
+    pub relative: bool,
+    pub t: [Option<f64>; 4],
+}
+
+impl CornerThickness {
+    pub fn is_blank(&self) -> bool {
+        self.t.iter().all(Option::is_none)
+    }
+
+    /// Thickness at each corner for a property of thickness `t_prop` (blank corner => `t_prop`).
+    pub fn resolve(&self, t_prop: f64) -> [f64; 4] {
+        self.t.map(|t| match t {
+            Some(f) if self.relative => f * t_prop,
+            Some(t) => t,
+            None => t_prop,
+        })
+    }
+}
+
 /// 4-node shell (`CQUAD4`, MITC4 + drilling).
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct CQuad4 {
     pub eid: u32,
     pub pid: u32,
     pub g: [u32; 4],
     pub orient: ShellOrient,
     pub zoffs: f64,
+    pub corner_t: CornerThickness,
 }
 
 /// 3-node shell (`CTRIA3`, MITC3 + drilling).
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, Default)]
 pub struct CTria3 {
     pub eid: u32,
     pub pid: u32,
     pub g: [u32; 3],
     pub orient: ShellOrient,
     pub zoffs: f64,
+    /// `T1..T3` (4th entry unused).
+    pub corner_t: CornerThickness,
 }
 
 /// Solid property (`PSOLID`, isotropic `MAT1`).

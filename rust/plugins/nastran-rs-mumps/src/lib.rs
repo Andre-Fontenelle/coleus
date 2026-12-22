@@ -8,6 +8,7 @@
 //!   via `libloading` is 100% testable without requiring system MUMPS libraries.
 
 pub mod blas_shim;
+pub mod mumps_struct;
 #[cfg(feature = "system-mumps")]
 pub mod mumps_ffi;
 

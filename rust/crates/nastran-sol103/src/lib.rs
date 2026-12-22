@@ -333,9 +333,12 @@ fn run_sol103_deck_inner(
 ) -> Result<Vec<SubcaseResult>, NastranError> {
     let n_sc = deck.subcases.len() as f64;
     let mut n_done = 0usize;
-    let mut groups: BTreeMap<(Option<u32>, bool, u64), Vec<usize>> = BTreeMap::new();
+    // Subcases share K and M only if everything that enters their assembly is equal: the MPC
+    // set and the element-level PARAMs. Extend this key when a new PARAM reaches `EMG`/`EMA`.
+    let mut groups: BTreeMap<(Option<u32>, bool, u64, u64), Vec<usize>> = BTreeMap::new();
     for (idx, sc) in deck.subcases.iter().enumerate() {
-        let key = (sc.mpc_sid, sc.params.coupmass > 0, sc.params.wtmass.to_bits());
+        let p = &sc.params;
+        let key = (sc.mpc_sid, p.coupmass > 0, p.wtmass.to_bits(), p.k6rot.to_bits());
         groups.entry(key).or_default().push(idx);
     }
 
@@ -1010,6 +1013,7 @@ mod tests {
                 e: 2.1e11,
                 nu: 0.30,
                 rho: 7850.0,
+                ..Default::default()
             },
         );
         model.pbars.insert(
@@ -1023,6 +1027,7 @@ mod tests {
                 j: rectangular_torsion_j(b, h),
                 k1: None,
                 k2: None,
+                ..Default::default()
             },
         );
         for i in 0..n_elem {
@@ -1032,6 +1037,7 @@ mod tests {
                 ga: (i + 1) as u32,
                 gb: (i + 2) as u32,
                 v: [0.0, 1.0, 0.0],
+                ..Default::default()
             });
         }
         model.params.coupmass = coupmass;
@@ -1174,6 +1180,7 @@ mod tests {
                 ga: base_gid + (i as u32),
                 gb: base_gid + (i as u32) + 1,
                 v: [0.0, 1.0, 0.0],
+                ..Default::default()
             });
         }
         m_two.eigrl = EigrlCard {

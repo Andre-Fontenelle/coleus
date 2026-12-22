@@ -20,14 +20,15 @@ use faer::{Mat, MatRef, Par, Side};
 use nastran_core::{CancellationToken, EigrlCard, Inertia, NastranError, SturmStatus};
 
 use crate::dense_solvers::{
-    ComponentRbBasis, ReadOutput, dense_generalized_eigh_spd, freq_to_eig_bound, symmetrize_dense,
+    ComponentRbBasis, ReadOutput, ZeroModes, dense_generalized_eigh_spd, freq_to_eig_bound,
+    graded_generalized_eigh, split_rigid_body_modes, symmetrize_dense,
 };
 use crate::factor::IndefiniteFactor;
 use crate::faer_spd::{FaerSpdCholesky, FaerSymbolic};
 use crate::lanczos::{
     DetRng, Stage2Diagnosis, analyze_mass_structure, apply_mass, build_equilibration_vec,
-    dgks_m_orthogonalize, eval_mechanism_ratios, format_dominant_dofs, hstack,
-    m_orthonormalize_block, stage2_lobpcg_diagnose, sym_row_max,
+    deflate_and_orthonormalize, dgks_m_orthogonalize, eval_mechanism_ratios, format_dominant_dofs, hstack,
+    stage2_lobpcg_diagnose, sym_row_max,
 };
 use crate::multifrontal_ldlt::{MultifrontalLdlt, MultifrontalSymbolic};
 use crate::ordering::OrderingKind;
@@ -38,6 +39,9 @@ use crate::sym_csc::SymCsc;
 /// Minimum principal-angle sine ($\sin\theta \ge 10^{-6}$ rad) required to accept a
 /// newly converged eigenvector against the globally locked `f64` subspace.
 const PRINCIPAL_ANGLE_DEDUP_SIN: f64 = 1e-6;
+
+/// Rounds of shift-inverted Rayleigh–Ritz allowed to bring all modes within the residual gate.
+const MAX_REFINEMENTS: usize = 4;
 
 /// Indefinite sparse factorization backend for interior shifts and Sturm certification.
 #[derive(Copy, Clone)]
@@ -448,6 +452,81 @@ impl GlobalLockedPool {
     }
 }
 
+/// Rayleigh–Ritz over the columns of `x` with the shift-inverted operator
+/// `A = (K - sigma M)^-1 M` instead of `K`. Returns `(lams, phi, A phi)`, ascending.
+///
+/// Projecting `K` leaves an absolute error proportional to the largest stiffness, which can
+/// swamp the lowest modes when `x` spans many decades. Here the lowest modes have the largest
+/// `theta = 1 / (lambda - sigma)`, so the error is relative to them instead.
+fn shift_invert_rayleigh_ritz(
+    x: &Mat<f64>,
+    fac: &mut ShiftFactor,
+    s_vec: &[f64],
+    sigma: f64,
+    m_aa: &SymCsc<u32>,
+    m_idx_opt: Option<&[usize]>,
+) -> Result<(Vec<f64>, Mat<f64>, Mat<f64>), NastranError> {
+    let na = x.nrows();
+    let mut mx = Mat::<f64>::zeros(na, x.ncols());
+    m_aa.spmv_dense(x.as_ref(), mx.as_mut());
+    let mx_store = match m_idx_opt {
+        Some(idx) => Mat::<f64>::from_fn(idx.len(), x.ncols(), |r, c| mx[(idx[r], c)]),
+        None => mx.clone(),
+    };
+    let (_, y) = fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mx_store.as_ref(), true)?;
+    let y = y.unwrap();
+    let h = symmetrize_dense((mx.transpose() * &y).as_ref());
+    let g = symmetrize_dense((x.transpose() * &mx).as_ref());
+    let (theta, v) = graded_generalized_eigh(h.as_ref(), g.as_ref())?;
+    let lams: Vec<f64> =
+        theta.iter().map(|&t| if t == 0.0 { f64::INFINITY } else { sigma + 1.0 / t }).collect();
+    let mut ord: Vec<usize> = (0..lams.len()).collect();
+    ord.sort_by(|&a, &b| lams[a].total_cmp(&lams[b]));
+    let v = Mat::<f64>::from_fn(v.nrows(), ord.len(), |r, c| v[(r, ord[c])]);
+    Ok((ord.iter().map(|&i| lams[i]).collect(), x * &v, &y * &v))
+}
+
+/// Backward error of one eigenpair: `(global, mode_relative)`. `global` is relative to
+/// `||K|| + |lam| ||M||`, `mode_relative` to the mode's own inertia force `lam M phi`.
+fn eigenpair_residuals(
+    lam: f64,
+    c: usize,
+    phi: &Mat<f64>,
+    k_phi: &Mat<f64>,
+    m_phi: &Mat<f64>,
+    k_frob: f64,
+    m_frob: f64,
+) -> (f64, f64) {
+    let (mut phi2, mut res2, mut mphi2) = (0.0, 0.0, 0.0);
+    for r in 0..phi.nrows() {
+        let (p, mp) = (phi[(r, c)], m_phi[(r, c)]);
+        let d = k_phi[(r, c)] - lam * mp;
+        phi2 += p * p;
+        res2 += d * d;
+        mphi2 += mp * mp;
+    }
+    let (phi_norm, res_norm) = (phi2.sqrt(), res2.sqrt());
+    let global = res_norm / ((k_frob + lam.abs() * m_frob) * phi_norm).max(1e-300);
+    let mode_denom = (lam.abs() * mphi2.sqrt()).max(1e-12 * k_frob * phi_norm).max(1e-300);
+    (global, res_norm / mode_denom)
+}
+
+/// Acceptance gate for elastic modes, waived when `global` is already at round-off level.
+fn fails_elastic_gate((global, mode_rel): (f64, f64)) -> bool {
+    global > 1e-13 && mode_rel > 1e-6
+}
+
+/// `phi^T K phi / sum(|K_ii| phi_i^2) <= 1e-11`, as for rigid-body motions and mechanisms.
+fn has_no_strain(c: usize, phi: &Mat<f64>, k_phi: &Mat<f64>, k_diag: &[f64]) -> bool {
+    let (mut num, mut den) = (0.0, 0.0);
+    for r in 0..phi.nrows() {
+        let p = phi[(r, c)];
+        num += p * k_phi[(r, c)];
+        den += k_diag[r].abs() * p * p;
+    }
+    den <= 0.0 || num.abs() / den <= 1e-11
+}
+
 /// Direction policy for Ritz selection at a given shift $\sigma$.
 #[derive(Copy, Clone, PartialEq)]
 enum ShiftFocus {
@@ -513,16 +592,15 @@ fn run_single_shift_lanczos(
      -> Result<(Mat<f64>, Mat<f64>), NastranError> {
         let r_mat = Mat::<f64>::from_fn(n_store, b, |_, _| rng.next_normal());
         let mr = apply_mass(m_aa, m_idx_opt, r_mat.as_ref());
-        let (mut v, _) = fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mr.as_ref(), false)?;
-        let mut mv = apply_mass(m_aa, m_idx_opt, v.as_ref());
-        dgks_m_orthogonalize(&mut v, &mut mv, &pool.q_blocks, &pool.mq_blocks);
-        dgks_m_orthogonalize(&mut v, &mut mv, q_active, mq_active);
-        Ok(m_orthonormalize_block(
+        let (v, _) = fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mr.as_ref(), false)?;
+        let mv = apply_mass(m_aa, m_idx_opt, v.as_ref());
+        Ok(deflate_and_orthonormalize(
             m_aa,
             m_idx_opt,
             m_scale,
-            v.as_ref(),
-            mv.as_ref(),
+            v,
+            mv,
+            &[(&pool.q_blocks, &pool.mq_blocks), (q_active, mq_active)],
         ))
     };
 
@@ -562,11 +640,15 @@ fn run_single_shift_lanczos(
                 w[(r, c)] = last_aq[(r, c)];
             }
         }
-        let mut mw = apply_mass(m_aa, m_idx_opt, w.as_ref());
-        dgks_m_orthogonalize(&mut w, &mut mw, &pool.q_blocks, &pool.mq_blocks);
-        dgks_m_orthogonalize(&mut w, &mut mw, &q_active, &mq_active);
-        let (mut q_new, mut mq_new) =
-            m_orthonormalize_block(m_aa, m_idx_opt, m_scale, w.as_ref(), mw.as_ref());
+        let mw = apply_mass(m_aa, m_idx_opt, w.as_ref());
+        let (mut q_new, mut mq_new) = deflate_and_orthonormalize(
+            m_aa,
+            m_idx_opt,
+            m_scale,
+            w,
+            mw,
+            &[(&pool.q_blocks, &pool.mq_blocks), (&q_active, &mq_active)],
+        );
 
         // Deflation-triggered fresh random block ONLY when the Krylov frontier completely deflates
         // (`q_new.ncols() == 0`, e.g., after exhausting `b` modes of a multiplicity > b cluster!)
@@ -791,11 +873,16 @@ fn run_single_shift_lanczos(
                         u_keep[(r, dst)] = u[(r, src)];
                     }
                 }
-                let mut yk = &q_mat * &u_keep;
-                let mut myk = &mq_mat * &u_keep;
-                dgks_m_orthogonalize(&mut yk, &mut myk, &pool.q_blocks, &pool.mq_blocks);
-                let (qk, mqk) =
-                    m_orthonormalize_block(m_aa, m_idx_opt, m_scale, yk.as_ref(), myk.as_ref());
+                let yk = &q_mat * &u_keep;
+                let myk = &mq_mat * &u_keep;
+                let (qk, mqk) = deflate_and_orthonormalize(
+                    m_aa,
+                    m_idx_opt,
+                    m_scale,
+                    yk,
+                    myk,
+                    &[(&pool.q_blocks, &pool.mq_blocks)],
+                );
                 if qk.ncols() > 0 {
                     let (aqk, _) =
                         fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mqk.as_ref(), false)?;
@@ -812,11 +899,15 @@ fn run_single_shift_lanczos(
                     r_blk[(r, c)] = last_aq_saved[(r, c)];
                 }
             }
-            let mut mr_blk = apply_mass(m_aa, m_idx_opt, r_blk.as_ref());
-            dgks_m_orthogonalize(&mut r_blk, &mut mr_blk, &pool.q_blocks, &pool.mq_blocks);
-            dgks_m_orthogonalize(&mut r_blk, &mut mr_blk, &q_active, &mq_active);
-            let (qr, mqr) =
-                m_orthonormalize_block(m_aa, m_idx_opt, m_scale, r_blk.as_ref(), mr_blk.as_ref());
+            let mr_blk = apply_mass(m_aa, m_idx_opt, r_blk.as_ref());
+            let (qr, mqr) = deflate_and_orthonormalize(
+                m_aa,
+                m_idx_opt,
+                m_scale,
+                r_blk,
+                mr_blk,
+                &[(&pool.q_blocks, &pool.mq_blocks), (&q_active, &mq_active)],
+            );
             if qr.ncols() > 0 {
                 let (aqr, _) =
                     fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mqr.as_ref(), false)?;
@@ -943,7 +1034,10 @@ pub fn sparse_step8_multi_shift_lanczos(
     let ne_est = mass_info.rank_bound.max(1);
     let mesh_factor = ((ne_est as f64) / 6.0).max(1.0).powi(2);
     let sigma_base_neg = -(1e-4 * lam_diag_min / mesh_factor)
-        .max(1e-15 * lam_diag_max * (ne_est as f64))
+        // Round-off of `K` relative to `M`. Not multiplied by the model size: on fine beam
+        // meshes that put the shift far below the first elastic mode, where Lanczos cannot
+        // tell the lowest modes apart. If this is too small, the x10 ladder below fixes it.
+        .max(1e-15 * lam_diag_max)
         .max(1e-300 * lam_diag_min.max(1.0));
 
     let ordering = symbolic.stats.ordering;
@@ -1644,6 +1738,69 @@ pub fn sparse_step8_multi_shift_lanczos(
         }
     }
 
+    // Modes returned to the caller. Without ND and V2 only the certified interval counts:
+    // converged modes above `sigma_high` may have gaps between them.
+    let sigma_v1_filter = eigrl.v1.map(|v1| freq_to_eig_bound(v1, sigma_low, true));
+    let certified_only = nd_req_opt.is_none() && sigma_v2_opt.is_none();
+    let select = |lams: &[f64]| -> Vec<usize> {
+        let mut kept: Vec<usize> = (0..lams.len())
+            .filter(|&i| {
+                sigma_v1_filter.is_none_or(|sv1| lams[i] >= sv1)
+                    && sigma_v2_opt.is_none_or(|sv2| lams[i] <= sv2)
+                    && !(certified_only && lams[i] > sigma_high)
+            })
+            .collect();
+        if let Some(nd) = nd_req_opt {
+            kept.truncate(nd);
+        }
+        kept
+    };
+    let lam_zero = 1e-2 * sigma_base_neg.abs();
+    let k_frob = k_aa.frobenius_norm();
+    let m_frob = m_aa.frobenius_norm();
+
+    // If the K-projected Rayleigh–Ritz left a mode short of the residual gate, repeat it with
+    // the shift-inverted operator at `sigma_low`.
+    let images = |phi: &Mat<f64>| {
+        let mut k_phi = Mat::<f64>::zeros(na, phi.ncols());
+        let mut m_phi = Mat::<f64>::zeros(na, phi.ncols());
+        k_aa.spmv_dense(phi.as_ref(), k_phi.as_mut());
+        m_aa.spmv_dense(phi.as_ref(), m_phi.as_mut());
+        (k_phi, m_phi)
+    };
+    let (mut k_phi_all, mut m_phi_all) = images(&phi_all);
+    let inaccurate = |lams: &[f64], phi: &Mat<f64>, k_phi: &Mat<f64>, m_phi: &Mat<f64>| {
+        select(lams).into_iter().any(|c| {
+            fails_elastic_gate(eigenpair_residuals(lams[c], c, phi, k_phi, m_phi, k_frob, m_frob))
+                && !(lams[c].abs() <= lam_zero && has_no_strain(c, phi, k_phi, &k_diag))
+        })
+    };
+    if inaccurate(&rr_lams, &phi_all, &k_phi_all, &m_phi_all) {
+        engine.max_probes = engine.max_probes.max(engine.probes_used + 3);
+        if let Some((s_used, _, mut fac, sv)) = engine.probe_sturm_count(sigma_low, -1.0)? {
+            shifts_used += 1;
+            let mut x = hstack(na, &pool.x_full_cols);
+            for _ in 0..MAX_REFINEMENTS {
+                let (lams, phi, a_phi) =
+                    shift_invert_rayleigh_ritz(&x, &mut fac, &sv, s_used, m_aa, m_idx_opt)?;
+                (rr_lams, phi_all) = (lams, phi);
+                (k_phi_all, m_phi_all) = images(&phi_all);
+                if !inaccurate(&rr_lams, &phi_all, &k_phi_all, &m_phi_all) {
+                    break;
+                }
+                // Block inverse iteration: damps what the pool does not contain.
+                x = a_phi;
+                for col in x.col_iter_mut() {
+                    let norm = col.norm_l2();
+                    if norm > 0.0 {
+                        col.iter_mut().for_each(|v| *v /= norm);
+                    }
+                }
+            }
+            engine.reclaim_spd_sym(fac);
+        }
+    }
+
     // Drop symbolic structures explicitly before Step 9!
     drop(engine);
 
@@ -1701,46 +1858,32 @@ pub fn sparse_step8_multi_shift_lanczos(
         ),
     };
 
-    let sigma_v1_filter = eigrl.v1.map(|v1| freq_to_eig_bound(v1, sigma_low, true));
-    let mut kept: Vec<usize> = Vec::new();
-    for (idx, &lam) in rr_lams.iter().enumerate() {
-        if let Some(sv1) = sigma_v1_filter
-            && lam < sv1
-        {
-            continue;
-        }
-        if let Some(sv2) = sigma_v2_opt
-            && lam > sv2
-        {
-            continue;
-        }
-        kept.push(idx);
-    }
-    if let Some(nd) = nd_req_opt {
-        kept.truncate(nd);
-    }
-
-    let n_ext = kept.len();
-    let mut eigenvalues = Vec::with_capacity(n_ext);
-    let mut phi_a = Mat::<f64>::zeros(na, n_ext);
-    for (dst, &src) in kept.iter().enumerate() {
-        eigenvalues.push(rr_lams[src]);
-        for r in 0..na {
-            phi_a[(r, dst)] = phi_all[(r, src)];
-        }
-    }
-
-    // Compute K * Phi_a and M * Phi_a once for RB classification + residuals
-    let mut k_phi = Mat::<f64>::zeros(na, n_ext);
-    let mut m_phi = Mat::<f64>::zeros(na, n_ext);
-    if n_ext > 0 {
-        k_aa.spmv_dense(phi_a.as_ref(), k_phi.as_mut());
-        m_aa.spmv_dense(phi_a.as_ref(), m_phi.as_mut());
-    }
-
+    // Separate rigid-body motions from mechanisms before the ND cut, so ND cannot split them.
+    let no_strain: Vec<bool> =
+        (0..rr_lams.len()).map(|c| has_no_strain(c, &phi_all, &k_phi_all, &k_diag)).collect();
+    drop((k_phi_all, m_phi_all));
     let rb_basis = ComponentRbBasis::build(k_aa, d_a);
-    let k_frob = k_aa.frobenius_norm();
-    let m_frob = m_aa.frobenius_norm();
+    let ZeroModes { zero, rigid } = split_rigid_body_modes(
+        &no_strain,
+        lam_zero,
+        &mut rr_lams,
+        &mut phi_all,
+        rb_basis.as_ref(),
+        k_aa,
+        m_aa,
+    );
+
+    let kept = select(&rr_lams);
+    let n_ext = kept.len();
+    if n_ext == 0 && sturm_status != SturmStatus::Verified {
+        return Err(NastranError::fatal_2101(
+            "READ",
+            format!("No eigenvalues found, although modes exist or could not be ruled out: {sturm_detail}"),
+        ));
+    }
+    let eigenvalues: Vec<f64> = kept.iter().map(|&i| rr_lams[i]).collect();
+    let phi_a = Mat::<f64>::from_fn(na, n_ext, |r, c| phi_all[(r, kept[c])]);
+    let (k_phi, m_phi) = images(&phi_a);
 
     let mut is_rigid_body = Vec::with_capacity(n_ext);
     let mut is_negative_eig = Vec::with_capacity(n_ext);
@@ -1757,40 +1900,12 @@ pub fn sparse_step8_multi_shift_lanczos(
 
     for c in 0..n_ext {
         let lam = eigenvalues[c];
-        let mut strain_num = 0.0;
-        let mut strain_den = 0.0;
-        let mut phi_norm2 = 0.0;
-        let mut res2 = 0.0;
-        let mut mphi2 = 0.0;
-
-        for r in 0..na {
-            let p = phi_a[(r, c)];
-            let kp = k_phi[(r, c)];
-            let mp = m_phi[(r, c)];
-            strain_num += p * kp;
-            strain_den += k_diag[r].abs() * p * p;
-            phi_norm2 += p * p;
-            let d = kp - lam * mp;
-            res2 += d * d;
-            mphi2 += mp * mp;
-        }
-        let phi_norm = phi_norm2.sqrt();
-        let res_norm = res2.sqrt();
-        let global_res = res_norm / ((k_frob + lam.abs() * m_frob) * phi_norm).max(1e-300);
+        let is_zero = zero[kept[c]];
+        let res = eigenpair_residuals(lam, c, &phi_a, &k_phi, &m_phi, k_frob, m_frob);
+        let (global_res, mode_rel) = res;
         residuals.push(global_res);
-
-        let eta = if strain_den > 0.0 {
-            strain_num.abs() / strain_den
-        } else {
-            0.0
-        };
-        let mut rb = eta <= 1e-11;
-        if rb && let Some(ref basis) = rb_basis {
-            let r_kin = basis.relative_kinematic_error(|r| phi_a[(r, c)], phi_norm);
-            rb &= r_kin <= 1e-4;
-        }
-        is_rigid_body.push(rb);
-        is_negative_eig.push(lam < 0.0 && !rb);
+        is_rigid_body.push(rigid[kept[c]]);
+        is_negative_eig.push(lam < 0.0 && !is_zero);
 
         if global_res > 1e-6 {
             return Err(NastranError::fatal_2101(
@@ -1801,20 +1916,14 @@ pub fn sparse_step8_multi_shift_lanczos(
                 ),
             ));
         }
-        if !rb && global_res > 1e-13 {
-            let mode_denom = (lam.abs() * mphi2.sqrt())
-                .max(1e-12 * k_frob * phi_norm)
-                .max(1e-300);
-            let mode_rel = res_norm / mode_denom;
-            if mode_rel > 1e-6 {
-                return Err(NastranError::fatal_2101(
-                    "READ",
-                    format!(
-                        "Multi-Shift Block Lanczos elastic mode {} (lam={lam:.4e}, global_res={global_res:.2e}) failed mode-relative residual gate ({mode_rel:.2e} > 1e-6).",
-                        c + 1,
-                    ),
-                ));
-            }
+        if !is_zero && fails_elastic_gate(res) {
+            return Err(NastranError::fatal_2101(
+                "READ",
+                format!(
+                    "Multi-Shift Block Lanczos elastic mode {} (lam={lam:.4e}, global_res={global_res:.2e}) failed mode-relative residual gate ({mode_rel:.2e} > 1e-6).",
+                    c + 1,
+                ),
+            ));
         }
     }
 

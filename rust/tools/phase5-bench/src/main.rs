@@ -90,7 +90,7 @@ fn mib(b: usize) -> f64 {
 // ---------------------------------------------------------------------------
 
 fn steel() -> Mat1 {
-    Mat1 { mid: 1, e: 2.1e11, nu: 0.3, rho: 7850.0 }
+    Mat1 { mid: 1, e: 2.1e11, nu: 0.3, rho: 7850.0, ..Default::default() }
 }
 
 /// Thin-walled circular cylinder (`CQUAD4`, 6 DOF/grid), radius `r`, length `len`,
@@ -113,7 +113,7 @@ fn gen_shell(nc: usize, nz: usize, r: f64, len: f64, t: f64) -> Model {
         for i in 0..nc {
             let i1 = (i + 1) % nc;
             let g = [gid(i, k), gid(i1, k), gid(i1, k + 1), gid(i, k + 1)];
-            m.cquad4s.push(CQuad4 { eid, pid: 1, g, orient: ShellOrient::Theta(0.0), zoffs: 0.0 });
+            m.cquad4s.push(CQuad4 { eid, pid: 1, g, orient: ShellOrient::Theta(0.0), zoffs: 0.0, ..Default::default() });
             eid += 1;
         }
     }

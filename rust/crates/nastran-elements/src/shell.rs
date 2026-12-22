@@ -29,7 +29,7 @@
 //! transverse shear (Kirchhoff limit), realized as a penalty `1e3 * 12 * D_max / A_e`.
 
 use nastran_core::{
-    CQuad4, CTria3, GIdx, Model, NastranError, PComp, PShell, ResolvedGeometry, ShellOrient,
+    CQuad4, CTria3, CornerThickness, GIdx, Model, NastranError, PComp, PShell, ResolvedGeometry, ShellOrient,
     USetTable,
 };
 
@@ -296,9 +296,23 @@ fn pcomp_section(model: &Model, p: &PComp, th_mat: f64, zoffs: f64) -> Result<Sh
     Ok(sec)
 }
 
-fn section_for(model: &Model, pid: u32, eid: u32, th_mat: f64, zoffs: f64) -> Result<ShellSection, NastranError> {
+/// Section of one element. Corner thicknesses override the `PSHELL` thickness with their
+/// average over the `nn` corners; they do not apply to `PCOMP`.
+fn section_for(
+    model: &Model,
+    pid: u32,
+    eid: u32,
+    th_mat: f64,
+    zoffs: f64,
+    corner_t: &CornerThickness,
+    nn: usize,
+) -> Result<ShellSection, NastranError> {
     if let Some(p) = model.pshells.get(&pid) {
-        return pshell_section(model, p, th_mat, zoffs);
+        if corner_t.is_blank() {
+            return pshell_section(model, p, th_mat, zoffs);
+        }
+        let t = corner_t.resolve(p.t)[..nn].iter().sum::<f64>() / nn as f64;
+        return pshell_section(model, &PShell { t, ..*p }, th_mat, zoffs);
     }
     if let Some(p) = model.pcomps.get(&pid) {
         return pcomp_section(model, p, th_mat, zoffs);
@@ -614,7 +628,7 @@ struct ShellLocal {
 
 fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, coupmass: i32) -> Result<ShellLocal, NastranError> {
     let sg = shell_geometry("CQUAD4", el.eid, &el.g, el.orient, geom, uset)?;
-    let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs)?;
+    let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs, &el.corner_t, 4)?;
     let c6 = section_matrix(&sec);
     let gp = crate::util::gauss_legendre(2);
     // element area for shear penalty
@@ -721,7 +735,7 @@ fn t3_rows(xy: &[[f64; 2]], r: f64, s: f64) -> (PointB, DMat, f64) {
 
 fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, coupmass: i32) -> Result<ShellLocal, NastranError> {
     let sg = shell_geometry("CTRIA3", el.eid, &el.g, el.orient, geom, uset)?;
-    let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs)?;
+    let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs, &el.corner_t, 3)?;
     let c6 = section_matrix(&sec);
     let xy = &sg.xy;
     let area2 = (xy[1][0] - xy[0][0]) * (xy[2][1] - xy[0][1]) - (xy[2][0] - xy[0][0]) * (xy[1][1] - xy[0][1]);
@@ -866,7 +880,7 @@ mod tests {
         for (i, p) in pts.iter().enumerate() {
             m.grids.push((i + 1) as u32, *p, 0, 0, &[]);
         }
-        m.materials.insert(1, Mat1 { mid: 1, e: 7.0e10, nu: 0.33, rho: 2700.0 });
+        m.materials.insert(1, Mat1 { mid: 1, e: 7.0e10, nu: 0.33, rho: 2700.0, ..Default::default() });
         m.mat8s.insert(2, Mat8 { mid: 2, e1: 1.4e11, e2: 9e9, nu12: 0.3, g12: 5e9, g1z: Some(5e9), g2z: Some(3e9), rho: 1600.0 });
         m.pshells.insert(1, PShell::isotropic(1, 1, 0.01));
         m.pcomps.insert(
@@ -892,12 +906,12 @@ mod tests {
         model.params.coupmass = 1;
         let (geom, uset) = build_geometry_and_uset(&model, false).unwrap();
         for (pid, zoffs) in [(1u32, 0.0), (1, 0.004), (2, 0.0), (2, -0.003)] {
-            let q = CQuad4 { eid: 1, pid, g: [1, 2, 3, 4], orient: ShellOrient::Theta(10.0), zoffs };
+            let q = CQuad4 { eid: 1, pid, g: [1, 2, 3, 4], orient: ShellOrient::Theta(10.0), zoffs, ..Default::default() };
             let em = cquad4_matrices(&q, &model, &geom, &uset).unwrap();
             let lay: Vec<_> = pts.iter().map(|&p| (p, 6)).collect();
             let res = rigid_body_residuals(em.k.as_ref().unwrap(), &lay);
             assert!(res.iter().all(|&r| r < 1e-12), "CQUAD4 pid={pid} zoffs={zoffs} RB {res:?}");
-            let t = CTria3 { eid: 2, pid, g: [1, 2, 3], orient: ShellOrient::Theta(0.0), zoffs };
+            let t = CTria3 { eid: 2, pid, g: [1, 2, 3], orient: ShellOrient::Theta(0.0), zoffs, ..Default::default() };
             let em = ctria3_matrices(&t, &model, &geom, &uset).unwrap();
             let res = rigid_body_residuals(em.k.as_ref().unwrap(), &lay[..3]);
             assert!(res.iter().all(|&r| r < 1e-12), "CTRIA3 pid={pid} RB {res:?}");
@@ -919,7 +933,7 @@ mod tests {
         let n = 6 * pts.len();
         let mut kg = DMat::zeros(n, n);
         for (e, g) in quads.iter().enumerate() {
-            let q = CQuad4 { eid: e as u32 + 1, pid: 1, g: *g, orient: ShellOrient::Theta(0.0), zoffs: 0.0 };
+            let q = CQuad4 { eid: e as u32 + 1, pid: 1, g: *g, orient: ShellOrient::Theta(0.0), zoffs: 0.0, ..Default::default() };
             let em = cquad4_matrices(&q, &model, &geom, &uset).unwrap();
             let k = em.k.unwrap();
             for (a, da) in em.dofs.iter().enumerate() {
@@ -955,7 +969,7 @@ mod tests {
         let mut model = base_model(&pts);
         model.params.coupmass = 1;
         let (geom, uset) = build_geometry_and_uset(&model, false).unwrap();
-        let q = CQuad4 { eid: 1, pid: 1, g: [1, 2, 3, 4], orient: ShellOrient::Theta(0.0), zoffs: 0.02 };
+        let q = CQuad4 { eid: 1, pid: 1, g: [1, 2, 3, 4], orient: ShellOrient::Theta(0.0), zoffs: 0.02, ..Default::default() };
         let m = cquad4_matrices(&q, &model, &geom, &uset).unwrap().m.unwrap();
         let mut phi = vec![0.0; 24];
         for i in 0..4 {
@@ -979,8 +993,8 @@ mod tests {
             let pts: Vec<[f64; 3]> = uv.iter().map(|p| [p[0], p[1] * r.cos(), p[1] * r.sin()]).collect();
             let model = base_model(&pts);
             let (geom, uset) = build_geometry_and_uset(&model, false).unwrap();
-            let q = CQuad4 { eid: 1, pid: 1, g: [1, 2, 3, 4], orient: ShellOrient::Theta(0.0), zoffs: 0.0 };
-            let t = CTria3 { eid: 2, pid: 1, g: [1, 2, 3], orient: ShellOrient::Theta(0.0), zoffs: 0.0 };
+            let q = CQuad4 { eid: 1, pid: 1, g: [1, 2, 3, 4], orient: ShellOrient::Theta(0.0), zoffs: 0.0, ..Default::default() };
+            let t = CTria3 { eid: 2, pid: 1, g: [1, 2, 3], orient: ShellOrient::Theta(0.0), zoffs: 0.0, ..Default::default() };
             for em in [cquad4_matrices(&q, &model, &geom, &uset).unwrap(), ctria3_matrices(&t, &model, &geom, &uset).unwrap()] {
                 let m = em.m.unwrap();
                 for i in 0..m.rows {

@@ -6,11 +6,11 @@
 //! `CBUSH` spring location) preserve exact rigid-body invariance.
 
 use nastran_core::{
-    CBeam, CBush, CElas, CRod, GIdx, Mat1, NastranError, Orient, PBar, PBeam, PBush, PRod,
+    CBar, CBeam, CBush, CElas, CRod, GIdx, Mat1, NastranError, Orient, PBar, PBeam, PBush, PRod,
     ResolvedGeometry, USetTable,
 };
 
-use crate::cbar::{cbar_local_mass, cbar_local_stiffness};
+use crate::cbar::{Mat12, cbar_local_mass, cbar_local_stiffness};
 use crate::util::{
     DMat, M3, NodeBlock, add3, build_transform, condensation_transform, frame_from_axis_and_vector,
     grid_info, mat3_vec, norm3, rigid_link6, sub3,
@@ -206,7 +206,13 @@ fn bush_setup(
         }
     };
     let s = if el.s.is_finite() { el.s } else { 0.5 };
-    let p = add3(xa, crate::util::scale3(d, s));
+    let p = match el.offset {
+        Some((ocid, x)) => {
+            let (t, _) = geom.coord_table.displacement_frame(el.ga, ocid, xa, false)?;
+            add3(xa, mat3_vec(&t, x))
+        }
+        None => add3(xa, crate::util::scale3(d, s)),
+    };
     let kd = prop.k;
     let mut dofs = Vec::with_capacity(12);
     grid_dofs6(uset, el.ga, &mut dofs)?;
@@ -225,7 +231,7 @@ fn bush_setup(
         }
         (t, k, false)
     } else {
-        let t = build_transform(&[NodeBlock::Grid6 { r, w: [0.0; 3], t_cd: ta }]);
+        let t = build_transform(&[NodeBlock::Grid6 { r, w: sub3(p, xa), t_cd: ta }]);
         let mut k = DMat::zeros(6, 6);
         for i in 0..6 {
             k.set(i, i, kd[i]);
@@ -242,7 +248,17 @@ pub fn cbush_matrices(
     uset: &USetTable,
 ) -> Result<ElemMatrices, NastranError> {
     let s = bush_setup(el, prop, geom, uset)?;
-    Ok(ElemMatrices { k: Some(s.k_loc.congruence(&s.t)), m: None, dofs: s.dofs })
+    // PBUSH M: translational mass at the grids, half to each (all to GA when grounded).
+    let m = (prop.m != 0.0).then(|| {
+        let n = s.dofs.len();
+        let per_grid = prop.m / (n / 6) as f64;
+        let mut m = DMat::zeros(n, n);
+        for i in (0..n).filter(|i| i % 6 < 3) {
+            m.set(i, i, per_grid);
+        }
+        m
+    });
+    Ok(ElemMatrices { k: Some(s.k_loc.congruence(&s.t)), m, dofs: s.dofs })
 }
 
 /// Element-frame spring forces/moments `K_i (d_B - d_A)_i` (grounded: `-K_i d_A`).
@@ -288,8 +304,11 @@ fn local_offset_transform(n: usize, off: [f64; 3]) -> DMat {
     t
 }
 
+/// `card` is `CBEAM`, or `CBAR` for a bar with pin flags or offsets (see [`bar_as_beam`]).
+/// They differ in one respect: a lumped `CBAR` mass has no torsional inertia.
 #[allow(clippy::too_many_arguments)]
 fn beam_setup(
+    card: &str,
     el: &CBeam,
     p: &PBeam,
     mat: &Mat1,
@@ -297,34 +316,17 @@ fn beam_setup(
     uset: &USetTable,
     coupmass: i32,
 ) -> Result<BeamSetup, NastranError> {
-    let (_, xa, ta) = grid_info(geom, el.ga, "CBEAM", el.eid)?;
-    let (_, xb, tb) = grid_info(geom, el.gb, "CBEAM", el.eid)?;
+    let (_, xa, ta) = grid_info(geom, el.ga, card, el.eid)?;
+    let (_, xb, tb) = grid_info(geom, el.gb, card, el.eid)?;
     let wa = mat3_vec(&ta, el.wa);
     let wb = mat3_vec(&tb, el.wb);
     let pa = add3(xa, wa);
     let pb = add3(xb, wb);
-    let (l, r0) = frame_from_axis_and_vector("CBEAM", el.eid, sub3(pb, pa), el.v)?;
+    let (l, r) = frame_from_axis_and_vector(card, el.eid, sub3(pb, pa), el.v)?;
     let g = mat.shear_modulus()?;
 
-    // Principal-axis rotation for I12 != 0 (y' = c y + s z).
-    let alpha = if p.i12 != 0.0 { 0.5 * (2.0 * p.i12).atan2(p.i1 - p.i2) } else { 0.0 };
-    let (c, s) = (alpha.cos(), alpha.sin());
-    let i1 = c * c * p.i1 + 2.0 * c * s * p.i12 + s * s * p.i2;
-    let i2 = s * s * p.i1 - 2.0 * c * s * p.i12 + c * c * p.i2;
-    if i1 < 0.0 || i2 < 0.0 || p.i1 * p.i2 < p.i12 * p.i12 {
-        return Err(NastranError::fatal_2101(
-            "EMG",
-            format!("PBEAM {}: requires I1*I2 >= I12^2 (I1={}, I2={}, I12={}).", p.pid, p.i1, p.i2, p.i12),
-        ));
-    }
-    let r: M3 = [
-        r0[0],
-        [c * r0[1][0] + s * r0[2][0], c * r0[1][1] + s * r0[2][1], c * r0[1][2] + s * r0[2][2]],
-        [-s * r0[1][0] + c * r0[2][0], -s * r0[1][1] + c * r0[2][1], -s * r0[1][2] + c * r0[2][2]],
-    ];
-    let rot = |y: f64, z: f64| [0.0, c * y + s * z, -s * y + c * z];
-    let n_off = rot(p.n1, p.n2);
-    let m_off = rot(p.m1, p.m2);
+    let n_off = [0.0, p.n1, p.n2];
+    let m_off = [0.0, p.m1, p.m2];
 
     let warping = match (el.sa, el.sb) {
         (Some(_), Some(_)) => true,
@@ -340,7 +342,17 @@ fn beam_setup(
 
     // Axial + bending (torsion excluded) about the neutral axis, Timoshenko via K1/K2.
     let shear = |k: f64| if k > 0.0 { Some(k) } else { None };
-    let pbar = PBar { pid: p.pid, mid: p.mid, area: p.area, iz: i1, iy: i2, j: 0.0, k1: shear(p.k1), k2: shear(p.k2) };
+    let pbar = PBar {
+        pid: p.pid,
+        mid: p.mid,
+        area: p.area,
+        iz: p.i1,
+        iy: p.i2,
+        i12: p.i12,
+        k1: shear(p.k1),
+        k2: shear(p.k2),
+        ..Default::default()
+    };
     let k_ab12 = cbar_local_stiffness(mat.e, g, &pbar, l)?;
     let mut k_ab = DMat::zeros(n, n);
     for i in 0..12 {
@@ -391,7 +403,7 @@ fn beam_setup(
         }
         let mut mm = DMat::zeros(n, n);
         if coupmass > 0 {
-            let pb = PBar { pid: 0, mid: 0, area: mu, iz: 0.0, iy: 0.0, j: 0.0, k1: None, k2: None };
+            let pb = PBar { area: mu, ..Default::default() };
             let mc = cbar_local_mass(1.0, &pb, l, 1);
             for i in 0..12 {
                 for j in 0..12 {
@@ -410,7 +422,9 @@ fn beam_setup(
                 for d in 0..3 {
                     mm.set(o + d, o + d, half);
                 }
-                mm.set(o + 3, o + 3, 0.5 * polar * l);
+                if card == "CBEAM" {
+                    mm.set(o + 3, o + 3, 0.5 * polar * l);
+                }
             }
         }
         let tt = local_offset_transform(n, off);
@@ -454,13 +468,15 @@ fn beam_setup(
             drop.push(6 + c);
         }
     }
+    // Releasing a component without stiffness (e.g. torsion with J = 0) changes nothing.
+    drop.retain(|&i| (0..n).any(|j| k_loc.at(i, j) != 0.0));
     if !drop.is_empty() {
         drop.sort_unstable();
         let keep: Vec<usize> = (0..n).filter(|i| !drop.contains(i)).collect();
         let tc = condensation_transform(&k_loc, &keep, &drop).ok_or_else(|| {
             NastranError::fatal_2101(
                 "EMG",
-                format!("CBEAM {}: pin flags PA/PB release a mechanism (singular released block).", el.eid),
+                format!("{card} {}: pin flags PA/PB release a mechanism (singular released block).", el.eid),
             )
         })?;
         let mut sel = DMat::zeros(keep.len(), n);
@@ -507,7 +523,7 @@ pub fn cbeam_matrices(
     uset: &USetTable,
     coupmass: i32,
 ) -> Result<ElemMatrices, NastranError> {
-    let s = beam_setup(el, p, mat, geom, uset, coupmass)?;
+    let s = beam_setup("CBEAM", el, p, mat, geom, uset, coupmass)?;
     Ok(ElemMatrices { k: Some(s.k_loc.congruence(&s.t)), m: Some(s.m_loc.congruence(&s.t)), dofs: s.dofs })
 }
 
@@ -520,8 +536,65 @@ pub fn cbeam_forces(
     uset: &USetTable,
     u_e: &[f64],
 ) -> Result<Vec<f64>, NastranError> {
-    let s = beam_setup(el, p, mat, geom, uset, -1)?;
+    let s = beam_setup("CBEAM", el, p, mat, geom, uset, -1)?;
     Ok(s.k_loc.matvec(&s.t.matvec(u_e)))
+}
+
+/// Express a `CBAR`/`PBAR` pair as the equivalent `CBEAM`/`PBEAM` (no shear center, neutral
+/// axis or NSM offsets; blank `K1`/`K2` = rigid in shear).
+fn bar_as_beam(bar: &CBar, p: &PBar) -> (CBeam, PBeam) {
+    let beam = CBeam {
+        eid: bar.eid,
+        pid: bar.pid,
+        ga: bar.ga,
+        gb: bar.gb,
+        v: bar.v,
+        pa: bar.pa,
+        pb: bar.pb,
+        wa: bar.wa,
+        wb: bar.wb,
+        sa: None,
+        sb: None,
+    };
+    let sec = PBeam {
+        i12: p.i12,
+        nsm: p.nsm,
+        k1: p.k1.unwrap_or(0.0),
+        k2: p.k2.unwrap_or(0.0),
+        ..PBeam::simple(p.pid, p.mid, p.area, p.iz, p.iy, p.j)
+    };
+    (beam, sec)
+}
+
+/// `CBAR` matrices with pin flags and/or offsets.
+pub(crate) fn bar_matrices_general(
+    bar: &CBar,
+    prop: &PBar,
+    mat: &Mat1,
+    geom: &ResolvedGeometry,
+    uset: &USetTable,
+    coupmass: i32,
+) -> Result<([GIdx; 12], Mat12, Mat12), NastranError> {
+    let (el, p) = bar_as_beam(bar, prop);
+    let s = beam_setup("CBAR", &el, &p, mat, geom, uset, coupmass)?;
+    let fixed = |a: DMat| -> Mat12 { std::array::from_fn(|i| std::array::from_fn(|j| a.at(i, j))) };
+    let dofs = std::array::from_fn(|i| s.dofs[i]);
+    Ok((dofs, fixed(s.k_loc.congruence(&s.t)), fixed(s.m_loc.congruence(&s.t))))
+}
+
+/// `CBAR` local end forces with pin flags and/or offsets.
+pub(crate) fn bar_forces_general(
+    bar: &CBar,
+    prop: &PBar,
+    mat: &Mat1,
+    geom: &ResolvedGeometry,
+    uset: &USetTable,
+    u_e: &[f64; 12],
+) -> Result<[f64; 12], NastranError> {
+    let (el, p) = bar_as_beam(bar, prop);
+    let s = beam_setup("CBAR", &el, &p, mat, geom, uset, -1)?;
+    let f = s.k_loc.matvec(&s.t.matvec(u_e));
+    Ok(std::array::from_fn(|i| f[i]))
 }
 
 #[cfg(test)]
@@ -539,7 +612,7 @@ pub(crate) mod tests {
     }
 
     fn mat() -> Mat1 {
-        Mat1 { mid: 1, e: 2.0e11, nu: 0.3, rho: 7800.0 }
+        Mat1 { mid: 1, e: 2.0e11, nu: 0.3, rho: 7800.0, ..Default::default() }
     }
 
     #[test]
@@ -553,8 +626,8 @@ pub(crate) mod tests {
         let res = rigid_body_residuals(em.k.as_ref().unwrap(), &[(xa, 6), (xb, 6)]);
         assert!(res.iter().all(|&r| r < 1e-12), "CROD RB residuals {res:?}");
 
-        let bush = CBush { eid: 2, pid: 1, ga: 1, gb: Some(2), orient: Orient::Vector([0.0, 0.0, 1.0]), cid: None, s: 0.3 };
-        let pb = PBush { pid: 1, k: [1e6, 2e6, 3e6, 4e3, 5e3, 6e3] };
+        let bush = CBush { eid: 2, pid: 1, ga: 1, gb: Some(2), orient: Orient::Vector([0.0, 0.0, 1.0]), cid: None, s: 0.3, ..Default::default() };
+        let pb = PBush { pid: 1, k: [1e6, 2e6, 3e6, 4e3, 5e3, 6e3], ..Default::default() };
         let em = cbush_matrices(&bush, &pb, &geom, &uset).unwrap();
         let res = rigid_body_residuals(em.k.as_ref().unwrap(), &[(xa, 6), (xb, 6)]);
         assert!(res.iter().all(|&r| r < 1e-12), "CBUSH RB residuals {res:?}");
@@ -622,7 +695,7 @@ pub(crate) mod tests {
         let p = PBeam::simple(1, 1, 1e-3, 2e-6, 1e-6, 3e-7);
         let el = CBeam { eid: 1, pid: 1, ga: 1, gb: 2, v: [0.0, 1.0, 0.0], pa: 0, pb: 0, wa: [0.0; 3], wb: [0.0; 3], sa: None, sb: None };
         let k = cbeam_matrices(&el, &p, &mat(), &geom, &uset, -1).unwrap().k.unwrap();
-        let pbar = PBar { pid: 1, mid: 1, area: 1e-3, iz: 2e-6, iy: 1e-6, j: 3e-7, k1: None, k2: None };
+        let pbar = PBar { pid: 1, mid: 1, area: 1e-3, iz: 2e-6, iy: 1e-6, j: 3e-7, k1: None, k2: None, ..Default::default() };
         let kb = cbar_local_stiffness(2e11, 2e11 / 2.6, &pbar, 2.0).unwrap();
         for i in 0..12 {
             for j in 0..12 {

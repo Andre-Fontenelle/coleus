@@ -1,7 +1,7 @@
 //! Step 4 (`MCE1`, `MCE2`): Sparse BFS-clustered Multi-Point Constraint elimination
 //! and partitioned congruence reduction on lower-triangular `SymCsc<u32>`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 
 use faer::Mat;
 use faer::prelude::Solve;
@@ -341,9 +341,10 @@ fn congruence_reduce_sym(
     let a_mm_full = Csc::from_triplets(nm, nm, &amm_full_trip);
 
     // Precompute sparse columns w_cols[idx] = A_mm * G_m[:, active_cols[idx]]
-    let mut w_cols: Vec<HashMap<u32, f64>> = Vec::with_capacity(active_cols.len());
+    // (ordered maps: summation order must not depend on hashing, or results change per run)
+    let mut w_cols: Vec<BTreeMap<u32, f64>> = Vec::with_capacity(active_cols.len());
     for &j in &active_cols {
-        let mut col_map: HashMap<u32, f64> = HashMap::new();
+        let mut col_map: BTreeMap<u32, f64> = BTreeMap::new();
         for g_idx in g_m.col_ptr[j] as usize..g_m.col_ptr[j + 1] as usize {
             let m_col = g_m.row_idx[g_idx] as usize;
             let g_mj = g_m.values[g_idx];
@@ -369,7 +370,7 @@ fn congruence_reduce_sym(
         if w_j.is_empty() {
             continue;
         }
-        let mut acc: HashMap<usize, f64> = HashMap::new();
+        let mut acc: BTreeMap<usize, f64> = BTreeMap::new();
         for (&m_row, &w_val) in w_j {
             for &(ci_idx, g_val) in &m_row_to_active[m_row as usize] {
                 if ci_idx >= cj_idx {

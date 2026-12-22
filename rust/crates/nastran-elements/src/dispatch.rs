@@ -253,7 +253,7 @@ pub fn recover_element(
             let mat = &model.materials[&prop.mid];
             let mut u = [0.0; 12];
             u.copy_from_slice(&u_e[..12]);
-            Ok(eval_cbar_local_forces(bar, prop, mat, geom, &u)?.to_vec())
+            Ok(eval_cbar_local_forces(bar, prop, mat, geom, uset, &u)?.to_vec())
         }
         ElemRef::Conm2(_) => Ok(Vec::new()),
         ElemRef::CBeam(i) => {
@@ -313,5 +313,29 @@ pub fn recover_element_modes(
 
 /// Non-fatal element quality warnings (mid-side node placement, ...).
 pub fn element_quality_warnings(model: &Model, geom: &ResolvedGeometry) -> Vec<String> {
-    model.csolids.iter().flat_map(|el| solid_quality_warnings(el, geom)).collect()
+    let mut w: Vec<String> = model.csolids.iter().flat_map(|el| solid_quality_warnings(el, geom)).collect();
+    let shells = (model.cquad4s.iter().map(|e| (e.eid, e.pid, 4, e.corner_t)))
+        .chain(model.ctria3s.iter().map(|e| (e.eid, e.pid, 3, e.corner_t)));
+    let (mut tapered, mut ignored) = (Vec::new(), Vec::new());
+    for (eid, pid, nn, ct) in shells.filter(|s| !s.3.is_blank()) {
+        match model.pshells.get(&pid) {
+            Some(p) => {
+                let t = ct.resolve(p.t);
+                if t[..nn].iter().any(|v| (v - t[0]).abs() > 1e-9 * t[0].abs()) {
+                    tapered.push(eid);
+                }
+            }
+            None => ignored.push(eid),
+        }
+    }
+    if let Some(first) = tapered.first() {
+        w.push(format!(
+            "{} shell element(s) with different corner thicknesses use their average thickness (first: {first}).",
+            tapered.len()
+        ));
+    }
+    if let Some(first) = ignored.first() {
+        w.push(format!("Corner thicknesses ignored on {} PCOMP shell element(s) (first: {first}).", ignored.len()));
+    }
+    w
 }

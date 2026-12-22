@@ -63,7 +63,19 @@ fn main() {
             eprintln!("[{:5.1}%] step {:2} {:<10} {}", 100.0 * ev.fraction, ev.step, ev.phase, ev.detail);
         }
     };
+    // Print each distinct warning once. Parser warnings come first, so that they are visible
+    // even when the solve fails.
+    let mut shown: Vec<String> = Vec::new();
+    let mut warn = |msgs: &[String]| {
+        for m in msgs {
+            if !shown.contains(m) {
+                eprintln!("USER WARNING MESSAGE: {m}");
+                shown.push(m.clone());
+            }
+        }
+    };
     let subcases = match nastran_bdf::parse_bdf_file(&path).and_then(|deck| {
+        warn(&deck.parse_warnings);
         nastran_sol103::run_sol103_deck_with_progress(&deck, &cfg, &CancellationToken::new(), &progress)
     }) {
         Ok(s) => s,
@@ -74,6 +86,7 @@ fn main() {
     };
 
     for sc in &subcases {
+        warn(&sc.result.warnings);
         println!(
             "SUBCASE {} ({}): {} modes | sturm={} | ema_reused={} | psi_grdpnt={}",
             sc.subcase_id,

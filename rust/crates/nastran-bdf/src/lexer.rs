@@ -258,54 +258,58 @@ pub fn lex_deck(lines: &[(usize, String)]) -> Result<LexedDeck, NastranError> {
     })
 }
 
-/// Extract a fixed-width character slice `[start..end)` safely (handling short lines).
-fn slice_cols(s: &str, start: usize, end: usize) -> String {
-    let bytes = s.as_bytes();
-    if start >= bytes.len() {
+/// Extract the fixed-width character columns `[start..end)` (handling short lines).
+fn slice_cols(s: &[char], start: usize, end: usize) -> String {
+    let hi = end.min(s.len());
+    if start >= hi {
         return String::new();
     }
-    let hi = end.min(bytes.len());
-    s[start..hi].trim().to_string()
+    s[start..hi].iter().collect::<String>().trim().to_string()
 }
 
-/// Parse one Bulk Data physical line into `(field0, middle_fields, cont_tag)`.
-/// Supports free-field (comma), large-field (`*`), and small-field (8-char).
-fn split_bulk_line(raw: &str) -> (String, Vec<String>, String) {
+/// One physical Bulk Data line split into its fields.
+struct BulkLine {
+    /// Card name or continuation tag (field 1).
+    f0: String,
+    /// Data fields: 8, or 4 for large-field lines.
+    mid: Vec<String>,
+    /// Continuation tag (field 10, or field 6 for large-field lines).
+    cont: String,
+    free_field: bool,
+}
+
+/// Split one Bulk Data physical line. Supports free-field (comma), large-field (`*`),
+/// free-field large (both) and small-field (8-char). Anything that would be lost is fatal.
+fn split_bulk_line(raw: &str, line_no: usize) -> Result<BulkLine, NastranError> {
+    let fatal = |msg: String| NastranError::fatal_2101("IFP", format!("Bulk Data line {line_no}: {msg}"));
     let expanded = expand_tabs(raw);
-    if expanded.contains(',') {
-        // Free-field format
-        let parts: Vec<String> = expanded.split(',').map(|p| p.trim().to_string()).collect();
-        let f0 = parts.first().cloned().unwrap_or_default();
-        let mut mid = Vec::with_capacity(8);
-        for k in 1..9 {
-            mid.push(parts.get(k).cloned().unwrap_or_default());
+    let free_field = expanded.contains(',');
+    let chars: Vec<char> = expanded.chars().collect();
+    let used = if free_field { &chars[..] } else { &chars[..chars.len().min(72)] };
+    if let Some(c) = used.iter().find(|c| !c.is_ascii()) {
+        return Err(fatal(format!("non-ASCII character '{c}' in '{}'.", expanded.trim())));
+    }
+    let is_large = |f0: &str| f0.ends_with('*') || f0.starts_with('*');
+
+    if free_field {
+        let parts: Vec<&str> = expanded.split(',').map(str::trim).collect();
+        let f0 = parts[0].to_string();
+        let n = if is_large(&f0) { 4 } else { 8 };
+        let field = |k: usize| parts.get(k).map(|p| p.to_string()).unwrap_or_default();
+        if let Some(extra) = parts.iter().skip(n + 2).find(|p| !p.is_empty()) {
+            return Err(fatal(format!(
+                "'{extra}' is past field {}; continue the card on a new line: '{}'.",
+                n + 2,
+                expanded.trim()
+            )));
         }
-        let cont = parts.get(9).cloned().unwrap_or_default();
-        return (f0, mid, cont);
+        return Ok(BulkLine { mid: (1..=n).map(field).collect(), cont: field(n + 1), f0, free_field });
     }
 
-    let f0 = slice_cols(&expanded, 0, 8);
-    let is_large = f0.ends_with('*') || f0.starts_with('*');
-    if is_large {
-        // Large-field: cols 0..8 (name/tag), then 4 fields of 16 chars each (8..72), cont 72..80
-        let mid = vec![
-            slice_cols(&expanded, 8, 24),
-            slice_cols(&expanded, 24, 40),
-            slice_cols(&expanded, 40, 56),
-            slice_cols(&expanded, 56, 72),
-        ];
-        let cont = slice_cols(&expanded, 72, 80);
-        (f0, mid, cont)
-    } else {
-        // Small-field: cols 0..8, then 8 fields of 8 chars each (8..72), cont 72..80
-        let mut mid = Vec::with_capacity(8);
-        for k in 0..8 {
-            let s = 8 + k * 8;
-            mid.push(slice_cols(&expanded, s, s + 8));
-        }
-        let cont = slice_cols(&expanded, 72, 80);
-        (f0, mid, cont)
-    }
+    let f0 = slice_cols(&chars, 0, 8);
+    let width = if is_large(&f0) { 16 } else { 8 };
+    let mid = (8..72).step_by(width).map(|c| slice_cols(&chars, c, c + width)).collect();
+    Ok(BulkLine { f0, mid, cont: slice_cols(&chars, 72, 80), free_field })
 }
 
 /// Assemble Bulk Data physical lines into logical `RawCard`s with continuation joining.
@@ -314,6 +318,9 @@ fn assemble_bulk_cards(bulk_slice: &[(usize, String)]) -> Result<Vec<RawCard>, N
     // Map expected continuation tag -> index into `cards` (supports non-adjacent explicit tags too!)
     let mut pending_tags: HashMap<String, usize> = HashMap::new();
     let mut last_card_idx: Option<usize> = None;
+    // Field 10 of a free-field line that looks like data (`8`, `1.5`, `THRU`): it must turn out
+    // to be the tag of a continuation line, otherwise a value was put one field too far.
+    let mut suspect_tags: HashMap<String, usize> = HashMap::new();
 
     for (line_no, raw_line) in bulk_slice {
         let stripped = strip_comment(raw_line);
@@ -325,7 +332,13 @@ fn assemble_bulk_cards(bulk_slice: &[(usize, String)]) -> Result<Vec<RawCard>, N
             break;
         }
 
-        let (f0, mid, cont_tag) = split_bulk_line(stripped);
+        let BulkLine { f0, mid, cont: cont_tag, free_field } = split_bulk_line(stripped, *line_no)?;
+        suspect_tags.remove(&f0);
+        let looks_like_data = !cont_tag.starts_with(['+', '*'])
+            && (parse_nastran_f64(&cont_tag).is_ok() || cont_tag.eq_ignore_ascii_case("THRU"));
+        if free_field && looks_like_data {
+            suspect_tags.insert(cont_tag.clone(), *line_no);
+        }
 
         // Determine if this line is a continuation line:
         // 1. Explicit match in `pending_tags` (ignoring leading '+'/'*' difference if normalized, or exact match)
@@ -381,6 +394,13 @@ fn assemble_bulk_cards(bulk_slice: &[(usize, String)]) -> Result<Vec<RawCard>, N
             }
             last_card_idx = Some(card_idx);
         }
+    }
+
+    if let Some((tag, line_no)) = suspect_tags.iter().min_by_key(|(_, ln)| **ln) {
+        return Err(NastranError::fatal_2101(
+            "IFP",
+            format!("Bulk Data line {line_no}: '{tag}' is in the continuation field (field 10), not in a data field; continue the card on a new line."),
+        ));
     }
 
     Ok(cards)

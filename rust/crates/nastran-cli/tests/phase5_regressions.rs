@@ -15,13 +15,13 @@ fn rotated_plate(n: usize, rot_deg: f64) -> Model {
             m.grids.push(id(i, k), [u, v * r.cos(), v * r.sin()], 0, 0, &[]);
         }
     }
-    m.materials.insert(1, Mat1 { mid: 1, e: 2.1e11, nu: 0.3, rho: 7850.0 });
+    m.materials.insert(1, Mat1 { mid: 1, e: 2.1e11, nu: 0.3, rho: 7850.0, ..Default::default() });
     m.pshells.insert(1, PShell::isotropic(1, 1, 0.002));
     let mut eid = 1;
     for k in 0..n {
         for i in 0..n {
             let g = [id(i, k), id(i + 1, k), id(i + 1, k + 1), id(i, k + 1)];
-            m.cquad4s.push(CQuad4 { eid, pid: 1, g, orient: ShellOrient::Theta(0.0), zoffs: 0.0 });
+            m.cquad4s.push(CQuad4 { eid, pid: 1, g, orient: ShellOrient::Theta(0.0), zoffs: 0.0, ..Default::default() });
             eid += 1;
         }
     }

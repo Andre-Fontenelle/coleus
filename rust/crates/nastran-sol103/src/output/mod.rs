@@ -202,6 +202,9 @@ pub fn result_arrays(res: &Sol103Result) -> Vec<NamedArray<'_>> {
 /// in each grid's output (`CD`) frame, as NASTRAN prints them.
 pub fn write_f06<W: Write>(res: &Sol103Result, w: &mut W) -> io::Result<()> {
     let mut w = io::BufWriter::with_capacity(1 << 16, w);
+    for msg in &res.warnings {
+        writeln!(w, " *** USER WARNING MESSAGE: {msg}")?;
+    }
     w.write_all(res.f06_text.as_bytes())?;
     // Small models already carry the eigenvector table in the OFP summary.
     if res.n_modes == 0 || res.f06_text.contains("R E A L   E I G E N V E C T O R S") {

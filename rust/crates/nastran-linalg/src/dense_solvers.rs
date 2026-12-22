@@ -403,6 +403,71 @@ pub fn dense_generalized_eigh_spd(
     Ok((evals, vecs))
 }
 
+/// Solve `H v = theta G v` for a graded, nearly diagonal `H` and `G` close to a scaled identity.
+///
+/// Tridiagonalization-based solvers have an error proportional to the largest `theta`, which is
+/// useless for modes many decades below it. Jacobi rotations stop on `|h_ij| <= tol sqrt(h_ii h_jj)`
+/// and keep small eigenpairs accurate relative to their own size (Demmel & Veselic, 1992).
+pub(crate) fn graded_generalized_eigh(
+    h: MatRef<'_, f64>,
+    g: MatRef<'_, f64>,
+) -> Result<(Vec<f64>, Mat<f64>), NastranError> {
+    const TOL: f64 = 1e-15;
+    const MAX_SWEEPS: usize = 30;
+    let n = h.nrows();
+    let llt = symmetrize_dense(g).llt(Side::Lower).map_err(|_| {
+        NastranError::fatal_2101("READ", "Locked eigenvectors are linearly dependent (refinement).")
+    })?;
+    // A = L^-1 H L^-T
+    let mut z = symmetrize_dense(h);
+    faer::linalg::triangular_solve::solve_lower_triangular_in_place(llt.L(), z.as_mut(), Par::Seq);
+    let mut a = z.transpose().to_owned();
+    faer::linalg::triangular_solve::solve_lower_triangular_in_place(llt.L(), a.as_mut(), Par::Seq);
+    let mut a = symmetrize_dense(a.as_ref());
+    let mut v = Mat::<f64>::identity(n, n);
+
+    let rotate_cols = |m: &mut Mat<f64>, p: usize, q: usize, c: f64, s: f64| {
+        for r in 0..n {
+            let (x, y) = (m[(r, p)], m[(r, q)]);
+            m[(r, p)] = c * x - s * y;
+            m[(r, q)] = s * x + c * y;
+        }
+    };
+    for _ in 0..MAX_SWEEPS {
+        let mut rotated = false;
+        for q in 1..n {
+            for p in 0..q {
+                let (app, aqq, apq) = (a[(p, p)], a[(q, q)], a[(p, q)]);
+                if apq.abs() <= TOL * (app.abs() * aqq.abs()).sqrt() {
+                    continue;
+                }
+                rotated = true;
+                let tau = (aqq - app) / (2.0 * apq);
+                let t = tau.signum() / (tau.abs() + tau.hypot(1.0));
+                let c = 1.0 / t.hypot(1.0);
+                let s = t * c;
+                rotate_cols(&mut a, p, q, c, s);
+                // Same rotation on the rows; `a` stays symmetric.
+                for r in 0..n {
+                    let (x, y) = (a[(p, r)], a[(q, r)]);
+                    a[(p, r)] = c * x - s * y;
+                    a[(q, r)] = s * x + c * y;
+                }
+                a[(p, p)] = app - t * apq;
+                a[(q, q)] = aqq + t * apq;
+                a[(p, q)] = 0.0;
+                a[(q, p)] = 0.0;
+                rotate_cols(&mut v, p, q, c, s);
+            }
+        }
+        if !rotated {
+            break;
+        }
+    }
+    faer::linalg::triangular_solve::solve_upper_triangular_in_place(llt.L().transpose(), v.as_mut(), Par::Seq);
+    Ok(((0..n).map(|i| a[(i, i)]).collect(), v))
+}
+
 /// Per-connected-component orthonormal rigid-body kinematic basis `Q_D^{(c)}`,
 /// supporting both single-body models (6 RB modes) and multi-body disconnected
 /// structures (6 * n_components RB modes) in $O(n_a)$ time.
@@ -482,6 +547,106 @@ impl ComponentRbBasis {
         let err2 = (phi_norm * phi_norm - proj_norm2).max(0.0);
         err2.sqrt() / phi_norm
     }
+}
+
+/// Result of [`split_rigid_body_modes`].
+pub(crate) struct ZeroModes {
+    /// Rigid-body motion or mechanism.
+    pub zero: Vec<bool>,
+    pub rigid: Vec<bool>,
+}
+
+/// Classify the modes without strain energy (`no_strain[i]`) as rigid-body motion or mechanism.
+///
+/// `lam_zero` bounds the eigenvalue of a mechanism. The strain-energy ratio is not enough: on
+/// very fine meshes it is also tiny for real elastic modes, which must never be mixed.
+///
+/// With a mechanism present, the zero-frequency space holds more than rigid-body motion and
+/// the solver may return any basis of it, so single modes can fail the kinematic test although
+/// the space contains all rigid-body motions. In that case the zero-energy columns of `phi`
+/// are rotated (an `M`-orthogonal change of basis inside one eigenspace) so that rigid-body
+/// motions and mechanisms are separate modes, and `lams` is updated to match. Nothing is
+/// changed when every zero-energy mode already passes.
+pub(crate) fn split_rigid_body_modes(
+    no_strain: &[bool],
+    lam_zero: f64,
+    lams: &mut [f64],
+    phi: &mut Mat<f64>,
+    basis: Option<&ComponentRbBasis>,
+    k_aa: &SymCsc<u32>,
+    m_aa: &SymCsc<u32>,
+) -> ZeroModes {
+    const KINEMATIC_TOL: f64 = 1e-4;
+    let Some(basis) = basis else {
+        return ZeroModes { zero: no_strain.to_vec(), rigid: no_strain.to_vec() };
+    };
+    let na = phi.nrows();
+    let is_rigid = |p: &Mat<f64>, c: usize| {
+        let norm = (0..na).map(|r| p[(r, c)] * p[(r, c)]).sum::<f64>().sqrt();
+        basis.relative_kinematic_error(|r| p[(r, c)], norm) <= KINEMATIC_TOL
+    };
+    let mut rb: Vec<bool> = no_strain.iter().enumerate().map(|(c, &z)| z && is_rigid(phi, c)).collect();
+    let zero: Vec<bool> =
+        (0..rb.len()).map(|c| rb[c] || (no_strain[c] && lams[c].abs() <= lam_zero)).collect();
+    let cols: Vec<usize> = (0..zero.len()).filter(|&c| zero[c]).collect();
+    let n_rigid = rb.iter().filter(|&&b| b).count();
+    if n_rigid == cols.len() {
+        return ZeroModes { zero, rigid: rb };
+    }
+
+    // M-orthonormal rigid-body basis R (motions without mass drop out).
+    let n_rb: usize = basis.components.iter().map(|(_, q)| q.ncols()).sum();
+    let mut r_all = Mat::<f64>::zeros(na, n_rb);
+    let mut o = 0;
+    for (verts, q) in &basis.components {
+        for c in 0..q.ncols() {
+            for (loc, &g) in verts.iter().enumerate() {
+                r_all[(g, o)] = q[(loc, c)];
+            }
+            o += 1;
+        }
+    }
+    let mut mr = Mat::<f64>::zeros(na, n_rb);
+    m_aa.spmv_dense(r_all.as_ref(), mr.as_mut());
+    let Ok(g_eig) = symmetrize_dense((r_all.transpose() * &mr).as_ref()).self_adjoint_eigen(Side::Lower) else {
+        return ZeroModes { zero, rigid: rb };
+    };
+    let gs = g_eig.S().column_vector();
+    let gmax = (0..n_rb).map(|i| gs[i]).fold(0.0f64, f64::max);
+    let keep: Vec<usize> = (0..n_rb).filter(|&i| gs[i] > 1e-12 * gmax).collect();
+    let gu = g_eig.U();
+    let w = Mat::<f64>::from_fn(n_rb, keep.len(), |r, c| gu[(r, keep[c])] / gs[keep[c]].sqrt());
+
+    // Eigenvectors of C C^T, C = Phi_z^T M R: eigenvalue 1 = rigid-body motion, below 1 = mechanism.
+    let phi_z = Mat::<f64>::from_fn(na, cols.len(), |r, c| phi[(r, cols[c])]);
+    let c = phi_z.transpose() * &mr * &w;
+    let Ok(eig) = symmetrize_dense((&c * c.transpose()).as_ref()).self_adjoint_eigen(Side::Lower) else {
+        return ZeroModes { zero, rigid: rb };
+    };
+    let rotated = &phi_z * eig.U();
+    let flags: Vec<bool> = (0..cols.len()).map(|c| is_rigid(&rotated, c)).collect();
+    if flags.iter().filter(|&&f| f).count() <= n_rigid {
+        return ZeroModes { zero, rigid: rb };
+    }
+
+    let (mut kr, mut mm) = (Mat::<f64>::zeros(na, cols.len()), Mat::<f64>::zeros(na, cols.len()));
+    k_aa.spmv_dense(rotated.as_ref(), kr.as_mut());
+    m_aa.spmv_dense(rotated.as_ref(), mm.as_mut());
+    let quotient = |c: usize| {
+        let dot = |a: &Mat<f64>| (0..na).map(|r| rotated[(r, c)] * a[(r, c)]).sum::<f64>();
+        dot(&kr) / dot(&mm)
+    };
+    let new_lams: Vec<f64> = (0..cols.len()).map(quotient).collect();
+    let mut order: Vec<usize> = (0..cols.len()).collect();
+    order.sort_by(|&a, &b| new_lams[a].total_cmp(&new_lams[b]));
+    for (&dst, &src) in cols.iter().zip(&order) {
+        lams[dst] = new_lams[src];
+        rb[dst] = flags[src];
+        for r in 0..na {
+            phi[(r, dst)] = rotated[(r, src)];
+        }
+    }
+    ZeroModes { zero, rigid: rb }
 }
 
 /// Build an orthonormal column basis `Q_D` of rigid-body kinematics `D_a` (shape `na x 6`)
@@ -876,33 +1041,35 @@ pub fn dense_step8_solve(
     let mut lams_sorted = Vec::with_capacity(n_all);
     let mut phi_sorted = Mat::<f64>::zeros(na, n_all);
     let mut ext_sorted = Vec::with_capacity(n_all);
-    let mut is_rb_sorted = Vec::with_capacity(n_all);
+    let mut no_strain = Vec::with_capacity(n_all);
 
     for (dst, &src) in order.iter().enumerate() {
         lams_sorted.push(refined[src]);
         ext_sorted.push(ext_rank[src]);
         let mut strain_num = 0.0;
         let mut strain_den = 0.0;
-        let mut phi_norm2 = 0.0;
         for r in 0..na {
             let v = raw_vecs[(r, src)];
             phi_sorted[(r, dst)] = v;
             strain_num += v * k_raw[(r, src)];
             strain_den += diag_k[r] * v * v;
-            phi_norm2 += v * v;
         }
         let eta = if strain_den > 0.0 {
             strain_num.abs() / strain_den
         } else {
             0.0
         };
-        let mut rb = eta <= 1e-11;
-        if rb && let Some(ref basis) = rb_basis {
-            let r_kin = basis.relative_kinematic_error(|r| phi_sorted[(r, dst)], phi_norm2.sqrt());
-            rb &= r_kin <= 1e-4;
-        }
-        is_rb_sorted.push(rb);
+        no_strain.push(eta <= 1e-11);
     }
+    let ZeroModes { zero: is_zero_sorted, rigid: is_rb_sorted } = split_rigid_body_modes(
+        &no_strain,
+        1e-2 * sigma.abs(),
+        &mut lams_sorted,
+        &mut phi_sorted,
+        rb_basis.as_ref(),
+        k_aa_sp,
+        m_aa_sp,
+    );
 
     // Filter by [V1, V2] band and ND
     let mut kept: Vec<usize> = Vec::new();
@@ -924,9 +1091,9 @@ pub fn dense_step8_solve(
     }
 
     let nd_truncated = eigrl.nd.is_some_and(|nd| kept.len() > nd);
-    let (lam_next, is_rb_next) = if nd_truncated {
+    let (lam_next, is_zero_next) = if nd_truncated {
         let idx = kept[eigrl.nd.unwrap()];
-        (Some(lams_sorted[idx]), is_rb_sorted[idx])
+        (Some(lams_sorted[idx]), is_zero_sorted[idx])
     } else {
         (None, false)
     };
@@ -935,6 +1102,7 @@ pub fn dense_step8_solve(
     }
 
     let n_ext = kept.len();
+    let last_is_zero = kept.last().is_some_and(|&i| is_zero_sorted[i]);
     let mut eigenvalues = Vec::with_capacity(n_ext);
     let mut phi_a = Mat::<f64>::zeros(na, n_ext);
     let mut extraction_order = Vec::with_capacity(n_ext);
@@ -947,7 +1115,7 @@ pub fn dense_step8_solve(
         eigenvalues.push(lam);
         extraction_order.push(ext_sorted[src]);
         is_rigid_body.push(rb);
-        is_negative_eig.push(lam < 0.0 && !rb);
+        is_negative_eig.push(lam < 0.0 && !is_zero_sorted[src]);
         for r in 0..na {
             phi_a[(r, dst)] = phi_sorted[(r, src)];
         }
@@ -967,7 +1135,7 @@ pub fn dense_step8_solve(
         && !nd_truncated
     {
         let mut sh = sv2;
-        if is_rigid_body[n_ext - 1] && sh < sigma.abs() {
+        if last_is_zero && sh < sigma.abs() {
             let safe_cap = match lam_next_after_v2 {
                 None => sigma.abs(),
                 Some(ln) => sigma.abs().min(0.5 * ln),
@@ -985,10 +1153,10 @@ pub fn dense_step8_solve(
         }
     } else {
         let lam_last = eigenvalues[n_ext - 1];
-        let (sigma_below, sh) = if is_rigid_body[n_ext - 1] {
+        let (sigma_below, sh) = if last_is_zero {
             let sh_val = if let Some(ln) = lam_next
                 && ln > 0.0
-                && !is_rb_next
+                && !is_zero_next
             {
                 0.5 * ln
             } else {

@@ -610,6 +610,46 @@ pub(crate) fn dgks_m_orthogonalize(
     }
 }
 
+/// Deflate `(v, mv)` against the bases in `against` and `M`-orthonormalize the rest.
+///
+/// When a block lies (almost) entirely in the deflated space, what is left after DGKS is
+/// round-off. Normalizing it alone would bring back copies of the vectors just removed. In
+/// that case the normalized block is deflated once more, and columns that lose most of their
+/// norm are dropped, so a truly exhausted space returns zero columns.
+pub(crate) fn deflate_and_orthonormalize(
+    m_aa: &SymCsc<u32>,
+    m_idx_opt: Option<&[usize]>,
+    m_scale: f64,
+    mut v: Mat<f64>,
+    mut mv: Mat<f64>,
+    against: &[(&[Mat<f64>], &[Mat<f64>])],
+) -> (Mat<f64>, Mat<f64>) {
+    let col_m2 = |v: &Mat<f64>, mv: &Mat<f64>| -> Vec<f64> {
+        (0..v.ncols()).map(|c| (0..v.nrows()).map(|r| v[(r, c)] * mv[(r, c)]).sum()).collect()
+    };
+    let before = col_m2(&v, &mv);
+    for (q, mq) in against {
+        dgks_m_orthogonalize(&mut v, &mut mv, q, mq);
+    }
+    let after = col_m2(&v, &mv);
+    // M-norm reduced below 1e-8 of the original: fewer than half of the digits are left.
+    let mostly_noise = before.iter().zip(&after).any(|(b, a)| *a <= 1e-16 * b);
+    let (q, mq) = m_orthonormalize_block(m_aa, m_idx_opt, m_scale, v.as_ref(), mv.as_ref());
+    if !mostly_noise || q.ncols() == 0 {
+        return (q, mq);
+    }
+    let (mut q2, mut mq2) = (q, mq);
+    for (qb, mqb) in against {
+        dgks_m_orthogonalize(&mut q2, &mut mq2, qb, mqb);
+    }
+    mq2 = apply_mass(m_aa, m_idx_opt, q2.as_ref());
+    let left = col_m2(&q2, &mq2);
+    let keep: Vec<usize> = (0..q2.ncols()).filter(|&c| left[c] > 0.25).collect();
+    let pick = |a: &Mat<f64>| Mat::<f64>::from_fn(a.nrows(), keep.len(), |r, c| a[(r, keep[c])]);
+    let (qk, mqk) = (pick(&q2), pick(&mq2));
+    m_orthonormalize_block(m_aa, m_idx_opt, m_scale, qk.as_ref(), mqk.as_ref())
+}
+
 /// Rank-revealing $M$-orthonormalization of `(v, mv)` using column-scaled Gram
 /// eigendecomposition `G = V^T M V` (SVQB), with strict `null(M)` noise rejection
 /// so zero-mass residual vectors are never amplified into `q_active`.

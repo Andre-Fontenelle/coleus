@@ -554,7 +554,7 @@ mod tests {
     use nastran_core::{Model, build_geometry_and_uset};
 
     fn mat() -> Mat1 {
-        Mat1 { mid: 1, e: 2.0e11, nu: 0.3, rho: 7800.0 }
+        Mat1 { mid: 1, e: 2.0e11, nu: 0.3, rho: 7800.0, ..Default::default() }
     }
 
     fn make(pts: &[[f64; 3]], kind: SolidKind) -> (CSolid, ResolvedGeometry, USetTable) {

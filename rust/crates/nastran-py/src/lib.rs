@@ -588,6 +588,7 @@ fn extract_model_from_py(py_model: &Bound<'_, PyAny>) -> PyResult<Model> {
             e: m_obj.getattr("E")?.extract()?,
             nu: m_obj.getattr("nu")?.extract()?,
             rho: m_obj.getattr("rho")?.extract()?,
+            ..Default::default()
         };
         model.materials.insert(mid, mat);
     }
@@ -604,6 +605,7 @@ fn extract_model_from_py(py_model: &Bound<'_, PyAny>) -> PyResult<Model> {
             j: p_obj.getattr("J")?.extract()?,
             k1: p_obj.getattr("k1").and_then(|v| v.extract()).unwrap_or(None),
             k2: p_obj.getattr("k2").and_then(|v| v.extract()).unwrap_or(None),
+            ..Default::default()
         };
         model.pbars.insert(pid, pbar);
     }
@@ -618,6 +620,7 @@ fn extract_model_from_py(py_model: &Bound<'_, PyAny>) -> PyResult<Model> {
             ga: b_obj.getattr("ga")?.extract()?,
             gb: b_obj.getattr("gb")?.extract()?,
             v: [v.0, v.1, v.2],
+            ..Default::default()
         });
     }
 

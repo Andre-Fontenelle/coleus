@@ -4,6 +4,7 @@
 use nastran_core::{CBar, EYE3, GIdx, Mat1, NastranError, PBar, ResolvedGeometry, USetTable};
 
 use crate::ElementKernel;
+use crate::line::{bar_forces_general, bar_matrices_general};
 
 /// Stack-allocated $12 \times 12$ element matrix stored row-major.
 pub type Mat12 = [[f64; 12]; 12];
@@ -61,6 +62,9 @@ pub fn cbar_frame(
 }
 
 /// 12×12 local `CBAR` stiffness matrix (Euler–Bernoulli, with optional Timoshenko shear `k1`, `k2`).
+///
+/// A nonzero `i12` couples the two bending planes. The matrix always refers to the element
+/// axes, so `K1`/`K2`, pin flags and end forces keep their meaning.
 pub fn cbar_local_stiffness(
     e: f64,
     g: f64,
@@ -91,6 +95,11 @@ pub fn cbar_local_stiffness(
     k[3][9] = -gj;
     k[9][3] = -gj;
     k[9][9] = gj;
+
+    if prop.i12 != 0.0 {
+        coupled_bending(&mut k, e, g, prop, l)?;
+        return Ok(k);
+    }
 
     // Bending in local xy-plane: [uy1=1, rz1=5, uy2=7, rz2=11], theta_z = +du_y/dx
     let phi1 = match prop.k1 {
@@ -137,10 +146,57 @@ pub fn cbar_local_stiffness(
     Ok(k)
 }
 
+/// Add the bending terms of an unsymmetric section (`I12 != 0`).
+///
+/// With `D = E [[I1, I12], [I12, I2]]`, `S = G A diag(K1, K2)` and
+/// `Y = (I + 12/L² D S⁻¹)⁻¹ D`, the usual scalar Timoshenko coefficients become 2×2 blocks:
+/// `12/L³ Y`, `6/L² Y`, `D/L + 3Y/L` (same end) and `-D/L + 3Y/L` (opposite ends).
+/// Blank or nonpositive `K1`/`K2` means rigid in shear (`S⁻¹ = 0`) in that plane.
+fn coupled_bending(k: &mut Mat12, e: f64, g: f64, prop: &PBar, l: f64) -> Result<(), NastranError> {
+    let (i1, i2, i12) = (prop.iz, prop.iy, prop.i12);
+    if i1 < 0.0 || i2 < 0.0 || i1 * i2 < i12 * i12 {
+        return Err(NastranError::fatal_2101(
+            "EMG",
+            format!("PBAR/PBEAM {}: requires I1*I2 >= I12^2 (I1={i1}, I2={i2}, I12={i12}).", prop.pid),
+        ));
+    }
+    let d = [[e * i1, e * i12], [e * i12, e * i2]];
+    let flex = |ks: Option<f64>| match ks {
+        Some(ks) if ks > 0.0 && g > 0.0 && prop.area > 0.0 => 12.0 / (g * ks * prop.area * l * l),
+        _ => 0.0,
+    };
+    let s = [flex(prop.k1), flex(prop.k2)];
+    let a = [[1.0 + d[0][0] * s[0], d[0][1] * s[1]], [d[1][0] * s[0], 1.0 + d[1][1] * s[1]]];
+    let det = a[0][0] * a[1][1] - a[0][1] * a[1][0];
+    let y12 = (a[1][1] * d[0][1] - a[0][1] * d[1][1]) / det;
+    let y = [
+        [(a[1][1] * d[0][0] - a[0][1] * d[1][0]) / det, y12],
+        [y12, (a[0][0] * d[1][1] - a[1][0] * d[0][1]) / det],
+    ];
+
+    // Per plane: deflection DOF, slope DOF and slope sign (v' = theta_z, w' = -theta_y).
+    let planes = [(1usize, 5usize, 1.0), (2, 4, -1.0)];
+    for (p, &(vp, rp, sp)) in planes.iter().enumerate() {
+        for (q, &(vq, rq, sq)) in planes.iter().enumerate() {
+            let (kvv, kvr) = (12.0 / (l * l * l) * y[p][q], 6.0 / (l * l) * y[p][q]);
+            let (near, far) = ((d[p][q] + 3.0 * y[p][q]) / l, (3.0 * y[p][q] - d[p][q]) / l);
+            for (ea, na) in [(0usize, 1.0), (6, -1.0)] {
+                for (eb, nb) in [(0usize, 1.0), (6, -1.0)] {
+                    k[ea + vp][eb + vq] += na * nb * kvv;
+                    k[ea + vp][eb + rq] += na * sq * kvr;
+                    k[ea + rp][eb + vq] += nb * sp * kvr;
+                    k[ea + rp][eb + rq] += sp * sq * if ea == eb { near } else { far };
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// 12×12 local `CBAR` mass matrix: lumped (`coupmass <= 0`) or consistent (`coupmass > 0`).
 pub fn cbar_local_mass(rho: f64, prop: &PBar, l: f64, coupmass: i32) -> Mat12 {
     let mut m = [[0.0f64; 12]; 12];
-    let total_mass = rho * prop.area * l;
+    let total_mass = (rho * prop.area + prop.nsm) * l;
     if total_mass == 0.0 {
         return m;
     }
@@ -253,6 +309,11 @@ pub fn transform_12x12_symmetric(
     out
 }
 
+/// Pin flags and offsets are handled by the general beam path shared with `CBEAM`.
+fn needs_general_path(bar: &CBar) -> bool {
+    bar.pa != 0 || bar.pb != 0 || bar.wa != [0.0; 3] || bar.wb != [0.0; 3]
+}
+
 /// Compute global (displacement-frame) 12×12 `(k_global, m_global)` and connectivity for a `CBAR`.
 pub fn eval_cbar_global(
     bar: &CBar,
@@ -262,6 +323,9 @@ pub fn eval_cbar_global(
     uset: &USetTable,
     coupmass: i32,
 ) -> Result<([GIdx; 12], Mat12, Mat12), NastranError> {
+    if needs_general_path(bar) {
+        return bar_matrices_general(bar, prop, mat, geom, uset, coupmass);
+    }
     let ia = *geom.gid_to_idx.get(&bar.ga).ok_or_else(|| {
         NastranError::fatal_2101("EMG", format!("CBAR {} references undefined GA={}.", bar.eid, bar.ga))
     })?;
@@ -303,8 +367,12 @@ pub fn eval_cbar_local_forces(
     prop: &PBar,
     mat: &Mat1,
     geom: &ResolvedGeometry,
+    uset: &USetTable,
     u_g_elem: &[f64; 12],
 ) -> Result<[f64; 12], NastranError> {
+    if needs_general_path(bar) {
+        return bar_forces_general(bar, prop, mat, geom, uset, u_g_elem);
+    }
     let ia = geom.gid_to_idx[&bar.ga];
     let ib = geom.gid_to_idx[&bar.gb];
     let g = mat.shear_modulus()?;
@@ -388,6 +456,7 @@ mod tests {
             j: rectangular_torsion_j(b, h),
             k1: Some(5.0 / 6.0),
             k2: Some(5.0 / 6.0),
+            ..Default::default()
         };
         let l = 1.3;
         let k_loc = cbar_local_stiffness(e, g, &prop, l).unwrap();

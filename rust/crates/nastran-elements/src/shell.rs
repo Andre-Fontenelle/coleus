@@ -26,7 +26,15 @@
 //!
 //! # Transverse shear
 //! `PSHELL` with blank `MID3` (and `PCOMP` with any ply lacking `G1Z`/`G2Z`) is rigid in
-//! transverse shear (Kirchhoff limit), realized as a penalty `1e3 * 12 * D_max / A_e`.
+//! transverse shear (Kirchhoff limit). A very large penalty would lock `CTRIA3` and amplify
+//! round-off, so the only shear flexibility left is the one that makes the element accurate:
+//! - `CQUAD4`: `12 D / h_i^2` along each local axis, MacNeal's residual bending flexibility. A
+//!   strip of these elements with `nu = 0` has the exact nodal stiffness of a Bernoulli beam.
+//! - `CTRIA3`: `kappa G t^3 / (alpha h^2)`, the thin limit of the Lyly-Stenberg stabilization
+//!   used with a finite shear material.
+//!
+//! Both vanish with mesh refinement: as `h^2` inside the plate, as `h` in the narrow layer along
+//! free and soft simply supported edges that carries the twisting moment. `D` is taken about the neutral plane.
 
 use nastran_core::{
     CQuad4, CTria3, CornerThickness, GIdx, Model, NastranError, PComp, PShell, ResolvedGeometry, ShellOrient,
@@ -44,6 +52,10 @@ type G2 = [[f64; 2]; 2];
 
 /// Lyly–Stenberg stabilization coefficient for `CTRIA3` transverse shear.
 pub const MITC3_STENBERG_ALPHA: f64 = 0.1;
+
+/// `kappa G t^3 / D = 5 (1 - nu)` at `nu = 0.3`: turns the stabilized shear stiffness of a
+/// thin `CTRIA3`, `kappa G t^3 / (alpha h^2)`, into a multiple of `D` when `G` is infinite.
+const RIGID_SHEAR_T3: f64 = 3.5;
 
 #[derive(Copy, Clone, Debug)]
 struct ShellMat {
@@ -498,7 +510,9 @@ fn section_matrix(sec: &ShellSection) -> DMat {
     c
 }
 
-fn shear_matrix(sec: &ShellSection, area: f64, stenberg_h2: Option<f64>) -> DMat {
+/// Transverse shear stiffness for an element with squared size `h2[i]` along local axis `i`.
+/// `stenberg_h2` (largest edge squared) turns on the `CTRIA3` stabilization.
+fn shear_matrix(sec: &ShellSection, h2: [f64; 2], stenberg_h2: Option<f64>) -> DMat {
     let mut ds = DMat::zeros(2, 2);
     if !sec.has_bending {
         return ds;
@@ -516,10 +530,16 @@ fn shear_matrix(sec: &ShellSection, area: f64, stenberg_h2: Option<f64>) -> DMat
             }
         }
         None => {
-            let dmax = sec.d[0][0].max(sec.d[1][1]).max(1e-300);
-            let pen = 1e3 * 12.0 * dmax / area.max(1e-300);
-            ds.set(0, 0, pen);
-            ds.set(1, 1, pen);
+            for i in 0..2 {
+                // Bending stiffness about the neutral plane, so that ZOFFS does not change it.
+                let (a, b, d) = (sec.a[i][i], sec.b[i][i], sec.d[i][i]);
+                let d0 = if a > 0.0 { d - b * b / a } else { d };
+                let pen = match stenberg_h2 {
+                    Some(h2) => RIGID_SHEAR_T3 / MITC3_STENBERG_ALPHA * d0 / h2,
+                    None => 12.0 * d0 / h2[i],
+                };
+                ds.set(i, i, pen);
+            }
         }
     }
     ds
@@ -631,8 +651,6 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
     let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs, &el.corner_t, 4)?;
     let c6 = section_matrix(&sec);
     let gp = crate::util::gauss_legendre(2);
-    // element area for shear penalty
-    let mut area = 0.0;
     for a in 0..2 {
         for b in 0..2 {
             let (_, dxi, deta) = q4_shape(gp.0[a], gp.0[b]);
@@ -643,10 +661,12 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
                     format!("CQUAD4 {} has a non-positive Jacobian (check grid ordering / convexity).", el.eid),
                 ));
             }
-            area += det * gp.1[a] * gp.1[b];
         }
     }
-    let ds = shear_matrix(&sec, area, None);
+    let (_, dxi, deta) = q4_shape(0.0, 0.0);
+    let j0 = q4_jac(&sg.xy, &dxi, &deta);
+    let h2 = [0, 1].map(|d| 4.0 * (j0[0][d] * j0[0][d] + j0[1][d] * j0[1][d]));
+    let ds = shear_matrix(&sec, h2, None);
     let gam = drilling_gamma(&sec, model.params.k6rot);
     let mut k = DMat::zeros(24, 24);
     let mut m = DMat::zeros(24, 24);
@@ -746,7 +766,7 @@ fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
     for (a, b) in [(0, 1), (1, 2), (2, 0)] {
         h2 = h2.max((xy[b][0] - xy[a][0]).powi(2) + (xy[b][1] - xy[a][1]).powi(2));
     }
-    let ds = shear_matrix(&sec, 0.5 * area2, Some(h2));
+    let ds = shear_matrix(&sec, [h2; 2], Some(h2));
     let gam = drilling_gamma(&sec, model.params.k6rot);
     let mut k = DMat::zeros(18, 18);
     let mut m = DMat::zeros(18, 18);

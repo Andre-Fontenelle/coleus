@@ -194,3 +194,49 @@ fn audit2_c13_blank_eigrl_returns_the_lowest_mode() {
         }
     }
 }
+
+/// AUDIT 2 FINDING C-1 (Critical): CTRIA3 without a transverse shear material locked.
+///
+/// - Location: `nastran-elements/src/shell.rs:518-523` (`shear_matrix`, `None` branch).
+/// - Defect: the penalty `1e3 * 12 D / area` skipped the Lyly-Stenberg stabilization that the
+///   branch with a shear material applies. A three-node triangle cannot bend without
+///   parasitic shear, so the penalty stiffened bending.
+/// - Consequence: 79.97 Hz instead of 49.17 Hz on this mesh, VERIFIED, for a blank MID3 and
+///   for PCOMP plies without G1Z/G2Z.
+/// - Expected: rigid shear is the Kirchhoff limit, so the simply supported plate gives
+///   `pi sqrt(D / rho t)` = 49.17 Hz (Leissa). The 2 % tolerance is discretization error.
+#[test]
+fn audit2_c01_ctria3_without_shear_material_does_not_lock() {
+    let n = 16;
+    let (e, nu, rho, t) = (2.1e11f64, 0.3f64, 7850.0, 0.01f64);
+    let exact = PI * (e * t.powi(3) / 12.0 / (1.0 - nu * nu) / (rho * t)).sqrt();
+    let edge = |i: usize, j: usize| if i == 0 || i == n || j == 0 || j == n { "1236" } else { "126" };
+    let pshell = "MAT1,1,2.1+11,,.3,7850.\nPSHELL,1,1,.01,1\n";
+    let pcomp = "MAT8,1,2.1+11,2.1+11,.3,8.076923+10,,,7850.\nPCOMP,1\n,1,.01,0.\n";
+    for (what, prop) in [("PSHELL, blank MID3", pshell), ("PCOMP, no G1Z/G2Z", pcomp)] {
+        for card in ["CTRIA3", "CQUAD4"] {
+            let mesh = shell_mesh(card, n, n, 1.0, 1.0, "", edge);
+            let r = solve(&deck("METHOD = 1\n", &format!("EIGRL,1,,,1\n{prop}{mesh}")), DEFAULT);
+            assert_close(r.frequencies_hz[0], exact, 0.02, &format!("{card}, {what}"));
+        }
+    }
+}
+
+/// AUDIT 2 FINDING C-18 (Medium): the same penalty amplified round-off on fine meshes.
+///
+/// - Location: `nastran-elements/src/shell.rs:520`.
+/// - Defect: the penalty is about 1000 times larger than needed. Its rounding error acts like
+///   springs to ground, so refining a thin strip made its first mode worse.
+/// - Consequence: this 1 m x 4 mm x 1 mm strip with 1 mm elements was up to 24 % low, VERIFIED.
+/// - Expected: Euler-Bernoulli cantilever, `1.8751^2 / 2 pi sqrt(E t^2 / 12 rho L^4)`, with
+///   nu = 0 so that beam and plate theory agree.
+#[test]
+fn audit2_c18_rigid_shear_does_not_amplify_round_off() {
+    let exact = 1.875_104_07f64.powi(2) / TAU * (2.1e11f64 * 1e-6 / 12.0 / 7850.0).sqrt();
+    for nx in [1000, 1003] {
+        let mesh = shell_mesh("CQUAD4", nx, 4, 1.0, 0.004, "", |i, _| if i == 0 { "123456" } else { "126" });
+        let bulk = format!("EIGRL,1,,,1\nMAT1,1,2.1+11,,0.,7850.\nPSHELL,1,1,.001,1\n{mesh}");
+        let r = solve(&deck("METHOD = 1\n", &bulk), DEFAULT);
+        assert_close(r.frequencies_hz[0], exact, 0.005, &format!("{nx} elements"));
+    }
+}

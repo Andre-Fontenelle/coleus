@@ -21,7 +21,7 @@ use faer::{Mat, Par};
 use flate2::read::GzDecoder;
 use nastran_core::{CancellationToken, EigrlCard, NormMethod, SturmStatus};
 use nastran_linalg::{
-    DynamicIndefinitePlugin, FaerSpdCholesky, FaerSymbolic, IndefiniteBackend, IndefiniteFactor,
+    FaerSpdCholesky, FaerSymbolic, IndefiniteFactor,
     MultifrontalLdlt, MultifrontalSymbolic, OrderingKind, SymCsc, UnionSymPattern, backward_error,
     default_core_ordering, probe_faer_indefinite, sparse_step8_multi_shift_lanczos,
 };
@@ -725,8 +725,7 @@ fn generate_chexa8_cantilever_solid(
 ///    with interior shifts between known eigenvalues.
 /// 2. Counting-allocator peak (factor + workspace) within 10% of `MultifrontalSymbolic::memory_estimate()`.
 /// 3. Forced multiplicity-12 degenerate cluster recovered & certified `VERIFIED` with small `MAXSET=4`.
-/// 4. Optional dynamic C-ABI v1 `libloading` plugin verification.
-fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>, plugin_path: Option<&str>) {
+fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>) {
     let par = if threads <= 1 {
         Par::Seq
     } else {
@@ -796,7 +795,6 @@ fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>, plugin_path
         &nbid,
         &labels,
         None,
-        IndefiniteBackend::InHouseMultifrontal,
         24,
         par,
         103,
@@ -889,7 +887,6 @@ fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>, plugin_path
         &nbid,
         &labels,
         None,
-        IndefiniteBackend::InHouseMultifrontal,
         24,
         par,
         103,
@@ -945,7 +942,6 @@ fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>, plugin_path
         &nb12,
         &[],
         None,
-        IndefiniteBackend::InHouseMultifrontal,
         24,
         par,
         103,
@@ -960,38 +956,6 @@ fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>, plugin_path
         out12.sturm_detail
     );
 
-    // -------------------------------------------------------------------------
-    // Gate 4: Optional Dynamic C-ABI v1 Plugin (`libloading`) Verification
-    // -------------------------------------------------------------------------
-    if let Some(pp) = plugin_path {
-        let plugin = DynamicIndefinitePlugin::load(Path::new(pp))
-            .expect("load dynamic IndefiniteFactor plugin");
-        let s12p = FaerSymbolic::analyze(&u12.build_shifted(&k12, &m12, -1.0, None), ord).unwrap();
-        let out_p = sparse_step8_multi_shift_lanczos(
-            &k12,
-            &m12,
-            &u12,
-            s12p,
-            &eigrl12,
-            &nb12,
-            &[],
-            None,
-            IndefiniteBackend::Plugin(&plugin),
-            24,
-            par,
-            103,
-            None,
-            &CancellationToken::new(),
-        )
-        .expect("plugin multi-shift solve");
-        assert_eq!(out_p.sturm_status, SturmStatus::Verified);
-        assert_eq!(out_p.eigenvalues.len(), 12);
-        println!(
-            "\n[5] Dynamic C-ABI v1 Plugin '{}' loaded via libloading: 12/12 VERIFIED!",
-            plugin.name()
-        );
-    }
-
     println!("\n=== PHASE 2 EXIT GATE: ALL CHECKS PASSED ===");
 }
 
@@ -1005,7 +969,6 @@ fn main() {
     let mut run_synthetic = false;
     let mut skip_indefinite = false;
     let mut run_phase2 = false;
-    let mut plugin_path: Option<String> = None;
 
     let mut i = 1;
     while i < args.len() {
@@ -1028,10 +991,6 @@ fn main() {
             "--phase2-gate" => {
                 run_phase2 = true;
             }
-            "--plugin" => {
-                i += 1;
-                plugin_path = Some(args[i].clone());
-            }
             path => {
                 matrix_paths.push(path.to_string());
             }
@@ -1042,7 +1001,7 @@ fn main() {
     let budget_bytes = budget_mib.map(|m| m * 1024 * 1024);
 
     if run_phase2 {
-        run_phase2_exit_gate(threads, budget_bytes, plugin_path.as_deref());
+        run_phase2_exit_gate(threads, budget_bytes);
         return;
     }
 

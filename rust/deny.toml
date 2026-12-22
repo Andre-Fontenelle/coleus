@@ -24,8 +24,7 @@ allow = [
 ]
 
 # Vendored METIS 5.x (Apache-2.0) via metis-sys (MIT/Apache-2.0) is permitted.
-# Copyleft (GPL/LGPL/AGPL) and CeCILL-C (MUMPS) are excluded from the core wheel
-# and confined to the optional nastran-rs-mumps plugin wheel.
+# Copyleft (GPL/LGPL/AGPL) licenses are excluded.
 
 [bans]
 multiple-versions = "warn"

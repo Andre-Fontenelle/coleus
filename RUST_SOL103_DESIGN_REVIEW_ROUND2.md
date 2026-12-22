@@ -12,10 +12,9 @@ Round 1 issues that the revision fixed are not repeated. This round looks for pr
 | faer symbolic size before numeric allocation | docs.rs `SymbolicSupernodalCholesky<I>` | **Verified:** `len_val() -> usize` and a free function `factorize_supernodal_numeric_llt_scratch` (returns `StackReq`). **Not verified:** whether the symbolic factor's `I` must equal the input matrix's `I`. |
 | Fallback for a `CORD2C` grid on the z-axis | Autodesk Nastran QRG 2022, CORD2C Remark 8 | **Verified for Autodesk Nastran:** the displacement directions are undefined there, and "the basic rectangular system will be used." **Not verified for MSC Nastran.** |
 | `CORD2S` grid at a pole | Altair OptiStruct CORD2S Comment 6 | The directions are undefined and **no fallback is stated**. The MSC and Autodesk CORD2S text was not checked. |
-| MUMPS `INFOG(16)`/`INFOG(17)` | PETSc mailing-list printouts only | They are estimates in MB made at analysis time: `INFOG(16)` is the per-process maximum and `INFOG(17)` the sum. **The official user's guide was not checked.** |
 | abi3 and free-threaded CPython | PEP 803; PyO3 0.29 guide | **Verified:** the stable ABI is not available on 3.13t/3.14t. `abi3t` is a 3.15+ feature. |
 | threadpoolctl and Accelerate | threadpoolctl PR #166 discussion | No reliable vecLib detection had been merged. **Not verified:** whether current NumPy macOS-arm64 wheels link Accelerate. |
-| MSC `EIGRL` `MAXSET` default = 7; LLVM Flang/MSVC as the MUMPS route on Windows; whether MUMPS needs LAPACK; libquadmath being LGPL | Memory only | **Not verified.** Check before relying on any of them. |
+| MSC `EIGRL` `MAXSET` default = 7 | Memory only | **Not verified.** Check before relying on any of them. |
 
 ---
 
@@ -123,17 +122,11 @@ Make it one rule: `MGG` is dropped after `MCE2`, or after `GPWG` when $m=\emptys
 
 ## 2. Remaining High-Severity Risks (before Phase 2/3)
 
-### R1. MUMPS as a *required* Phase 2 dependency (packaging, ABI, license)
+### R1. Indefinite factorization backend (packaging, license)
 
-- **Windows MSVC.** Fortran objects cannot go straight into an MSVC `cdylib` with gfortran. The workable path, which SciPy used for years, is to build MUMPS as a **MinGW-w64 DLL** behind its C interface (`dmumps_c`) and ship `libgfortran-5`, `libgcc_s_seh-1`, `libwinpthread-1` and `libquadmath-0` DLLs next to it. The alternatives are `ifx`, which requires Intel's redistributable runtime (`libifcoremd`, `libmmd`), or LLVM Flang, which targets the MSVC ABI but is less mature for MUMPS (not verified). Every option adds a second toolchain to CI.
-- **Runtime collisions.** On Linux, `auditwheel` renames the vendored `libgfortran`/BLAS, and Python loads extensions with `RTLD_LOCAL`, so symbol clashes with NumPy's prefixed `scipy_openblas` are manageable. The real risk is **thread oversubscription and mixed OpenMP runtimes** (libgomp + libomp + rayon + OpenBLAS pthreads in one process). Build MUMPS **sequential (`libseq`), without OpenMP, and with single-threaded BLAS.**
-- **BLAS.** Shipping OpenBLAS means a third threaded runtime. A cleaner choice is a small **C-ABI BLAS shim over faer** (`dgemm_`, `dtrsm_`, `dsyrk_`, `dgemv_`, `dger_`, …), so MUMPS fronts run on rayon. Check MUMPS's LAPACK needs at the pinned version (not verified).
-- **Licenses.**
-  - CeCILL-C is file-level copyleft: unmodified MUMPS used as an "Integrated Contribution" is fine commercially. You must ship the licence and notices, give access to the MUMPS source, and publish any modified MUMPS files.
-  - libquadmath is LGPL (not verified at the pinned GCC). Dynamic linking plus notices is acceptable but must be audited.
-  - `cargo-deny` cannot see any of these C/Fortran artefacts. Add a wheel-content licence audit.
+**Recommended architecture:** keep the **core wheel pure Rust + C (METIS)** and build an **in-house multifrontal LDLᵀ with threshold (Duff–Reid) pivoting and delayed pivots**. It would reuse faer's symbolic supernodal tree and dense kernels (LBLT on fronts, GEMM) and give exact inertia, at an estimated 3–6 engineer-months. That is the only route to a single-toolchain wheel with certified inertia on all three platforms. On macOS, also evaluate Accelerate's sparse `LDLTTPP` (whether inertia is exposed was not verified).
 
-**Recommended architecture:** keep the **core wheel pure Rust + C (METIS)**. Ship MUMPS as a separate optional wheel (`nastran-rs-mumps`) loaded through a versioned C-ABI plugin trait (`libloading`). CI then fails on plugin builds without blocking the core. In parallel, scope an **in-house multifrontal LDLᵀ with threshold (Duff–Reid) pivoting and delayed pivots**. It would reuse faer's symbolic supernodal tree and dense kernels (LBLT on fronts, GEMM) and give exact inertia, at an estimated 3–6 engineer-months. That is the only route to a single-toolchain wheel with certified inertia on all three platforms. On macOS, also evaluate Accelerate's sparse `LDLTTPP` (whether inertia is exposed was not verified).
+`cargo-deny` cannot see bundled C artefacts. Add a wheel-content licence audit.
 
 ### R2. Purification, thick restart and locking
 
@@ -177,7 +170,7 @@ The plan never says the Step 8 factor is dropped before Step 9. It must be.
 
 The shell column is costed for **100** modes while the target claims **300**. At 300 modes: 0.25 + 1.2 + 5 + 1 + 2 + 2.4 (locked) + 2.4 ($M\Phi$) + 1 (copies) ≈ **15 GB**. That does not fit on a 16 GB macOS machine, where roughly 10–12 GB is usable. Either state 16 GB for ≤ 100 modes, or 300 modes with `ScratchStore` streaming of locked vectors.
 
-- **Guard realizability.** faer: realizable (`len_val`, `factorize_supernodal_numeric_llt_scratch`, both verified). MUMPS: `INFOG(16/17)` are analysis-time estimates. Delayed pivots grow memory beyond them, hence `ICNTL(14)`, and per-thread fronts make it worse. The Phase 2 gate "RSS within 10 % of symbolic estimate" is unattainable with RSS: allocator fragmentation and macOS compressed memory distort it. **Measure with a counting global allocator** (and `INFOG(18/19)` after factorization), and apply the 10 % only to the factor-plus-workspace term.
+- **Guard realizability.** faer: realizable (`len_val`, `factorize_supernodal_numeric_llt_scratch`, both verified). Delayed pivots grow memory beyond symbolic estimates, and per-thread fronts make it worse. The Phase 2 gate "RSS within 10 % of symbolic estimate" is unattainable with RSS: allocator fragmentation and macOS compressed memory distort it. **Measure with a counting global allocator**, and apply the 10 % only to the factor-plus-workspace term.
 
 ### R5. Phase 3 element traps introduced by the revised wording
 
@@ -206,7 +199,7 @@ The shell column is costed for **100** modes while the target claims **300**. At
   - It cannot see a BLAS statically linked into our extension.
   - Reliable vecLib detection had not been merged.
   - Its limits are **process-global**, so concurrent FastAPI threadpool requests interfere.
-  - **Fix:** the Rust side owns its threading (a rayon pool built per call with `num_threads`, single-threaded BLAS inside MUMPS), and `server.py` serializes Rust solves through one worker lock.
+  - **Fix:** the Rust side owns its threading (a rayon pool built per call with `num_threads`), and `server.py` serializes Rust solves through one worker lock.
 - **Diagnostic/Production drift.** The ≤ 500 dense path and the sparse path give different `solver_used` values and different rigid-body noise. Put both behind the same trait, and add a CI test that solves 300–700-DOF models in both modes and checks the shared invariants.
 
 ---
@@ -254,7 +247,7 @@ The shell column is costed for **100** modes while the target claims **300**. At
 13. **§1 `nastran-core` CORD2x:** "`CORD2C` axis: basic-rectangular fallback per Autodesk Nastran QRG. `CORD2S` poles: the same fallback by assumption. Warn with every referencing `SPC`/`MPC`/`SUPORT`/set/output card. A strict mode makes it fatal." (M5)
 14. **§4 table:** add the permuted-copy, $M\Phi_{\text{locked}}$, METIS, Python RSS and post-Step-8 rows. Drop the Step 8 factor before Step 9. Correct the shell target to "≤ 100 modes in-core on 16 GB; 300 modes needs streamed locked vectors." Measure the gate by allocator counts, not RSS. (R4)
 15. **Index contract:** "Verify whether faer's symbolic `I` must equal the input `I`. If it must, use u32 end to end with a checked `len_val() < u32::MAX`, which suffices for the ≤ 32 GB target, instead of paying a usize pattern copy." (N9, R4)
-16. **Phase 2 backend:** "MUMPS is an **optional plugin wheel** (sequential `libseq`, no OpenMP, faer-BLAS shim or single-threaded BLAS, MinGW-DLL or `ifx` on Windows) behind a versioned C-ABI trait. Scope an in-house delayed-pivot multifrontal LDLᵀ on faer's symbolic tree as the single-toolchain path. Licence audit covers wheel contents, not only `cargo-deny`." (R1)
+16. **Phase 2 backend:** "Build an in-house delayed-pivot multifrontal LDLᵀ on faer's symbolic tree as the single-toolchain path. Licence audit covers wheel contents, not only `cargo-deny`." (R1)
 17. **Phase 3 elements:** QM6 = Taylor $J_0$ variant or EAS with Simo–Rifai $J_0$ (not both with B-bar), no "B-bar mass," Hughes–Brezzi `K6ROT`, named `CTRIA3` shear treatment, `ZOFFS`/warping offset order, `SPOINT` handling in GPSP and $D_g$. (R5)
 18. **Phase 4/5 packaging:** separate `cp313t`/`cp314t` wheels or declare them unsupported. rust-numpy-under-abi3 as a Phase 0 CI check. Rust owns its threading. `server.py` serializes Rust solves. A dual-mode 300–700-DOF CI check. (R6)
 
@@ -269,4 +262,3 @@ The shell column is costed for **100** modes while the target claims **300**. At
 - [Altair OptiStruct CORD2S](https://help.altair.com/hwsolvers/os/topics/solvers/os/cord2s_bulk_r.htm)
 - [PEP 803 (abi3t)](https://peps.python.org/pep-0803/)
 - [threadpoolctl PR #166 (mirror)](https://gh.r-mj.com/joblib/threadpoolctl/pull/166)
-- [PETSc users: MUMPS INFOG(16/17)](https://lists.mcs.anl.gov/pipermail/petsc-users/2021-December/045084.html)

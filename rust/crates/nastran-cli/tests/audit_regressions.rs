@@ -6,9 +6,9 @@
 //! comment records the audit finding: severity, location, defect, consequence, evidence
 //! and what the test expects. Line numbers refer to commit `5c4c226`.
 //!
-//! Two findings are tested elsewhere because a deck cannot reach them:
-//! - 9 (MUMPS struct layout): `plugins/nastran-rs-mumps/src/mumps_struct.rs`
-//! - 20 (incomplete indefinite factor): `crates/nastran-linalg/tests/audit_regressions.rs`
+//! Finding 20 (incomplete indefinite factor) is tested in
+//! `crates/nastran-linalg/tests/audit_regressions.rs` because a deck cannot reach it.
+//! Finding 9 concerned an optional component that has since been removed.
 //!
 //! Findings 16, 17 and 21 to 24 were triaged as valid but minor and have no test here.
 

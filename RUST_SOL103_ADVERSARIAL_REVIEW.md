@@ -10,7 +10,7 @@ No solver code was changed during the review.
 ## How to read this
 
 - **Confirmed by running** means a deck or test reproduced the problem. This applies to every finding except 9 and 16.
-- **Finding 9** is a confirmed struct layout mismatch. Its runtime effect is suspected, because no MUMPS library was available.
+- **Finding 9** concerned an optional component that has since been removed from the project, so its text is gone. The other numbers are unchanged.
 - **Finding 16** was established by reading the code.
 - Statements about what NASTRAN does with a field are from the reviewer's memory of the manual, not looked up.
 - Decks below use free field. `beam` means a 1 m cantilever along X with 10 equal `CBAR` or `CBEAM` elements, grids 1 to 11, grid 1 clamped, orientation `0.,1.,0.`:
@@ -39,7 +39,6 @@ SPC1,1,123456,1
 | 6 | Critical | CONM2 with CID = -1 treats an absolute position as an offset |
 | 7 | Critical | Free-field large format loses fields |
 | 8 | Critical | Several other fields that affect results are ignored silently |
-| 9 | Critical | The MUMPS plugin's struct doesn't match MUMPS 5.7.3 |
 | 10 | High | Skipped cards are never reported by the CLI or f06 |
 | 11 | High | Moderately large mode requests fail on small models |
 | 12 | High | A solve that finds 0 modes exits as a success |
@@ -184,32 +183,6 @@ This gives (1, 2, **0**). The same card in fixed columns correctly gives (1, 2, 
 
 **Suggested fix for 2 and 5 to 8:** reject any nonblank field the parser doesn't use.
 
-### 9. The MUMPS plugin's struct doesn't match MUMPS 5.7.3
-
-- **Location:** `rust/plugins/nastran-rs-mumps/src/mumps_ffi.rs:15`; results are read at lines 132 and 185 to 189
-- **Confidence:** layout mismatch confirmed by computing offsets; runtime effect suspected
-
-**What's wrong:** The struct was compared with Debian's 5.7.3-3 `dmumps_c.h`. `build_mumps_seq.sh` builds 5.7.3 by default.
-
-| Item | Rust offset | 5.7.3 offset |
-|---|---|---|
-| Total size | 10888 | 10928 |
-| `rhs` | 5656 | 5640 |
-| `nrhs` | 5728 | 5736 |
-| `lrhs` | 5732 | 5740 |
-| `info` | 5792 | 5800 |
-| `infog` | 6112 | 6120 |
-| `instance_number` | 10880 | 10924 |
-
-**Consequences:**
-
-- The code's `rhs` pointer lands on `rhs_sparse`.
-- `infog[0]`, the error code, is read from inside `info`.
-- `infog[11]`, the negative-pivot count, reads INFOG(10) instead of INFOG(12).
-- Suspected: MUMPS writes past the end of the 10888-byte allocation, errors are missed, and inertia counts are garbage.
-
-**Suggested fix:** generate the binding from the header that is actually built, or go through a small C shim. Add a size check.
-
 ## High
 
 ### 10. Skipped cards are never reported by the CLI or f06
@@ -292,10 +265,8 @@ Example: `elastic mode 2 (lam=5.8127e3, global_res=4.66e-10) failed mode-relativ
 
 ## Suspected from reading only
 
-- **BLAS shim memory safety:** `rust/plugins/nastran-rs-mumps/src/blas_shim.rs:54` builds slices of `ld * n` values. Fortran only guarantees the used rows of the last column, and the slices may overlap inside one front. Either would be undefined behaviour.
 - **PSOLID fields after MID**, such as CORDM, are ignored.
 - **Memory estimates** leave out growth from delayed pivots.
-- **Plugin results** aren't checked for `pos + neg + zero == n`.
 
 ## Claims that are false or unproven
 
@@ -304,7 +275,6 @@ Example: `elastic mode 2 (lam=5.8127e3, global_res=4.66e-10) failed mode-relativ
 - "Bitwise reproducible for (same binary, same thread_count, seed = 103)": not with RBE/MPC (finding 15).
 - `memory_budget_bytes`: "`None` => auto-detect". It means no limit (finding 16).
 - `PBEAM` "warns on taper": it misses both layouts in finding 8.
-- `DmumpsStrucC` as a "Subset of `DMUMPS_STRUC_C` (MUMPS 5.6/5.7 ABI)": wrong for 5.7.3. A 5.6 header could not be obtained.
 
 **Weak tests:**
 
@@ -312,7 +282,7 @@ Example: `elastic mode 2 (lam=5.8127e3, global_res=4.66e-10) failed mode-relativ
 - The pinned-CBEAM test checks only rigid-body energy, not which axis is released.
 - `batched_ema_is_bitwise_identical_across_thread_counts` uses made-up element matrices and no constraints.
 
-**Unproven, as the plan itself says:** 1M-DOF runs, 300 modes on large shells, and the MUMPS plugin against real MUMPS.
+**Unproven, as the plan itself says:** 1M-DOF runs and 300 modes on large shells.
 
 ## What held up
 
@@ -327,7 +297,7 @@ Example: `elastic mode 2 (lam=5.8127e3, global_res=4.66e-10) failed mode-relativ
 
 ## Not reviewed
 
-- Any run against real MUMPS; Linux and Windows builds
+- Linux and Windows builds
 - Models above about 30,000 DOF, and measured memory use against the estimates
 - Cancellation in the middle of a solve, beyond reading the code
 - Independent patch tests on distorted solids, and PENTA and quadratic solids beyond reading
@@ -341,5 +311,4 @@ Example: `elastic mode 2 (lam=5.8127e3, global_res=4.66e-10) failed mode-relativ
 2. Findings 2 and 5 to 8, by rejecting nonblank fields the parser doesn't use, then adding support.
 3. Finding 10, by printing warnings in the CLI and f06.
 4. Findings 3 and 4.
-5. Finding 9, before anyone builds the plugin with `system-mumps`.
-6. Findings 11 to 14, then the rest.
+5. Findings 11 to 14, then the rest.

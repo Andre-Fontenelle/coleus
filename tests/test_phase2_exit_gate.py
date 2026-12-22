@@ -8,7 +8,6 @@ r"""Phase 2 Exit-Gate Pytest Suite:
      `INCLUDE` + cycle rejection, `SPCADD`/`MPCADD`, Case Control vs Bulk `PARAM` precedence.
   4. Multi-`SUBCASE` grouping by `(MPC, SPC, METHOD)` with `EMA` reuse & exact $\Psi$-transformed
      `GRDPNT` verified against independent Python scratch solves.
-  5. Dynamic C-ABI v1 `libloading` `IndefiniteFactor` plugin end-to-end integration test.
 """
 from __future__ import annotations
 
@@ -248,40 +247,3 @@ ENDDATA
     cyc_b.write_text("INCLUDE 'cyc_a.bdf'\n")
     with pytest.raises(ValueError, match=r"Cyclic INCLUDE"):
         _nastran_rs.run_bdf_file(str(cyc_a))
-
-
-@pytest.mark.rust_only
-def test_p2_dynamic_c_abi_indefinite_plugin_via_libloading() -> None:
-    """If the optional `nastran-rs-mumps` dynamic library is built locally, load it via
-    `indefinite_plugin_path` (`libloading` C-ABI v1) and verify certified `VERIFIED` Sturm!
-    """
-    _nastran_rs = pytest.importorskip("_nastran_rs")
-    repo_root = Path(__file__).resolve().parent.parent
-    candidates = [
-        repo_root / "rust/plugins/nastran-rs-mumps/target/release/libnastran_rs_mumps.dylib",
-        repo_root / "rust/plugins/nastran-rs-mumps/target/debug/libnastran_rs_mumps.dylib",
-        repo_root / "rust/plugins/nastran-rs-mumps/target/release/libnastran_rs_mumps.so",
-        repo_root / "rust/plugins/nastran-rs-mumps/target/debug/libnastran_rs_mumps.so",
-        repo_root / "rust/plugins/nastran-rs-mumps/target/release/nastran_rs_mumps.dll",
-        repo_root / "rust/plugins/nastran-rs-mumps/target/debug/nastran_rs_mumps.dll",
-    ]
-    plugin_path = next((p for p in candidates if p.exists()), None)
-    if plugin_path is None:
-        pytest.skip("Optional nastran-rs-mumps plugin shared library not built locally")
-
-    m = make_beam(
-        n_elem=10,
-        L=2.0,
-        b=0.04,
-        h=0.02,
-        coupmass=1,
-        spcs=[(1, (1, 2, 3, 4, 5, 6))],
-        eigrl=s.EigrlCard(nd=8),
-    )
-    r_builtin = _nastran_rs.run_sol103(m, dense_threshold=0)
-    r_plugin = _nastran_rs.run_sol103(
-        m, dense_threshold=0, indefinite_plugin_path=str(plugin_path)
-    )
-    assert r_plugin.sturm_status == "VERIFIED", r_plugin.sturm_detail
-    assert "Plugin(" in r_plugin.solver_used
-    np.testing.assert_allclose(r_plugin.frequencies_hz, r_builtin.frequencies_hz, rtol=1e-10)

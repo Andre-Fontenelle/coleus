@@ -1,6 +1,5 @@
 # Rust build artifacts
 /rust/target/
-/rust/plugins/nastran-rs-mumps/target/
 
 # Python / virtualenv / wheel build artifacts
 /.venv/

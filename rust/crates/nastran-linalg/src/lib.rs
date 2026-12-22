@@ -11,7 +11,6 @@ pub mod mce;
 pub mod multi_shift;
 pub mod multifrontal_ldlt;
 pub mod ordering;
-pub mod plugin_abi;
 pub mod rect_csc;
 pub mod sym_csc;
 
@@ -30,15 +29,11 @@ pub use lanczos::{
     MassStructure, analyze_mass_structure, default_core_ordering, sparse_step8_lanczos,
 };
 pub use mce::{SparseMceResult, sparse_mce_eliminate};
-pub use multi_shift::{IndefiniteBackend, sparse_step8_multi_shift_lanczos};
+pub use multi_shift::sparse_step8_multi_shift_lanczos;
 pub use multifrontal_ldlt::{
     DUFF_REID_THRESHOLD, MultifrontalLdlt, MultifrontalSymbolic,
 };
 pub use ordering::{CompressedGraph, OrderingKind, Permutation, compress_supervariables};
-pub use plugin_abi::{
-    DynamicIndefiniteFactor, DynamicIndefinitePlugin, NASTRAN_INDEF_ABI_VERSION,
-    NastranIndefPluginV1,
-};
 pub use rect_csc::{
     Csc, UnionSymPattern, count_connected_components, extract_dense_principal_block,
     partition_sym_csc, sym_csc_from_dense, sym_csc_to_dense,

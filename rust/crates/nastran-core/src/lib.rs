@@ -230,9 +230,6 @@ pub struct SolveConfig {
     pub dense_threshold: usize,
     /// Production-mode cutoff on `n_o * n_a` during Guyan static condensation (`SMP1`).
     pub smp_max_no_na: usize,
-    /// Optional path to a dynamic C-ABI v1 `IndefiniteFactor` plugin (`.dylib`/`.so`/`.dll`).
-    /// When `None`, uses the built-in pure-Rust delayed-pivot `MultifrontalLdlt`.
-    pub indefinite_plugin_path: Option<String>,
     /// Hard cap on sparse Sturm/shift factorizations during Step 8 (default `24`).
     pub max_sturm_probes: usize,
 }
@@ -247,7 +244,6 @@ impl Default for SolveConfig {
             strict_coord_singularity: false,
             dense_threshold: 500,
             smp_max_no_na: 50_000_000,
-            indefinite_plugin_path: None,
             max_sturm_probes: 24,
         }
     }

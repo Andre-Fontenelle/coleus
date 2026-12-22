@@ -28,7 +28,7 @@ use crate::factor::{IndefiniteFactor, MemoryBudgetEstimate};
 use crate::ordering::{OrderingKind, compute_custom_ordering};
 use crate::sym_csc::SymCsc;
 
-/// Default Duff–Reid pivoting threshold (matches MUMPS `CNTL(1) = 0.01` / MA57).
+/// Default Duff–Reid pivoting threshold (as in MA57).
 pub const DUFF_REID_THRESHOLD: f64 = 0.01;
 
 /// Panel size for blocked BLAS-3 trailing updates inside large frontal matrices.

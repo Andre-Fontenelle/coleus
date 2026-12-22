@@ -1,6 +1,6 @@
 //! Phase 2 Sparse Step 8 (`READ` / `REIGL`): Certified Multi-Shift Thick-Restart
 //! Block Lanczos backed by `SpdFactor` (`FaerSpdCholesky`) and `IndefiniteFactor`
-//! (`MultifrontalLdlt` or dynamic C-ABI v1 `DynamicIndefinitePlugin`).
+//! (`MultifrontalLdlt`).
 //!
 //! Guarantees:
 //! - Certified Sturm sequence counts (`SturmStatus::Verified`) at both lower and upper
@@ -32,7 +32,6 @@ use crate::lanczos::{
 };
 use crate::multifrontal_ldlt::{MultifrontalLdlt, MultifrontalSymbolic};
 use crate::ordering::OrderingKind;
-use crate::plugin_abi::DynamicIndefinitePlugin;
 use crate::rect_csc::UnionSymPattern;
 use crate::sym_csc::SymCsc;
 
@@ -43,24 +42,6 @@ const PRINCIPAL_ANGLE_DEDUP_SIN: f64 = 1e-6;
 /// Rounds of shift-inverted Rayleigh–Ritz allowed to bring all modes within the residual gate.
 const MAX_REFINEMENTS: usize = 4;
 
-/// Indefinite sparse factorization backend for interior shifts and Sturm certification.
-#[derive(Copy, Clone)]
-pub enum IndefiniteBackend<'a> {
-    /// Built-in pure-Rust Duff–Reid delayed-pivot multifrontal $L B L^T$.
-    InHouseMultifrontal,
-    /// Dynamically loaded external C-ABI v1 plugin (`nastran-rs-mumps`, etc.).
-    Plugin(&'a DynamicIndefinitePlugin),
-}
-
-impl<'a> IndefiniteBackend<'a> {
-    pub fn label(&self) -> String {
-        match self {
-            Self::InHouseMultifrontal => "MultifrontalLdlt".to_string(),
-            Self::Plugin(p) => format!("Plugin({})", p.name()),
-        }
-    }
-}
-
 /// Active numeric shift factor (either fast `SpdFactor` or certified `IndefiniteFactor`).
 enum ShiftFactor {
     Spd {
@@ -68,7 +49,7 @@ enum ShiftFactor {
         buf: (usize, faer::dyn_stack::MemBuffer),
     },
     Indef {
-        fac: Box<dyn IndefiniteFactor>,
+        fac: MultifrontalLdlt,
     },
 }
 
@@ -171,7 +152,6 @@ struct ShiftEngine<'a> {
     ordering: OrderingKind,
     spd_sym: Option<FaerSymbolic>,
     mf_sym: Option<MultifrontalSymbolic>,
-    backend: IndefiniteBackend<'a>,
     par: Par,
     memory_budget_bytes: Option<usize>,
     probes_used: usize,
@@ -210,23 +190,14 @@ impl<'a> ShiftEngine<'a> {
             build_equilibration_vec(self.k_diag, self.m_diag, self.k_rmax, self.m_rmax, sigma);
         let k_sig_eq = self.union.build_shifted(self.k_aa, self.m_aa, sigma, Some(&s_vec));
 
-        let fac: Box<dyn IndefiniteFactor> = match self.backend {
-            IndefiniteBackend::InHouseMultifrontal => {
-                self.ensure_mf_symbolic(&k_sig_eq)?;
-                let mf_sym = self.mf_sym.as_ref().unwrap();
-                let f = MultifrontalLdlt::factorize(
-                    mf_sym,
-                    &k_sig_eq,
-                    self.par,
-                    self.memory_budget_bytes,
-                )?;
-                Box::new(f)
-            }
-            IndefiniteBackend::Plugin(plugin) => {
-                let f = plugin.factorize(&k_sig_eq)?;
-                Box::new(f)
-            }
-        };
+        self.ensure_mf_symbolic(&k_sig_eq)?;
+        let mf_sym = self.mf_sym.as_ref().unwrap();
+        let fac = MultifrontalLdlt::factorize(
+            mf_sym,
+            &k_sig_eq,
+            self.par,
+            self.memory_budget_bytes,
+        )?;
         let inrt = fac.inertia();
         Ok(Some((ShiftFactor::Indef { fac }, s_vec, inrt)))
     }
@@ -946,7 +917,6 @@ pub fn sparse_step8_multi_shift_lanczos(
     node_block_id: &[u32],
     a_dof_labels: &[String],
     d_a: Option<MatRef<'_, f64>>,
-    indef_backend: IndefiniteBackend<'_>,
     max_sturm_probes: usize,
     par: Par,
     seed: u64,
@@ -1052,7 +1022,6 @@ pub fn sparse_step8_multi_shift_lanczos(
         ordering,
         spd_sym: Some(symbolic),
         mf_sym: None,
-        backend: indef_backend,
         par,
         memory_budget_bytes,
         probes_used: 0,
@@ -1928,8 +1897,7 @@ pub fn sparse_step8_multi_shift_lanczos(
     }
 
     let solver_used = format!(
-        "Certified Multi-Shift Block Lanczos (SpdFactor + {}, b={b}, shifts={shifts_used}{})",
-        indef_backend.label(),
+        "Certified Multi-Shift Block Lanczos (SpdFactor + MultifrontalLdlt, b={b}, shifts={shifts_used}{})",
         if use_m_set { ", m-set" } else { "" }
     );
 
@@ -2048,7 +2016,6 @@ mod tests {
             &nbid,
             &labels,
             None,
-            IndefiniteBackend::InHouseMultifrontal,
             24,
             Par::Seq,
             103,
@@ -2125,7 +2092,6 @@ mod tests {
             &nbid,
             &labels,
             None,
-            IndefiniteBackend::InHouseMultifrontal,
             24,
             Par::Seq,
             103,

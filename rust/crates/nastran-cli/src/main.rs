@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use nastran_core::{CancellationToken, ProgressEvent, SolveConfig};
 use nastran_sol103::output::{flatbin, npy, op2, write_f06};
 
-const USAGE: &str = "Usage: nastran-cli <deck.bdf> [--plugin <path>] [--dense-threshold <n>] \
+const USAGE: &str = "Usage: nastran-cli <deck.bdf> [--dense-threshold <n>] \
 [--threads <n>] [--f06 <path>] [--op2 <path>] [--npy <dir>] [--bin <path>] [--progress]\n\
   --f06/--bin/--npy write one file (or directory) per subcase: a `_sc<ID>` suffix is added\n\
   when the deck has more than one subcase. --op2 writes all subcases to one file.";
@@ -38,7 +38,6 @@ fn main() {
     while i < args.len() {
         let next = args.get(i + 1).cloned();
         match (args[i].as_str(), next) {
-            ("--plugin", Some(v)) => cfg.indefinite_plugin_path = Some(v),
             ("--dense-threshold", Some(v)) => cfg.dense_threshold = v.parse().unwrap_or(500),
             ("--threads", Some(v)) => cfg.num_threads = v.parse().ok(),
             ("--f06", Some(v)) => f06 = Some(PathBuf::from(v)),

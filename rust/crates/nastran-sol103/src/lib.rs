@@ -25,7 +25,7 @@ use nastran_elements::{
     recover_element_modes,
 };
 use nastran_linalg::{
-    Csc, DynamicIndefinitePlugin, ElemEval, FaerSpdCholesky, FaerSymbolic, IndefiniteBackend,
+    Csc, ElemEval, FaerSpdCholesky, FaerSymbolic,
     OrderingKind, SpdFactor, SymCsc, UnionSymPattern, assemble_batched_ema, default_core_ordering,
     dense_step8_solve, sparse_mce_eliminate, sparse_step8_multi_shift_lanczos, symmetrize_dense,
 };
@@ -652,14 +652,6 @@ fn solve_steps5_to_12(
                 if is_sp { id | 0x8000_0000 } else { id }
             })
             .collect();
-        let loaded_plugin = match config.indefinite_plugin_path.as_deref() {
-            Some(path) => Some(DynamicIndefinitePlugin::load(std::path::Path::new(path))?),
-            None => None,
-        };
-        let indef_backend = match loaded_plugin.as_ref() {
-            Some(p) => IndefiniteBackend::Plugin(p),
-            None => IndefiniteBackend::InHouseMultifrontal,
-        };
         sparse_step8_multi_shift_lanczos(
             &smp.k_aa,
             &smp.m_aa,
@@ -669,7 +661,6 @@ fn solve_steps5_to_12(
             &node_block_id,
             &a_dof_labels,
             Some(d_a.as_ref()),
-            indef_backend,
             config.max_sturm_probes,
             par,
             config.seed,

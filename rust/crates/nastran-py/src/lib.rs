@@ -755,7 +755,7 @@ impl PySubcaseResult {
 
 /// Run the full 12-step Rust SOL 103 pipeline on a Python `NastranModel` with GIL released.
 #[pyfunction]
-#[pyo3(signature = (py_model, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, diagnostic = false, indefinite_plugin_path = None, max_sturm_probes = 24, progress = None, cancel_token = None))]
+#[pyo3(signature = (py_model, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, diagnostic = false, max_sturm_probes = 24, progress = None, cancel_token = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_sol103(
     py: Python<'_>,
@@ -765,7 +765,6 @@ fn run_sol103(
     seed: u64,
     strict_coord_singularity: bool,
     diagnostic: bool,
-    indefinite_plugin_path: Option<String>,
     max_sturm_probes: usize,
     progress: Option<Py<PyAny>>,
     cancel_token: Option<PyRef<'_, PyCancellationToken>>,
@@ -782,7 +781,6 @@ fn run_sol103(
         memory_budget_bytes: None,
         strict_coord_singularity,
         dense_threshold,
-        indefinite_plugin_path,
         max_sturm_probes,
         ..SolveConfig::default()
     };
@@ -796,7 +794,7 @@ fn run_sol103(
 
 /// Parse and solve a NASTRAN `.bdf` file (multi-SUBCASE, INCLUDE, small/large/free-field) with GIL released.
 #[pyfunction]
-#[pyo3(signature = (path, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, indefinite_plugin_path = None, max_sturm_probes = 24, progress = None, cancel_token = None))]
+#[pyo3(signature = (path, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, max_sturm_probes = 24, progress = None, cancel_token = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_bdf_file(
     py: Python<'_>,
@@ -805,7 +803,6 @@ fn run_bdf_file(
     num_threads: Option<usize>,
     seed: u64,
     strict_coord_singularity: bool,
-    indefinite_plugin_path: Option<String>,
     max_sturm_probes: usize,
     progress: Option<Py<PyAny>>,
     cancel_token: Option<PyRef<'_, PyCancellationToken>>,
@@ -817,7 +814,6 @@ fn run_bdf_file(
         memory_budget_bytes: None,
         strict_coord_singularity,
         dense_threshold,
-        indefinite_plugin_path,
         max_sturm_probes,
         ..SolveConfig::default()
     };
@@ -830,7 +826,7 @@ fn run_bdf_file(
 
 /// Parse and solve an in-memory NASTRAN `.bdf` string (optional `base_dir` for relative `INCLUDE`) with GIL released.
 #[pyfunction]
-#[pyo3(signature = (content, *, base_dir = None, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, indefinite_plugin_path = None, max_sturm_probes = 24, progress = None, cancel_token = None))]
+#[pyo3(signature = (content, *, base_dir = None, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, max_sturm_probes = 24, progress = None, cancel_token = None))]
 #[allow(clippy::too_many_arguments)]
 fn run_bdf_str(
     py: Python<'_>,
@@ -840,7 +836,6 @@ fn run_bdf_str(
     num_threads: Option<usize>,
     seed: u64,
     strict_coord_singularity: bool,
-    indefinite_plugin_path: Option<String>,
     max_sturm_probes: usize,
     progress: Option<Py<PyAny>>,
     cancel_token: Option<PyRef<'_, PyCancellationToken>>,
@@ -852,7 +847,6 @@ fn run_bdf_str(
         memory_budget_bytes: None,
         strict_coord_singularity,
         dense_threshold,
-        indefinite_plugin_path,
         max_sturm_probes,
         ..SolveConfig::default()
     };

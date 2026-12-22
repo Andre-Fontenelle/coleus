@@ -10,7 +10,7 @@ Library facts were checked on docs.rs for **faer 0.24.4** (`faer::sparse::linalg
 
 | Plan claim (§1.4, Locked Decision 2) | What faer 0.24 actually ships |
 | :--- | :--- |
-| "symmetric indefinite Bunch–Kaufman $LDL^T$ with $1\times1$ and $2\times2$ pivoting" | `factorize_supernodal_numeric_intranode_lblt` → `IntranodeLbltRef`. The pivoting is **intranodal**: as far as the docs say, a column cannot be delayed to the parent supernode, as it can in MA57, MA97, MUMPS or SSIDS. `factorize_*_ldlt` does **no pivoting**; it has optional *dynamic regularization* (`LdltRegularization { dynamic_regularization_signs, _delta, _epsilon }`), which silently replaces bad pivots. |
+| "symmetric indefinite Bunch–Kaufman $LDL^T$ with $1\times1$ and $2\times2$ pivoting" | `factorize_supernodal_numeric_intranode_lblt` → `IntranodeLbltRef`. The pivoting is **intranodal**: as far as the docs say, a column cannot be delayed to the parent supernode, as it can in MA57, MA97 or SSIDS. `factorize_*_ldlt` does **no pivoting**; it has optional *dynamic regularization* (`LdltRegularization { dynamic_regularization_signs, _delta, _epsilon }`), which silently replaces bad pivots. |
 | "`inertia() -> Inertia {pos,neg,zero}`" | **No inertia API.** `LdltRef` does not expose D. The LBLT factorization writes 2×2 off-diagonals into a caller-supplied `subdiag: &mut [T]`, but where D sits inside the L value storage is undocumented. You would have to reverse-engineer it and re-check it on every faer release. |
 | "AMD / Nested Dissection / optional METIS" | `SymmetricOrdering::{Amd, Identity, Custom(PermRef)}`. **No nested dissection and no METIS.** ND is possible only by computing your own permutation and passing it as `Custom`. |
 | `SymCsc<f64, i32>` with `i64` offsets past 2e9 | faer's `Index` trait is implemented for **`u32`, `u64`, `usize`**, not `i32`/`i64`. It uses **one index type for both column pointers and row indices**, so the plan's mixed "i32 rows + i64 offsets" layout does not exist in faer. |
@@ -32,7 +32,7 @@ The plan puts Sturm certification, interior shifts, 9137 detection and the 1M-DO
 **Fix:**
 1. **Use the right factorization for each shift region.**
    - Region A: $\sigma$ below the spectrum. $K_\sigma$ is SPD, so use **Cholesky (`factorize_supernodal_numeric_llt`)**: stable with no pivoting, inertia trivially $(n,0,0)$, and failure means *not SPD*. The base shift, rigid-body handling, 9137 screening and the whole single-shift Phase 1 path need nothing more.
-   - Region B: interior shifts. Use a backend with **threshold partial pivoting, delayed pivots and an exposed inertia**. Today that means **MUMPS** (`INFOG(12)` negative pivots, `ICNTL(24)` null-pivot detection, `INFOG(28)` null pivots, `ICNTL(25)` null-space vectors, METIS/SCOTCH/PORD orderings, built-in OOC) or **SPRAL SSIDS**. Make it **required for Phase 2 multi-shift**, not an optional extra.
+   - Region B: interior shifts. Use a backend with **threshold partial pivoting, delayed pivots and an exposed inertia**. Today that means an in-house delayed-pivot multifrontal $LDL^T$ or **SPRAL SSIDS**. Make it **required for Phase 2 multi-shift**, not an optional extra.
    - Alternatively, budget roughly 3–6 engineer-months to add delayed pivoting and inertia output to faer upstream, or to write your own multifrontal $LDL^T$.
 2. **Pass your own ordering through `SymmetricOrdering::Custom`.** Compute it on the **compressed node graph**, expand it to DOFs, and keep node blocks together. Options: (a) **METIS 5.x** (Apache-2.0, plain C99, builds cleanly with the `cc` crate on MSVC, clang and gcc; one small C dependency is acceptable even in "pure-Rust" Phase 1), or (b) pure-Rust **geometric nested dissection** on the grid coordinates you already have (recursive coordinate bisection with vertex separators). (b) is roughly 1–2k LOC and gives about 80–90% of METIS quality on FE meshes.
 3. **Any inertia you report must come from a pivoted factorization with zero perturbed or regularized pivots.** Otherwise the Sturm verdict is `UNCERTIFIED`, never `VERIFIED`.
@@ -63,7 +63,6 @@ Further traps:
 **Fix (two-stage, scale-invariant):**
 1. **Base-shift Cholesky.** For $\sigma<0$ and PSD $K, M$, $K_\sigma$ is PSD and singular *iff* a massless mechanism exists, so Cholesky either succeeds (no mechanism) or breaks down. Map breakdown to a *candidate*, never a raw error.
 2. **Confirm before reporting.** Confirm candidates by inverse iteration on a regularized factor. With faer `LdltRegularization` (all signs +, tiny delta), solve $K_\sigma x = r$ for a few random $r$, deflate, and take the dominant directions. Report 9137 only if *both* equilibrated Rayleigh ratios hold: $x^TKx / x^T|\text{diag}K|x \le 10^{-11}$ **and** $x^TMx / x^T|\text{diag}M|x \le 10^{-12}$. These match the Python tolerances, so `test_r1_h2` and `test_r4_c1` keep their meaning. Report DOF labels with the same "≥ 0.25 max" rule.
-3. With MUMPS, use `ICNTL(24)`/`ICNTL(25)` (null pivots plus null-space basis) as the candidate generator.
 
 ### C4. The Phase 1 exit gate ("100% of existing tests pass against the Rust core") is ill-defined, and the parity tolerances are unachievable
 - **Many tests are coupled to Python internals.** `test_r2_c2`, `test_r3_h2` and `test_r4_h1` **monkeypatch `scipy.sparse.linalg.eigsh`** and assert `"ARPACK fallback" in solver_used`. `test_c1_lanczos_flywheel…` reads the dense `res.smp.K_aa`. Others read `res.sce.autospc_warnings`, `res.sce.f_global`, `web/js/app.js` (`AbortController`, `solveSeq`), `web/js/viewer3d.js`, `matrixInspector.js` and Markdown files. None of these can run "against the Rust core".
@@ -85,7 +84,7 @@ Further traps:
 ### C5. The roadmap locks the backend before it is ever tested at scale
 The factorization and ordering choice is made in Phase 1. 3D elements arrive in Phase 3, and the first 1M-DOF solid run is in Phase 5. The Phase 2 exit gate ("250k-DOF 3D **beam/frame**") is nearly tridiagonal and does not test the fill-in that dominates everything. You would find out the backend is wrong after roughly 12 months of work.
 
-**Fix:** add a **Phase 0 backend spike** on public SuiteSparse SPD stiffness matrices. Candidates (sizes approximate, verify): `audikw_1` (~943k-DOF automotive solid), `ldoor` (~952k, shell-like), `inline_1`, `Emilia_923`, `Fault_639`. Use a diagonal mass, plus shifted indefinite variants $K - \sigma I$ placed between computed eigenvalues. Measure nnz(L), factor time, peak RSS, FBS time with 7 RHS, and inertia correctness against a reference (MUMPS) for: faer AMD, faer + METIS `Custom`, faer + geometric ND, and MUMPS. **The backend decision gates on these numbers, not on build convenience.**
+**Fix:** add a **Phase 0 backend spike** on public SuiteSparse SPD stiffness matrices. Candidates (sizes approximate, verify): `audikw_1` (~943k-DOF automotive solid), `ldoor` (~952k, shell-like), `inline_1`, `Emilia_923`, `Fault_639`. Use a diagonal mass, plus shifted indefinite variants $K - \sigma I$ placed between computed eigenvalues. Measure nnz(L), factor time, peak RSS, FBS time with 7 RHS, and inertia correctness against a dense reference for: faer AMD, faer + METIS `Custom`, and faer + geometric ND. **The backend decision gates on these numbers, not on build convenience.**
 
 ---
 
@@ -111,17 +110,17 @@ The table counts K/M, Q and L only. Items missing during Step 8 at 1M DOFs:
 
 **Revised 1M-DOF 3D peak:** factor 10–24 + workspace 1–4 + Q and MQ 4 + K, M, K_σ 1.5 + locked vectors 0.8–8 + mesh 0.25 ≈ **18–42 GB**. That is not "13–27 GB, fits 32 GB". The shell case lands at about 8–12 GB with 100 modes and 15–20 GB with 1000 modes.
 
-**`MemoryBudgetGuard` should use exact numbers.** The symbolic phase gives the exact nnz(L) and supernode sizes. Use them (plus a delayed-pivot headroom factor, MUMPS `ICNTL(14)`-style) instead of an "estimate vs. 70% of available RAM". Available RAM fluctuates and is reported differently on each OS: `vm_statistics64` plus compression on macOS, `MEMORYSTATUSEX` on Windows, `MemAvailable` plus **cgroup limits** on Linux.
+**`MemoryBudgetGuard` should use exact numbers.** The symbolic phase gives the exact nnz(L) and supernode sizes. Use them (plus a delayed-pivot headroom factor) instead of an "estimate vs. 70% of available RAM". Available RAM fluctuates and is reported differently on each OS: `vm_statistics64` plus compression on macOS, `MEMORYSTATUSEX` on Windows, `MemAvailable` plus **cgroup limits** on Linux.
 
 ### H2. `memmap2` "out-of-core" is not out-of-core
 - **Factorization.** A supernodal or multifrontal update phase re-reads descendant panels in non-sequential order, so a factor larger than RAM thrashes through page faults. On macOS the kernel first compresses memory and then swaps, so RSS no longer reflects pressure. On Windows a mapped file cannot be deleted or truncated while mapped, and growing it requires unmapping and remapping.
 - **The FBS cost kills it even if the factorization survives.** Each Lanczos block step does one forward and one backward solve, streaming the **entire factor twice**. A 20 GB factor × 2 × ~40 block steps per shift ≈ **1.6 TB of reads per shift**. At about 3 GB/s NVMe that is about 9 minutes per shift on I/O alone, multiplied by 3–10 shifts plus every Sturm-only factorization.
 - **The plan contradicts itself on the basis.** "Page older Q blocks to ScratchStore" conflicts with "two-pass full reorthogonalization", which reads *all* of Q every step.
-- **What real OOC looks like.** It writes factor panels sequentially once and reads them in a known order (MUMPS `ICNTL(22)`, PARDISO `iparm(60)`). faer has neither.
+- **What real OOC looks like.** It writes factor panels sequentially once and reads them in a known order (PARDISO `iparm(60)`). faer has neither.
 
 **Fix:**
 1. Remove "OOC on 16 GB" for 1M-DOF 3D solids from the Phase 1–3 scope.
-2. For that regime, either use MUMPS OOC (Phase 2+ backend) or put **AMLS/ACMS** (component mode synthesis, MSC's `DOMAINSOLVER ACMS`) on the roadmap. It is the commercial answer for 1M+ DOF with hundreds to thousands of modes and avoids repeated full FBS.
+2. For that regime, put **AMLS/ACMS** (component mode synthesis, MSC's `DOMAINSOLVER ACMS`) on the roadmap. It is the commercial answer for 1M+ DOF with hundreds to thousands of modes and avoids repeated full FBS.
 3. Restrict `ScratchStore` to *sequentially streamed* objects: locked eigenvectors, `GM`/`GO` panels and output.
 
 ### H3. Step 7 is not "trivially fast even at 1M DOFs"
@@ -193,7 +192,6 @@ $G_o = -K_{oo}^{-1}K_{oa}$ is **dense** ($n_o\times n_a$), and so is $M_{aa}$ af
 | nalgebra | Apache-2.0 | Fine. Redundant next to faer and const-generic arrays; drop it. |
 | PyO3 / rust-numpy / maturin | MIT-or-Apache / BSD-2 / MIT-or-Apache | Fine. Confirm `abi3-py310` works with rust-numpy at your versions. |
 | METIS 5.x + GKlib | Apache-2.0 | Fine. Builds on MSVC from C sources. Uses a random seed, so pin it for determinism. |
-| MUMPS | CeCILL-C (file-level copyleft, LGPL-like) | Commercial use is OK if modifications to MUMPS files are published. **Packaging pain:** Fortran. On Windows MSVC you need Intel `ifx` or a gfortran/MinGW ABI bridge. libgfortran is GPL with the runtime exception (OK), but must be shipped. |
 | SPRAL | BSD-3 | Fortran, hwloc and METIS. Poor Windows story. |
 | oneMKL PARDISO | Intel Simplified Software License (redistributable) | **No Apple Silicon build exists, and macOS support was dropped in recent oneMKL (verify).** The feature cannot be developed or tested on the stated macOS-ARM dev machines. Also: inertia caveats (H4), and conda NumPy may already load MKL, so two MKL copies plus `libiomp5`/`libgomp`/`llvm-openmp` in one process produce the classic `OMP: Error #15` abort. |
 | Panua PARDISO | **Commercial, paid, license key** | Cannot be bundled in public wheels without a redistribution agreement. Treat it as bring-your-own-license. |
@@ -238,7 +236,7 @@ $G_o = -K_{oo}^{-1}K_{oa}$ is **dense** ($n_o\times n_a$), and so is $M_{aa}$ af
    - Multiple `SUBCASE`s with different `SPC`/`METHOD`, which forces Steps 5–12 to rerun per subcase. The pipeline must support that rather than assume a single pass.
 5. **Coordinate systems.** Grids on the axis of a `CORD2C`, or at the poles of a `CORD2S`, have an undefined displacement frame. Add a guard and fatal error. Test MPC coefficients in `CD` frames.
 6. **Equilibration.** $s_i = 1/\sqrt{|K_{ii}| + |\sigma||M_{ii}|}$ is undefined for zero-diagonal (Lagrange or massless with zero K) rows. Port the Python `row_max` fallback, and remember to unscale in FBS.
-7. **Symbolic reuse.** Specify that K and M share a precomputed *union* pattern, that $K_\sigma$ only updates values, and that the symbolic analysis is done once per run. With delayed pivots (MUMPS), allow growth beyond the symbolic estimate.
+7. **Symbolic reuse.** Specify that K and M share a precomputed *union* pattern, that $K_\sigma$ only updates values, and that the symbolic analysis is done once per run. With delayed pivots, allow growth beyond the symbolic estimate.
 8. **Cancellation.** A faer numeric factorization cannot be interrupted mid-call, so a 10-minute factorization is uncancellable unless you own the supernode loop. Document the granularity. Release the GIL with `py.allow_threads`, check `py.check_signals()` between phases, and remember FastAPI already runs the sync `solve_model` handler in a threadpool.
 9. **Diagnostic mode semantics.**
    - `server.py` serves `L_factor`/`D_factor` from `scipy.linalg.ldl`: dense BK with the permutation folded into a non-triangular L. A sparse factor is $P^TLDL^TP$ with a fill-reducing P, which are different matrices. Either keep SciPy for the educational inspector (dense, ≤ 20k DOFs) or expose `(P, L, D)` and update `matrixInspector.js`.
@@ -257,11 +255,11 @@ $G_o = -K_{oo}^{-1}K_{oa}$ is **dense** ($n_o\times n_a$), and so is $M_{aa}$ af
 ### Patch 1: replace "Locked Architectural Decisions" item 2
 > **2. Sparse direct solver backends.** The `SparseLdltSolver` trait is split into `SpdFactor` (Cholesky; inertia implied) and `IndefiniteFactor` (threshold-pivoted $LDL^T$ with delayed pivots and *certified* inertia: `inertia() -> Option<Inertia>`, which returns `None` whenever any pivot was perturbed or regularized).
 > - **Phase 1 (single shift, σ below the spectrum):** faer supernodal LLT, using a fill-reducing permutation from a node-compressed METIS (Apache-2.0, vendored C) or a Rust geometric ND, passed as `SymmetricOrdering::Custom`.
-> - **Phase 2 (interior shifts, multi-shift Sturm):** MUMPS (CeCILL-C) is the **required** `IndefiniteFactor`, with `ICNTL(24)` null-pivot detection and `INFOG(12)` inertia. faer intranode LBLT may be used only where its inertia can be verified.
+> - **Phase 2 (interior shifts, multi-shift Sturm):** a delayed-pivot multifrontal $LDL^T$ with certified inertia is the **required** `IndefiniteFactor`. faer intranode LBLT may be used only where its inertia can be verified.
 > - oneMKL PARDISO is optional, x86-64 Windows/Linux only, with pivot perturbation disabled and `iparm(14) > 0 ⇒ UNCERTIFIED`. Panua is bring-your-own-license.
 
 ### Patch 2: new Phase 0 tasks (insert before the CI task)
-> - [ ] **Backend spike (go/no-go gate):** factor SuiteSparse `audikw_1`, `ldoor`, `inline_1`, `Emilia_923` (diagonal mass), and shifted indefinite variants. Measure nnz(L), factor and FBS(7 RHS) time, and peak RSS for faer-AMD, faer+METIS, faer+geometric ND and MUMPS. Validate inertia against MUMPS. Record the results in the plan. The Phase 1 backend decision depends on them.
+> - [ ] **Backend spike (go/no-go gate):** factor SuiteSparse `audikw_1`, `ldoor`, `inline_1`, `Emilia_923` (diagonal mass), and shifted indefinite variants. Measure nnz(L), factor and FBS(7 RHS) time, and peak RSS for faer-AMD, faer+METIS and faer+geometric ND. Validate inertia against dense eigenvalues. Record the results in the plan. The Phase 1 backend decision depends on them.
 > - [ ] **Re-spec the parity harness:** shared `Sol103ResultView` protocol. Split tests into backend-parametrized invariants, Python-only implementation tests, and Rust `fault-injection`-feature tests. Use backward-error tolerances, RB count/classification parity, and principal-angle subspace parity.
 
 ### Patch 3: replace §3.1–3.2 (Step 8 semidefinite mass and 9137)
@@ -283,7 +281,7 @@ Add rows for $K_\sigma$, factor workspace, $MQ$, locked eigenvectors (parametriz
 - Restate the targets:
   - 1M-DOF shell with ≤ 300 modes: 16 GB.
   - 1M-DOF 3D solid with ≤ 100 modes: 32 GB in-core.
-  - 1M-DOF 3D on 16 GB, or > 300 modes: **out of scope until MUMPS OOC or AMLS/ACMS**.
+  - 1M-DOF 3D on 16 GB, or > 300 modes: **out of scope until AMLS/ACMS**.
 - `MemoryBudgetGuard` uses the exact symbolic nnz(L) plus a pivot-growth headroom factor.
 
 ### Patch 6: §4 threading
@@ -309,4 +307,4 @@ Add rows for $K_\sigma$, factor workspace, $MQ$, locked eigenvectors (parametriz
 - HDF5 is written via `h5py` on the Python side.
 - MKL feature limited to Windows/Linux x86-64.
 - Windows MSVC CI is built natively (no zigbuild).
-- Add a license-audit CI step (`cargo-deny` with an allowlist: MIT, Apache-2.0, BSD-2/3, CeCILL-C flagged for review).
+- Add a license-audit CI step (`cargo-deny` with an allowlist: MIT, Apache-2.0, BSD-2/3).

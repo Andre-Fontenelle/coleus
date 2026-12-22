@@ -86,7 +86,7 @@ on the solids (100 modes).
 | :--- | ---: | :--- | :--- |
 | 1M shell, 100 modes | ≈ 3.1 + 10.1 ≈ **13.2 GiB** | 16 GB | Fits, with little headroom for Python/FastAPI + OS. Above the plan's 7.5–11.5 GB estimate because of Lanczos workspace. |
 | 1M shell, 300 modes | ≈ **19–20 GiB** (linear scaling of the 62k/300-mode run) | 16 GB (with streamed locked vectors) | **Does not fit 16 GB.** `ScratchStore` streaming of locked vectors is not implemented. Fits 32 GB. |
-| 1M solid, 100 modes | ≈ 20.2 + 14.5 ≈ **34–35 GiB** | 32 GB | **Does not fit 32 GB** with the current Lanczos storage. It needs the basis-memory reduction below (≈ 27 GiB) or MUMPS OOC. |
+| 1M solid, 100 modes | ≈ 20.2 + 14.5 ≈ **34–35 GiB** | 32 GB | **Does not fit 32 GB** with the current Lanczos storage. It needs the basis-memory reduction below (≈ 27 GiB). |
 | 1M solid on 16 GB | factor alone 19.7–20.1 GiB | out of scope | `MemoryBudgetGuard` rejects cleanly before allocating, with the estimate in the error (verified at 1M with an explicit budget). |
 
 Post-Step-8 memory (MODERS/SDR1/SDR2) scales linearly with n·modes: about 3.8 GiB at 1M shell

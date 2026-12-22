@@ -508,3 +508,34 @@ fn audit2_c17_round_off_loss_is_reported() {
     assert_close(r.frequencies_hz[0], 1.875_104_07f64.powi(2) / TAU * (2.0e11f64 * 2e-9 / 7850.0 / 1e-4).sqrt(), 1e-4, "uniform beam");
     assert!(!r.warnings.iter().any(|w| has(w)), "{:?}", r.warnings);
 }
+
+/// AUDIT 2 FINDING C-7a (High): SPC1 with THRU stopped if the range had gaps.
+///
+/// - Location: `nastran-core/src/uset.rs:61-75, 269`; expansion in `nastran-bdf/src/lib.rs`.
+/// - Defect: every ID in the range had to exist.
+/// - Consequence: valid decks from preprocessors that write THRU ranges did not run.
+/// - Expected: missing points inside the range are skipped (Autodesk Nastran Reference, SPC1,
+///   remark 3; Altair requires only the two ends to exist), so the result equals the explicit
+///   list of existing grids. A grid that is named individually must exist.
+#[test]
+fn audit2_c07_spc1_thru_skips_missing_grids() {
+    let bulk = |spc: &str| {
+        deck(
+            "METHOD = 1\nSPC = 1\n",
+            &format!(
+                "EIGRL,1,,,2\nMAT1,1,2.+11,,.3,7800.\nPBAR,1,1,1.-3,1.-7,2.-7,1.-7\nGRID,1,,0.,0.,0.,,123456\nGRID,2,,1.,0.,0.\n\
+                 GRID,5,,2.,0.,0.\nCBAR,1,1,1,2,0.,1.,0.\nCBAR,2,1,2,5,0.,1.,0.\n{spc}"
+            ),
+        )
+    };
+    let list = solve(&bulk("SPC1,1,3,2,5\n"), DEFAULT);
+    let thru = solve(&bulk("SPC1,1,3,2,THRU,5\n"), DEFAULT);
+    assert_eq!(thru.n_s_dofs, list.n_s_dofs);
+    for (a, b) in thru.frequencies_hz.iter().zip(&list.frequencies_hz) {
+        assert_close(*a, *b, 1e-12, "THRU against list");
+    }
+    for spc in ["SPC1,1,3,2,7\n", "SPC1,1,3,2,THRU,7\n", "SPC1,1,3,2,THRU,5,9\n"] {
+        let e = refusal(&bulk(spc), spc);
+        assert!(e.contains('7') || e.contains('9'), "{spc}: {e}");
+    }
+}

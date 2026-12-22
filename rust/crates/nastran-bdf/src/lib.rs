@@ -151,6 +151,43 @@ fn resolve_blank_comps(
     });
 }
 
+/// `SPC1,SID,C,first,THRU,last`, kept until all points are known.
+struct Spc1Range {
+    sid: u32,
+    first: u32,
+    last: u32,
+    step: u32,
+    comps: Vec<u8>,
+}
+
+/// Expand SPC1 THRU ranges. The two ends must exist (a missing one is refused later, like any
+/// other named point); points missing between them are skipped with a warning.
+fn expand_spc1_ranges(
+    ranges: &[Spc1Range],
+    grids: &HashMap<u32, (u32, [f64; 3])>,
+    spoints: &HashSet<u32>,
+    spc_sets: &mut HashMap<u32, Vec<(u32, Vec<u8>)>>,
+    warnings: &mut Vec<String>,
+) {
+    for r in ranges {
+        let entry = spc_sets.entry(r.sid).or_default();
+        let mut skipped = 0usize;
+        for gid in (r.first..=r.last).step_by(r.step as usize) {
+            if gid == r.first || gid == r.last || grids.contains_key(&gid) || spoints.contains(&gid) {
+                entry.push((gid, r.comps.clone()));
+            } else {
+                skipped += 1;
+            }
+        }
+        if skipped > 0 {
+            warnings.push(format!(
+                "SPC1 {}: {skipped} point(s) in the range {} THRU {} do not exist and were skipped.",
+                r.sid, r.first, r.last
+            ));
+        }
+    }
+}
+
 fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, NastranError> {
     let lexed = lex_deck(lines)?;
     let cc = parse_case_control(&lexed.case_control_lines)?;
@@ -164,6 +201,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
     let mut absolute_conm2s: Vec<usize> = Vec::new();
     let mut grid_coords: HashMap<u32, (u32, [f64; 3])> = HashMap::new();
     let mut spc_sets: HashMap<u32, Vec<(u32, Vec<u8>)>> = HashMap::new();
+    let mut spc1_ranges: Vec<Spc1Range> = Vec::new();
     let mut spcadd_sets: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut mpc_sets: HashMap<u32, Vec<MpcEquation>> = HashMap::new();
     let mut mpcadd_sets: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -179,6 +217,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
             &mut absolute_conm2s,
             &mut grid_coords,
             &mut spc_sets,
+            &mut spc1_ranges,
             &mut spcadd_sets,
             &mut mpc_sets,
             &mut mpcadd_sets,
@@ -191,6 +230,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
 
     // Blank/0 components depend on whether the ID is a scalar point, known only now.
     let spoints: HashSet<u32> = base.spoint_ids.iter().copied().collect();
+    expand_spc1_ranges(&spc1_ranges, &grid_coords, &spoints, &mut spc_sets, &mut warnings);
     resolve_blank_comps(&mut base.omits, &spoints, "OMIT/OMIT1", &mut warnings);
     resolve_blank_comps(&mut base.suports, &spoints, "SUPORT", &mut warnings);
     let mut sids: Vec<u32> = spc_sets.keys().copied().collect();
@@ -400,6 +440,7 @@ fn parse_bulk_card(
     absolute_conm2s: &mut Vec<usize>,
     grid_coords: &mut HashMap<u32, (u32, [f64; 3])>,
     spc_sets: &mut HashMap<u32, Vec<(u32, Vec<u8>)>>,
+    spc1_ranges: &mut Vec<Spc1Range>,
     spcadd_sets: &mut HashMap<u32, Vec<u32>>,
     mpc_sets: &mut HashMap<u32, Vec<MpcEquation>>,
     mpcadd_sets: &mut HashMap<u32, Vec<u32>>,
@@ -593,11 +634,14 @@ fn parse_bulk_card(
         "SPC1" => {
             let sid = parse_nastran_u32(get(0))?;
             let comps = parse_dof_comps(get(1))?;
-            let mut gids = Vec::new();
-            parse_id_list_with_thru(f, 2, &mut gids)?;
             let entry = spc_sets.entry(sid).or_default();
-            for gid in gids {
-                entry.push((gid, comps.clone()));
+            for item in parse_id_items(f, 2)? {
+                match item {
+                    IdItem::One(gid) => entry.push((gid, comps.clone())),
+                    IdItem::Range { first, last, step } => {
+                        spc1_ranges.push(Spc1Range { sid, first, last, step, comps: comps.clone() });
+                    }
+                }
             }
         }
         "SPCADD" => {
@@ -1216,23 +1260,26 @@ fn parse_pbeam(
     Ok(())
 }
 
-/// Parse an ID list starting at `start_idx`, expanding NASTRAN `A THRU B [BY S]` ranges.
-fn parse_id_list_with_thru(
-    fields: &[String],
-    start_idx: usize,
-    out: &mut Vec<u32>,
-) -> Result<(), NastranError> {
+/// One entry of an ID list: a single ID, or `A THRU B [BY S]`.
+enum IdItem {
+    One(u32),
+    Range { first: u32, last: u32, step: u32 },
+}
+
+/// Parse an ID list starting at `start_idx`.
+fn parse_id_items(fields: &[String], start_idx: usize) -> Result<Vec<IdItem>, NastranError> {
     let toks: Vec<&str> = fields
         .iter()
         .skip(start_idx)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
+    let mut items = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
-        let a = parse_nastran_u32(toks[i])?;
+        let first = parse_nastran_u32(toks[i])?;
         if i + 2 < toks.len() && toks[i + 1].eq_ignore_ascii_case("THRU") {
-            let b = parse_nastran_u32(toks[i + 2])?;
+            let last = parse_nastran_u32(toks[i + 2])?;
             let mut step = 1u32;
             if i + 4 < toks.len() && toks[i + 3].eq_ignore_ascii_case("BY") {
                 step = parse_nastran_u32(toks[i + 4])?.max(1);
@@ -1240,17 +1287,25 @@ fn parse_id_list_with_thru(
             } else {
                 i += 3;
             }
-            let mut cur = a;
-            while cur <= b {
-                out.push(cur);
-                match cur.checked_add(step) {
-                    Some(next) => cur = next,
-                    None => break,
-                }
-            }
+            items.push(IdItem::Range { first, last, step });
         } else {
-            out.push(a);
+            items.push(IdItem::One(first));
             i += 1;
+        }
+    }
+    Ok(items)
+}
+
+/// Parse an ID list starting at `start_idx`, expanding NASTRAN `A THRU B [BY S]` ranges.
+fn parse_id_list_with_thru(
+    fields: &[String],
+    start_idx: usize,
+    out: &mut Vec<u32>,
+) -> Result<(), NastranError> {
+    for item in parse_id_items(fields, start_idx)? {
+        match item {
+            IdItem::One(id) => out.push(id),
+            IdItem::Range { first, last, step } => out.extend((first..=last).step_by(step as usize)),
         }
     }
     Ok(())

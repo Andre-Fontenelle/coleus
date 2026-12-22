@@ -795,8 +795,9 @@ fn run_single_shift_lanczos(
         }
 
         if locked_in_window >= goal || exhausted || is_last_step || stall_projects >= 4 {
-            // If exhausted on a small-rank subspace, also lock remaining tightly-approximated vectors
-            if (exhausted || is_last_step)
+            // An exhausted space is invariant, so its remaining Ritz vectors are exact enough to
+            // lock. At the step limit they are not: locked, they would pass for found modes.
+            if exhausted
                 && locked_in_window < goal
                 && !keep_unconv.is_empty()
                 && matches!(focus, ShiftFocus::AboveOnly)

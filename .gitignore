@@ -16,3 +16,6 @@
 
 # Local, untracked sample models (generated decks for the viewer)
 /local_models/
+
+# line counting extensions file
+/.VsCodeCounter/

@@ -207,6 +207,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
     let mut mpcadd_sets: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut suport1_sets: HashMap<u32, Vec<(u32, Vec<u8>)>> = HashMap::new();
     let mut eigrl_sets: HashMap<u32, EigrlCard> = HashMap::new();
+    let mut used_ids: HashSet<(&'static str, u32)> = HashSet::new();
     let mut bulk_params = ModelParams::default();
 
     for card in &lexed.bulk_cards {
@@ -223,6 +224,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
             &mut mpcadd_sets,
             &mut suport1_sets,
             &mut eigrl_sets,
+            &mut used_ids,
             &mut bulk_params,
             &mut warnings,
         )?;
@@ -446,11 +448,37 @@ fn parse_bulk_card(
     mpcadd_sets: &mut HashMap<u32, Vec<u32>>,
     suport1_sets: &mut HashMap<u32, Vec<(u32, Vec<u8>)>>,
     eigrl_sets: &mut HashMap<u32, EigrlCard>,
+    used_ids: &mut HashSet<(&'static str, u32)>,
     bulk_params: &mut ModelParams,
     warnings: &mut Vec<String>,
 ) -> Result<(), NastranError> {
     let f = &card.fields;
     let get = |idx: usize| f.get(idx).map(|s| s.trim()).unwrap_or("");
+    let mut claim = |kind: &'static str, id: u32| -> Result<(), NastranError> {
+        if used_ids.insert((kind, id)) {
+            return Ok(());
+        }
+        Err(NastranError::fatal_2101(
+            "IFP",
+            format!("Duplicate {kind} ID {id} on {} (line {}); an earlier card already uses it.", card.name, card.line_no),
+        ))
+    };
+    // Property IDs are unique across all property cards, material IDs across all materials.
+    match card.name.as_str() {
+        "PBAR" | "PBEAM" | "PROD" | "PBUSH" | "PSHELL" | "PCOMP" | "PSOLID" => {
+            claim("property", parse_nastran_u32(get(0))?)?;
+        }
+        "PELAS" => {
+            for i in [0, 4] {
+                if !get(i).is_empty() {
+                    claim("property", parse_nastran_u32(get(i))?)?;
+                }
+            }
+        }
+        "MAT1" | "MAT8" => claim("material", parse_nastran_u32(get(0))?)?,
+        "EIGRL" => claim("EIGRL set", parse_nastran_u32(get(0))?)?,
+        _ => {}
+    }
 
     match card.name.as_str() {
         "GRID" => {

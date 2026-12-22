@@ -539,3 +539,42 @@ fn audit2_c07_spc1_thru_skips_missing_grids() {
         assert!(e.contains('7') || e.contains('9'), "{spc}: {e}");
     }
 }
+
+/// AUDIT 2 FINDING C-9 (High): duplicate property, material and EIGRL IDs were accepted.
+///
+/// - Location: `nastran-bdf/src/lib.rs:477, 491, 715, 728, 744, 787, 834, 890, 940, 990`.
+/// - Defect: plain map inserts, so the last card won.
+/// - Consequence: an ID clash in a merged deck changed 19.74 Hz to 59.22 Hz without a message,
+///   although duplicate grids and elements were already fatal.
+/// - Expected: a fatal error that names the ID, as Autodesk Nastran (errors T2204 to T2207 and
+///   T2214) and Altair document. Property IDs are unique across all property cards, and
+///   material IDs across all material cards.
+#[test]
+fn audit2_c09_duplicate_ids_are_fatal() {
+    let base = "EIGRL,77,,,1\nMAT1,77,2.+11,,.3,7800.\nMAT8,78,1.+11,1.+10,.3,5.+9\nPBAR,77,77,1.-3,1.-7,2.-7,1.-7\n\
+                PELAS,81,1.\nPROD,82,77,1.-3\nPSHELL,83,77,.01\nPSOLID,84,77\nPCOMP,85\n,77,.01,0.\nPBUSH,86,K,1.\n\
+                PBEAM,87,77,1.-3,1.-7,2.-7,,1.-7\nGRID,1,,0.,0.,0.,,123456\nGRID,2,,1.,0.,0.\nCBAR,1,77,1,2,0.,1.,0.\n";
+    solve(&deck("METHOD = 77\n", base), DEFAULT);
+    for (card, id) in [
+        ("PBAR,77,77,1.-3,9.-7,9.-7,1.-7", "77"),
+        ("MAT1,77,7.+10,,.3,2700.", "77"),
+        ("EIGRL,77,,,2", "77"),
+        ("MAT8,78,1.+11,1.+10,.3,5.+9", "78"),
+        ("MAT8,77,1.+11,1.+10,.3,5.+9", "77"),
+        ("MAT1,78,7.+10,,.3,2700.", "78"),
+        ("PELAS,81,2.", "81"),
+        ("PELAS,90,2.,,,90,3.", "90"),
+        ("PROD,82,77,2.-3", "82"),
+        ("PSHELL,83,77,.02", "83"),
+        ("PSOLID,84,77", "84"),
+        ("PCOMP,85\n,77,.02,0.", "85"),
+        ("PBUSH,86,K,2.", "86"),
+        ("PBEAM,87,77,1.-3,1.-7,2.-7,,1.-7", "87"),
+        ("PROD,77,77,1.-3", "77"),
+        ("PCOMP,83\n,77,.02,0.", "83"),
+        ("PBEAM,82,77,1.-3,1.-7,2.-7,,1.-7", "82"),
+    ] {
+        let e = refusal(&deck("METHOD = 77\n", &format!("{base}{card}\n")), card);
+        assert!(e.contains(id) && e.to_lowercase().contains("duplicate"), "{card}: {e}");
+    }
+}

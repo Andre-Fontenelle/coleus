@@ -96,19 +96,24 @@
     <canvas id="labels"></canvas>
     <div id="gizmo" role="group" aria-label="Standard views"></div>
     <div id="actions">
-      <button type="button" id="show-overview" class="action" aria-expanded="false" aria-controls="overview" title="Compare all modes: frequency and effective mass">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 3h16v14H2zM2 7.7h16M2 12.3h16M7.3 3v14"/></svg>Mode overview</button>
-      <button type="button" id="show-checks" class="action" aria-expanded="false" aria-controls="checks" title="Warnings, mass and automatically fixed directions">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 18.5 17h-17zM10 7.5v5M10 14.2v.8"/></svg>Model checks<b id="checks-count" hidden></b></button>
+      <button type="button" id="open-palette" class="action" aria-haspopup="dialog">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m12.5 12.5 5 5"/></svg>Search or run a command<kbd></kbd></button>
       <button type="button" id="copy-image" class="action" title="Copy a picture of the view, with a transparent background">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 6h4l1.5-2.5h5L14 6h4v10.5H2z"/><circle cx="10" cy="11" r="3"/></svg><span role="status">Copy image</span></button>
       <button type="button" id="save-gif" class="action" title="Save one cycle of the motion as an animated GIF">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h16v12H2zM5.5 4v12M14.5 4v12M2 8h3.5M2 12h3.5M14.5 8H18M14.5 12H18"/></svg><span>Save GIF</span></button>
+      <button type="button" id="show-checks" class="action" aria-expanded="false" aria-controls="checks" title="Show the model checks" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 18.5 17h-17zM10 7.5v5M10 14.2v.8"/></svg><span></span></button>
     </div>
     <div id="legend" hidden></div>
     <div id="busy" role="status" hidden></div>
     <div id="error" role="alert" hidden></div>
     <aside id="info" hidden></aside>
   </main>
+  <dialog id="palette" aria-label="Commands">
+    <input type="text" role="combobox" aria-expanded="true" aria-controls="commands" aria-label="Command, or ID of a grid or element" placeholder="Type a command, or the ID of a grid or element" autocomplete="off" spellcheck="false">
+    <div id="commands" role="listbox" aria-label="Commands"></div>
+    <p hidden>Nothing found. For an ID, type for example 12, grid 12 or mode 3.</p>
+  </dialog>
 </body>
 </html>

@@ -120,7 +120,22 @@ input { accent-color: var(--accent); }
 #checks th:first-child { width: 16px; text-align: left; }
 #checks thead th { border-bottom: 1px solid var(--line); }
 #checks td, #checks th { padding: 2px 0; }
-#checks-count { min-width: 17px; padding: 0 5px; border-radius: 9px; background: #ff8033; color: #12161c; font-size: 11px; text-align: center; }
+kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
+#open-palette { color: var(--muted); }
+#open-palette kbd { margin-left: 14px; }
+#show-checks { border-color: #ff8033; color: #ff9d5c; }
+#show-checks[aria-expanded="true"] { background: #ff8033; border-color: #ff8033; color: #12161c; }
+#palette { width: min(520px, 90vw); margin: 12vh auto auto; padding: 0; background: var(--panel); border: 1px solid #465260; border-radius: 9px; box-shadow: 0 16px 48px #000a; color: var(--text); overflow: hidden; }
+#palette::backdrop { background: #0004; }
+#palette input { display: block; width: 100%; padding: 12px 14px; background: none; border: 0; border-bottom: 1px solid var(--line); outline: none; color: var(--text); font: 15px system-ui, sans-serif; }
+#palette input::placeholder { color: var(--muted); opacity: 1; }
+#palette p { margin: 0; padding: 12px 14px; color: var(--muted); }
+#commands { max-height: min(380px, 60vh); padding: 5px; overflow-y: auto; }
+#commands:empty { display: none; }
+#commands > div { display: flex; align-items: center; gap: 12px; padding: 6px 9px; border-radius: 5px; cursor: pointer; }
+#commands [aria-selected="true"] { background: #2c4a63; }
+#commands .title { flex: 1; }
+#commands .detail { color: var(--muted); font-variant-numeric: tabular-nums; }
 #view { position: relative; flex: 1; min-width: 0; overflow: hidden; }
 #view > canvas { position: absolute; inset: 0; display: block; touch-action: none; }
 #labels { pointer-events: none; }

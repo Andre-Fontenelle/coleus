@@ -4,6 +4,7 @@ import * as THREE from "three";
 import { compose, download, drawLegend } from "./capture.js";
 import { NONE, getJson, loadEnergy, loadMesh, loadMode } from "./data.js";
 import { Gif } from "./gif.js";
+import { createPalette, describeKeys } from "./palette.js";
 import { COLOR, FLAT, RAMPS, SceneView } from "./scene.js";
 
 const $ = (id) => document.getElementById(id);
@@ -169,15 +170,15 @@ function markMode() {
 
 /** Opens one of the panels beside the view, or none. */
 function openPanel(name) {
-  for (const id of ["overview", "checks"]) {
-    $(id).hidden = id !== name;
-    $(`show-${id}`).setAttribute("aria-expanded", id === name);
-  }
+  for (const id of ["overview", "checks"]) $(id).hidden = id !== name;
+  $("show-checks").setAttribute("aria-expanded", name === "checks");
   if (!state.info) return;
   showOverview();
   markMode();
   showMarks();
 }
+
+const togglePanel = (name) => openPanel($(name).hidden ? name : null);
 
 // ---- model checks ----------------------------------------------------------------------------
 
@@ -208,8 +209,9 @@ function showChecks() {
   const c = state.checks.get(state.subcase);
   const marked = state.marked.get(state.subcase);
   const problems = c.warnings.length + (c.autospc.some(isLoose) ? 1 : 0);
-  $("checks-count").textContent = problems;
-  $("checks-count").hidden = problems === 0;
+  // Only there when it has something to say; the panel can always be opened from the palette.
+  $("show-checks").hidden = problems === 0;
+  $("show-checks").querySelector("span").textContent = `${problems} problem${problems === 1 ? "" : "s"}`;
   const heading = (textContent) => el("h2", { textContent });
   const text = (textContent, className = "") => el("p", { textContent, className });
 
@@ -222,7 +224,7 @@ function showChecks() {
       : el("label", {}, input, el("span", { textContent: name }), count);
     const loose = isLoose([directions]);
     const links = !loose ? [] : ids.slice(0, MAX_LINKS).map((id) => (directions === "" ? el("span", { textContent: ` ${id} ` })
-      : el("button", { type: "button", textContent: id, title: `Select grid ${id} and zoom in on it`, onclick: () => goToGrid(id) })));
+      : el("button", { type: "button", textContent: id, title: `Select grid ${id} and zoom in on it`, onclick: () => goTo({ grid: state.mesh.gridIndex.get(id) }) })));
     if (loose && ids.length > MAX_LINKS) links.push(` and ${ids.length - MAX_LINKS} more`);
     return el("li", { className: loose ? "" : "usual" }, row, ...links);
   };
@@ -270,22 +272,6 @@ function showMarks() {
   const marked = state.marked.get(state.subcase);
   const groups = $("checks").hidden ? [] : checks.autospc.filter(([directions]) => directions !== "" && marked.has(directions));
   view.setMarks(groups.flatMap(([, ids]) => ids.map((id) => state.mesh.gridIndex.get(id))));
-}
-
-function goToGrid(id) {
-  const grid = state.mesh?.gridIndex.get(id);
-  if (grid === undefined) return;
-  // A grid is hidden if all its elements are.
-  if (!view.gridShown(grid)) {
-    const { groups, of } = state.groups[checked("grouping")];
-    const { conn, conn_offset: offset, nElems } = state.mesh;
-    for (let e = 0; e < nElems; e++) {
-      if (conn.subarray(offset[e], offset[e + 1]).includes(grid)) groups[of[e]].visible = true;
-    }
-    showGroups();
-  }
-  select({ grid });
-  flyTo({ grid });
 }
 
 /** The usual symbol, at the undeformed position, also through the model. */
@@ -623,6 +609,7 @@ function showInfo() {
     list([
       ["Grids", grids], ["Property ID", prop === NONE ? "none" : String(m.properties[prop][1])],
       [`Strain energy, mode ${state.mode + 1}`, energyRow(e)],
+      ...(isDrawn(e) ? [] : [["Not drawn", "inside the model"]]),
     ]),
     ...cards,
   );
@@ -634,20 +621,55 @@ let flight = null; // camera move in progress: a function of the time, true once
 
 /** Selects the element with the highest strain energy in this mode, and moves the camera to it. */
 function findElement() {
+  if (!energyUsable()) return;
   const { percent } = state.energy;
   let best = -1;
   for (let e = 0; e < percent.length; e++) if (percent[e] > (best < 0 ? -Infinity : percent[best])) best = e;
   if (best < 0) return;
+  goTo({ element: best });
+}
+
+/** Solids have no drawn faces where they touch others of their group. */
+function isDrawn(e) {
+  const { tri_elem: tris, line_elem: lines, marker_elem: markers } = state.mesh;
+  return [tris, lines, markers].some((a) => a.includes(e));
+}
+
+/** Selects `{ element }` or `{ grid }` and moves the camera to it. Shows its group again if it is hidden. */
+function goTo(hit) {
+  const { element, grid } = hit;
   const { groups, of } = state.groups[checked("grouping")];
-  if (!groups[of[best]].visible) {
-    groups[of[best]].visible = true;
+  const { conn, conn_offset: offset, nElems } = state.mesh;
+  if (element !== undefined ? !view.elementShown(element) : !view.gridShown(grid)) {
+    if (element !== undefined) groups[of[element]].visible = true;
+    else {
+      // A grid is hidden if all its elements are.
+      for (let e = 0; e < nElems; e++) {
+        if (conn.subarray(offset[e], offset[e + 1]).includes(grid)) groups[of[e]].visible = true;
+      }
+    }
     showGroups();
   }
-  select({ element: best });
-  flyTo({ element: best });
-  // Solids have no drawn faces where they touch others of their group.
-  const { tri_elem: tris, line_elem: lines, marker_elem: markers } = state.mesh;
-  if (![tris, lines, markers].some((a) => a.includes(best))) tell($("find-element"), "Inside the model", true);
+  select(hit);
+  flyTo(hit);
+}
+
+/** A number, alone or after what it is an ID of: "12", "#12", "grid 12", "G12", "CQUAD4 #12", or "G12:T3" as in warnings. */
+const ID = /^\s*(?:([a-z]\w*)[\s#]+|(grid|g|element|e))?#?(\d+)(?::[TR]\d)?\s*$/i;
+
+/** Grids and elements with the ID typed, as `{ name, hit }`; null if it is not an ID. */
+function matches(typed) {
+  const found = ID.exec(typed);
+  if (!found) return null;
+  const { mesh } = state;
+  const kind = (found[1] ?? found[2] ?? "").toUpperCase(), id = Number(found[3]);
+  const out = [];
+  const grid = mesh.gridIndex.get(id);
+  if (grid !== undefined && ["", "G", "GRID"].includes(kind)) out.push({ name: `Grid #${id}`, hit: { grid } });
+  const element = mesh.elem_ids.indexOf(id);
+  const type = element < 0 ? null : mesh.types[mesh.elem_type[element]];
+  if (type && ["", "E", "ELEMENT", type].includes(kind)) out.push({ name: `${type} #${id}`, hit: { element } });
+  return out;
 }
 
 /** Moves the camera to `{ element }`, and around it if others are in the way, or to `{ grid }`. */
@@ -971,27 +993,10 @@ function captureCycle() {
 
 $("subcase").onchange = (e) => { state.subcase = Number(e.target.value); showModes(); refresh(); };
 $("mode").onchange = (e) => setMode(Number(e.target.value));
-for (const id of ["overview", "checks"]) {
-  $(`show-${id}`).onclick = () => openPanel($(id).hidden ? id : null);
-  $(`close-${id}`).onclick = () => { openPanel(null); $(`show-${id}`).focus(); };
-}
 $("previous-mode").onclick = () => setMode(state.mode - 1);
 $("next-mode").onclick = () => setMode(state.mode + 1);
-{
-  // On a Mac, Ctrl with an arrow switches desktops.
-  const mac = /^(Mac|iP)/.test(navigator.platform);
-  const keys = { ArrowLeft: $("previous-mode"), ArrowRight: $("next-mode") };
-  $("previous-mode").title += mac ? " (⌘←)" : " (Ctrl+←)";
-  $("next-mode").title += mac ? " (⌘→)" : " (Ctrl+→)";
-  // Before anything else sees the key: sliders use the arrows, and browsers go back or forward.
-  window.addEventListener("keydown", (e) => {
-    const [wanted, other] = mac ? [e.metaKey, e.ctrlKey] : [e.ctrlKey, e.metaKey];
-    if (!keys[e.key] || !wanted || other || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    e.stopPropagation();
-    keys[e.key].click(); // does nothing at the first or last mode, where the button is disabled
-  }, true);
-}
+$("show-checks").onclick = () => togglePanel("checks");
+for (const id of ["overview", "checks"]) $(`close-${id}`).onclick = () => { openPanel(null); $("open-palette").focus(); };
 $("color").onchange = () => {
   if ($("color").value === "energy" && !state.energy && state.shape) refresh();
   else applyColor();
@@ -1021,6 +1026,56 @@ view.canvas.addEventListener("pointerup", (e) => {
   if (!down || !state.mesh || Math.hypot(e.offsetX - down[0], e.offsetY - down[1]) > 4) return;
   select(view.pick(e.offsetX, e.offsetY));
 });
+
+// ---- commands ------------------------------------------------------------------------------
+
+const hasMesh = () => state.mesh !== null, hasShape = () => state.shape !== null;
+const lookFrom = (direction) => { flight = null; view.view(direction); relabel(); };
+
+/** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
+const COMMANDS = [
+  { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: hasMesh, run: () => togglePanel("overview") },
+  { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: hasMesh, run: () => togglePanel("checks") },
+  { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && !isRigid(), run: findHighestEnergy },
+  { title: "Next mode", keys: "Mod+ArrowRight", available: () => state.info !== null && state.mode < current().frequencies.length - 1, run: () => setMode(state.mode + 1) },
+  { title: "Previous mode", keys: "Mod+ArrowLeft", available: () => state.info !== null && state.mode > 0, run: () => setMode(state.mode - 1) },
+  { title: "Copy image", words: "screenshot picture clipboard png", available: hasMesh, run: copyImage },
+  { title: "Save GIF", words: "animation export download", available: () => hasShape() && !$("save-gif").disabled, run: saveGif },
+  { title: "Fit the model in the window", words: "view zoom reset", available: hasMesh, run: () => { flight = null; view.fit(); relabel(); } },
+  { title: "Isometric view", available: hasMesh, run: () => lookFrom([1, -1, 1]) },
+  ...AXES.flatMap(([name, axis]) => [1, -1].map((sign) => (
+    { title: `View from ${sign > 0 ? "+" : "−"}${name}`, words: `${sign > 0 ? "+" : "-"}${name}`, available: hasMesh, run: () => lookFrom(axis.map((v) => v * sign)) }))),
+];
+
+/** Colors by strain energy first, which computes it if needed. */
+async function findHighestEnergy() {
+  const { subcase, mode } = state;
+  $("color").value = "energy";
+  if (state.energy) applyColor();
+  else await refresh();
+  if (subcase === state.subcase && mode === state.mode) findElement();
+}
+
+/** Grids, elements and modes with the number typed, as commands. */
+function searchNumber(typed) {
+  if (!state.mesh) return [];
+  const found = (matches(typed) ?? []).map(({ name, hit }) => ({ title: name, detail: "Select and zoom in", run: () => goTo(hit) }));
+  const mode = Number(/^\s*(?:mode\s*)?#?(\d+)\s*$/i.exec(typed)?.[1]) - 1;
+  const { frequencies, rigid } = current();
+  if (mode in frequencies) found.push({ title: `Mode ${mode + 1}`, detail: rigid[mode] ? "Rigid body" : `${short(frequencies[mode])} Hz`, run: () => setMode(mode) });
+  return found;
+}
+
+{
+  const keys = "Mod+K";
+  $("open-palette").onclick = createPalette($("palette"), COMMANDS, searchNumber, keys);
+  $("open-palette").querySelector("kbd").textContent = describeKeys(keys);
+  // The buttons that do the same as a command with a shortcut mention it.
+  for (const [id, title] of [["previous-mode", "Previous mode"], ["next-mode", "Next mode"], ["copy-image", "Copy image"], ["save-gif", "Save GIF"]]) {
+    const command = COMMANDS.find((c) => c.title === title);
+    if (command.keys) $(id).title += ` (${describeKeys(command.keys)})`;
+  }
+}
 
 new ResizeObserver(resize).observe($("view"));
 resize();

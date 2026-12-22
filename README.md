@@ -494,6 +494,7 @@ viewer.close()
 `show` takes one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
 
 - **Mode**: pick it from the list, or step with the arrow buttons or Ctrl+Left / Ctrl+Right (Cmd on a Mac).
+- **Commands**: press Cmd+K (Ctrl+K on Windows and Linux) for a list of commands, and type to filter it. Type an ID to select that grid or element and zoom in on it (`12`, `grid 12`, `CQUAD4 12`), or `mode 7` to go to a mode. The mode overview and model checks open from here.
 - **Mode overview**: all modes in one table, with their frequency and effective mass as a percentage of the model's, per mode or as a running total. Rotations are about the `GRDPNT` reference point. Click a row to show that mode.
 - **Model checks**: solver warnings, total mass, center of gravity, inertia matrix and the directions `AUTOSPC` fixed, grouped and marked on the model. A grid without stiffness in a translation is listed as loose, as it often lacks a connection.
 - **Shape**: undeformed, deformed or animated; the amplitude is the peak displacement as a percentage of the model's bounding-box diagonal.

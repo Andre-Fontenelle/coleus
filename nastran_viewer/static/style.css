@@ -77,16 +77,15 @@ input { accent-color: var(--accent); }
 #labels { pointer-events: none; }
 #gizmo { position: absolute; top: 10px; right: 10px; width: 110px; height: 130px; }
 #gizmo svg { position: absolute; inset: 0; width: 110px; height: 110px; pointer-events: none; }
-#gizmo button { position: absolute; width: 22px; height: 22px; margin: -11px; padding: 0; border-radius: 50%; font-size: 10px; font-weight: 700; color: #0b0f14; border-color: transparent; }
-#gizmo button.iso { left: 55px; top: 120px; width: 40px; margin: -10px -20px; height: 20px; border-radius: 5px; color: var(--text); font-weight: 400; }
-#legend, #info, #toolbar, #busy, #error { position: absolute; background: #1b2129ee; border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; }
+#gizmo > button { position: absolute; width: 22px; height: 22px; margin: -11px; padding: 0; border-radius: 50%; font-size: 10px; font-weight: 700; color: #0b0f14; border-color: transparent; }
+#gizmo div { position: absolute; top: 110px; left: 0; right: 0; display: flex; justify-content: center; gap: 6px; }
+#gizmo div button { padding: 0; width: 40px; height: 20px; font-size: 10px; }
+#legend, #info, #busy, #error { position: absolute; background: #1b2129ee; border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; }
 #legend { left: 12px; bottom: 12px; width: 250px; }
 #legend canvas { display: block; width: 100%; height: 12px; margin: 6px 0 3px; border-radius: 2px; }
 #legend .ticks { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
 #legend .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 #legend p { margin: 3px 0 0; color: var(--muted); }
-#toolbar { right: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 5px 10px; color: var(--muted); }
-#toolbar .segmented { margin: 0; }
 #actions { position: absolute; top: 12px; left: 12px; display: flex; gap: 6px; }
 .action { display: flex; align-items: center; gap: 6px; }
 .action svg { width: 16px; height: 16px; }
@@ -98,7 +97,7 @@ input { accent-color: var(--accent); }
 #busy::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 8px; vertical-align: -1px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 #error { top: 52px; left: 12px; right: 140px; border-color: #d6604d; }
-#info { top: 150px; right: 12px; width: 290px; max-height: calc(100% - 215px); overflow-y: auto; }
+#info { top: 150px; right: 12px; width: 290px; max-height: calc(100% - 162px); overflow-y: auto; }
 #info header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
 #info strong { font-size: 14px; }
 #info h2 { margin: 10px 0 2px; }

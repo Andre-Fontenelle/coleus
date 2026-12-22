@@ -445,8 +445,8 @@ export class SceneView {
     if (this.hasTransparent) this.renderer.render(this.transparent, this.camera);
   }
 
-  /** What is drawn at CSS pixel `(x, y)`: `{grid}`, `{element}` or null. `want` is "auto", "grid" or "element". */
-  pick(x, y, want = "auto") {
+  /** What is drawn at CSS pixel `(x, y)`: `{grid}` if there is one, else `{element}` or null. */
+  pick(x, y) {
     const ratio = this.uniforms.uPixelRatio.value;
     const radius = Math.round(6 * ratio);
     const size = 2 * radius + 1;
@@ -462,10 +462,10 @@ export class SceneView {
     this.renderer.setRenderTarget(this.pickTarget);
     this.renderer.clear();
     this.renderer.render(this.pickElements, this.camera);
-    const element = want === "grid" ? null : this.nearestId(size, KIND.ELEMENT);
+    const element = this.nearestId(size, KIND.ELEMENT);
     // Drawn over the elements' depth, so hidden grids cannot be picked.
     this.renderer.render(this.pickGrids, this.camera);
-    const grid = want === "element" ? null : this.nearestId(size, KIND.GRID);
+    const grid = this.nearestId(size, KIND.GRID);
     this.renderer.setRenderTarget(null);
     this.camera.clearViewOffset();
     this.camera.updateProjectionMatrix();

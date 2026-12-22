@@ -495,7 +495,7 @@ viewer.close()
 - **Shape**: undeformed, deformed or animated; the amplitude is the peak displacement as a percentage of the model's bounding-box diagonal.
 - **Color**: by group, by displacement X/Y/Z (basic system) or magnitude, or by strain energy as a percentage of the mode's total. While animated, displacement and strain energy colors follow the motion on a scale fixed at its peak.
 - **Groups**: color, opacity and visibility per element type or per property ID. Click a group to hide or show it, drag across it to set its opacity, and click its color to change it.
-- **Click** a grid for its coordinates in CP and basic, or an element for its grids, property and material values. In "Auto" the grid under the pointer wins over the element; switch to "Elements" on dense meshes.
+- **Click** a grid for its coordinates in CP and basic, or an element for its grids, property and material values. A grid under the pointer wins over the element; zoom in to click elements of a dense mesh.
 - **Copy image** puts a picture of the model, its labels and the legend on the clipboard, with a transparent background. **Save GIF** downloads one cycle of the motion, also with a transparent background.
 
 Beams are drawn from grid to grid without their offsets, and solids by their corner nodes. Masses, grounded springs and zero-length elements are markers. Springs that only connect scalar points have no position and are not drawn.

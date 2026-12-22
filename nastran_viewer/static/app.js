@@ -521,10 +521,10 @@ const gizmo = [];
       gizmo.push({ direction: new THREE.Vector3(...direction), button, line: sign > 0 ? line : null });
     }
   }
-  $("gizmo").append(el("button", {
-    type: "button", className: "iso", textContent: "Iso", title: "Isometric view",
-    onclick: () => { view.view([1, -1, 1]); relabel(); },
-  }));
+  const button = (textContent, title, onclick) => el("button", { type: "button", textContent, title, onclick });
+  $("gizmo").append(el("div", {},
+    button("Iso", "Isometric view", () => { view.view([1, -1, 1]); relabel(); }),
+    button("Fit", "Fit the model in the window", () => { if (state.mesh) { view.fit(); relabel(); } })));
 }
 
 function drawGizmo() {
@@ -680,7 +680,6 @@ $("edges").onchange = (e) => { view.uniforms.uEdges.value = e.target.checked; re
 $("grids").onchange = (e) => { view.uniforms.uShowGrids.value = e.target.checked; redraw(); };
 $("grid-labels").onchange = $("element-labels").onchange = relabel;
 $("toggle-all").onclick = () => { if (state.mesh) toggleAll(); };
-$("fit").onclick = () => { view.fit(); relabel(); };
 $("copy-image").onclick = () => { if (state.mesh) copyImage(); };
 $("save-gif").onclick = () => { if (state.shape) saveGif(); };
 for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups]]) {
@@ -693,7 +692,7 @@ view.canvas.addEventListener("pointerdown", (e) => { down = e.button === 0 ? [e.
 view.canvas.addEventListener("pointerup", (e) => {
   // A drag moves the camera; only a click selects.
   if (!down || !state.mesh || Math.hypot(e.offsetX - down[0], e.offsetY - down[1]) > 4) return;
-  select(view.pick(e.offsetX, e.offsetY, checked("pick")));
+  select(view.pick(e.offsetX, e.offsetY));
 });
 
 new ResizeObserver(resize).observe($("view"));

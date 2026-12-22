@@ -370,3 +370,67 @@ fn audit2_c10_offset_mass_leaves_no_round_off() {
         }
     }
 }
+
+/// Free beam held by a SUPORT card; steel in the given units.
+fn suport_beam(n: usize, len: f64, props: &str, extra: &str) -> String {
+    deck("METHOD = 1\n", &format!("EIGRL,1,,,8\nPARAM,COUPMASS,1\n{props}{}{extra}", bar_line(n, len)))
+}
+
+const BEAM_M: &str = "MAT1,1,2.+11,,.3,7800.\nPBAR,1,1,1.-3,1.-7,2.-7,1.-7\n";
+const BEAM_MM: &str = "MAT1,1,210000.,,.3,7.85-9\nPBAR,1,1,200.,6666.6667,1666.6667,8333.3333\n";
+
+/// AUDIT 2 FINDING C-5 (High): SUPORT stopped the run on valid models with fine meshes.
+///
+/// - Location: `nastran-sol103/src/rbmg.rs:248, 279` (dense: 209).
+/// - Defect: K_ll was called singular at a reciprocal condition number of 1e-11. For a beam
+///   that number falls as n^-4, so it measured mesh density, not support.
+/// - Consequence: 400 elements gave a fatal error blaming a correct SUPORT card.
+/// - Expected: one fully supported grid restrains a connected free body, so the run passes
+///   and returns the free-free beam modes `4.7300^2 / 2 pi sqrt(EI / rho A L^4)`. A SUPORT that
+///   leaves rigid-body motions free must still stop.
+#[test]
+fn audit2_c05_suport_accepts_fine_meshes_and_still_finds_singular_ones() {
+    let hz = |i: f64| 4.730_040_74f64.powi(2) / TAU * (2.0e11 * i / (7800.0 * 1e-3 * 1e4)).sqrt();
+    for n in [400, 1000] {
+        let r = solve(&suport_beam(n, 10.0, BEAM_M, "SUPORT,1,123456\n"), DEFAULT);
+        assert!(r.rbmg.passed, "{n} elements: {}", r.rbmg.status_msg);
+        if n == 400 {
+            assert_close(r.frequencies_hz[6], hz(1.0e-7), 1e-4, "mode 7");
+            assert_close(r.frequencies_hz[7], hz(2.0e-7), 1e-4, "mode 8");
+        }
+    }
+    for (n, len, props) in [(20, 10.0, BEAM_M), (83, 10.0, BEAM_M), (400, 10.0, BEAM_M), (1000, 10.0, BEAM_M), (300, 1000.0, BEAM_MM)] {
+        for comps in ["123", "12345", "23456", "12356"] {
+            for path in [DEFAULT, SPARSE] {
+                match try_solve(&suport_beam(n, len, props, &format!("SUPORT,1,{comps}\n")), path) {
+                    Err(e) => assert!(e.to_string().contains("K_ll is singular"), "{n} elements, SUPORT {comps}: {e}"),
+                    Ok(_) => panic!("{n} elements: SUPORT {comps} leaves a free motion but was accepted"),
+                }
+            }
+        }
+    }
+}
+
+/// AUDIT 2 FINDING C-6 (High): the SUPORT check reported FAIL for a valid free beam.
+///
+/// - Location: `nastran-sol103/src/rbmg.rs:329-337`.
+/// - Defect: `max |X| / max K_rr` was compared with a fixed 1e-10. It mixes forces and
+///   moments, so in mm the round-off in the moments is multiplied by the lever arm squared.
+/// - Consequence: a correct model was called "over-constrained or grounded" from 100 elements
+///   in mm, while the same beam in metres passed.
+/// - Expected: PASS, because an unsupported beam has six stress-free motions, whatever the
+///   units. A spring to ground of 1e-3 N/mm is real and must still FAIL.
+#[test]
+fn audit2_c06_suport_check_does_not_mistake_round_off_for_grounding() {
+    let si = "MAT1,1,2.1+11,,.3,7850.\nPBAR,1,1,2.-4,6.6666667-9,1.6666667-9,8.3333333-9\n";
+    for n in [40, 100, 300, 600] {
+        for (len, props) in [(1000.0, BEAM_MM), (1.0, si)] {
+            let r = solve(&suport_beam(n, len, props, "SUPORT,1,123456\n"), DEFAULT);
+            assert!(r.rbmg.passed, "{n} elements, length {len}: {}", r.rbmg.status_msg);
+        }
+    }
+    for n in [20, 100, 300] {
+        let r = solve(&suport_beam(n, 1000.0, BEAM_MM, "SUPORT,1,123456\nCELAS2,9999,1.-3,15,2\n"), DEFAULT);
+        assert!(!r.rbmg.passed, "{n} elements: grounded beam reported as {}", r.rbmg.status_msg);
+    }
+}

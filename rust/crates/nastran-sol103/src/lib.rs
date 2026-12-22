@@ -677,6 +677,13 @@ fn solve_steps5_to_12(
         )?
     };
 
+    if read_out.sturm_status != SturmStatus::Verified {
+        warnings.push(format!(
+            "USER WARNING (READ): the list of modes is not certified complete: modes may be missing. Compare with a run that uses a narrower V1-V2 range. {}",
+            read_out.sturm_detail
+        ));
+    }
+
     prog.checkpoint(token, 9, "MODERS", format!("{} modes", read_out.eigenvalues.len()), 0.90)?;
 
     // =========================================================================

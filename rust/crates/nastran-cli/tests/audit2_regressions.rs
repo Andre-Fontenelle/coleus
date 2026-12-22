@@ -434,3 +434,36 @@ fn audit2_c06_suport_check_does_not_mistake_round_off_for_grounding() {
         assert!(!r.rbmg.passed, "{n} elements: grounded beam reported as {}", r.rbmg.status_msg);
     }
 }
+
+/// AUDIT 2 FINDING C-4 (High): the sparse eigensolver returned lists with modes missing.
+///
+/// - Location: `nastran-linalg/src/multi_shift.rs:976, 1250, 1569-1745`.
+/// - Defect: the search around each shift used a small space and stopped when it stalled. The
+///   repair step used even smaller searches and gave up after 8 restarts.
+/// - Consequence: V2 = 5000 Hz returned 118 of 188 modes, with the first gap at mode 24.
+///   ND = 100 and 120 filled the gaps with higher modes, so the count looked right. The
+///   earlier fix for audit 1 finding 11 was incomplete for the same reason.
+/// - Expected: the dense path on the same matrices, whose count agrees with the independent
+///   Sturm count, and a VERIFIED status.
+#[test]
+fn audit2_c04_sparse_solver_returns_every_mode() {
+    let props = "MAT1,1,2.1+11,,.3,7850.\nPSHELL,1,1,.01,1,,1\n";
+    let free = shell_mesh("CQUAD4", 20, 20, 1.0, 1.0, "", |_, _| "126");
+    let clamped = shell_mesh("CQUAD4", 12, 12, 1.0, 1.0, "", |_, j| if j == 0 { "123456" } else { "" });
+    let mixed = shell_mesh("CQUAD4", 12, 12, 1.0, 1.0, "", |i, _| match i { 0 => "123456", 12 => "3", _ => "" });
+    for (what, eigrl, mesh) in [
+        ("free plate, V2 = 5000", "EIGRL,1,,5000.\n", &free),
+        ("free plate, ND = 100", "EIGRL,1,,,100\n", &free),
+        ("clamped plate, ND = 120", "EIGRL,1,,,120\n", &clamped),
+        ("clamped plate, ND = 150", "EIGRL,1,,,150\n", &clamped),
+        ("mixed supports, ND = 120", "EIGRL,1,,,120\n", &mixed),
+    ] {
+        let d = deck("METHOD = 1\n", &format!("{eigrl}{props}{mesh}"));
+        let (sparse, dense) = (solve(&d, DEFAULT), solve(&d, DENSE));
+        let (a, b) = (&sparse.frequencies_hz, &dense.frequencies_hz);
+        let gap = a.iter().zip(b).position(|(x, y)| (x - y).abs() > 1e-5 * y.abs() + 1e-2);
+        assert!(gap.is_none(), "{what}: mode {} is {}, expected {}", gap.unwrap() + 1, a[gap.unwrap()], b[gap.unwrap()]);
+        assert_eq!(a.len(), b.len(), "{what}: mode count");
+        assert_eq!(sparse.sturm_status, SturmStatus::Verified, "{what}: {}", sparse.sturm_detail);
+    }
+}

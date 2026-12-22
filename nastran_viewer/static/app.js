@@ -122,7 +122,7 @@ function makeGroups(kind) {
       byKey.set(key, groups.length);
       const [card, pid] = useProp ? m.properties[prop] : [];
       groups.push({
-        name: useProp ? `${card} ${pid}` : m.types[m.elem_type[e]] + (kind === "property" ? " (no property)" : ""),
+        name: useProp ? `${card} #${pid}` : m.types[m.elem_type[e]] + (kind === "property" ? " (no property)" : ""),
         order: useProp ? prop : 1e9 + m.elem_type[e], count: 0, opacity: 1, visible: true,
       });
     }
@@ -326,11 +326,21 @@ function energyRow(e) {
 /** Which rows of a card are moduli or stiffnesses. K1 and K2 of beams are shear factors, not these. */
 const SCIENTIFIC = [[/^MAT/, /^[EG]/], [/^(CELAS|PELAS|PBUSH)/, /^K/]];
 
+/** "MAT8 3" as "MAT8 #3": many card names end in a digit, so this sets the ID apart. */
+const withHash = (title) => title.replace(/ (\d+)$/, " #$1");
+
 /** Heading and rows of an element, property or material card named `title`. */
-function card(title, rows, heading = title) {
+function card(title, rows, heading = withHash(title)) {
   const names = SCIENTIFIC.find(([cards]) => cards.test(title))?.[1];
   const format = ([name, v]) => [name, names?.test(name) && typeof v === "number" ? scientific(v) : v];
   return [el("h2", { textContent: heading }), list(rows.map(format))];
+}
+
+/** Names the material of each ply like the heading of its card: "MID 3, …" as "MAT8 #3, …". */
+function namePlies(rows, materials) {
+  const titles = new Map(materials.map(({ title }) => [title.split(" ")[1], withHash(title)]));
+  return rows.map(([name, v]) => [name, name.startsWith("Ply ")
+    ? v.replace(/^MID (\d+)/, (text, mid) => titles.get(mid) ?? text) : v]);
 }
 
 function showInfo() {
@@ -347,7 +357,7 @@ function showInfo() {
     const cp = m.grid_cp[g];
     const at = (a) => [0, 1, 2].map((k) => a[3 * g + k]);
     box.replaceChildren(
-      head(`Grid ${m.grid_ids[g]}`),
+      head(`Grid #${m.grid_ids[g]}`),
       el("h2", { textContent: cp === 0 ? "CP 0 (basic)" : `CP ${cp} (${kind})` }),
       list(at(m.grid_xyz_cp).map((v, k) => [names[k], v])),
       el("h2", { textContent: "Basic" }), list(at(m.grid_xyz_basic).map((v, k) => ["XYZ"[k], v])),
@@ -359,10 +369,11 @@ function showInfo() {
   const grids = Array.from(m.conn_ids.subarray(m.conn_offset[e], m.conn_offset[e + 1])).join(", ");
   const cards = d ? [
     ...(d.values.length ? card(d.type, d.values, "Element") : []),
-    ...[d.property, ...d.materials].filter(Boolean).flatMap((c) => card(c.title, c.values)),
+    ...(d.property ? card(d.property.title, namePlies(d.property.values, d.materials)) : []),
+    ...d.materials.flatMap((c) => card(c.title, c.values)),
   ] : [];
   box.replaceChildren(
-    head(`${m.types[m.elem_type[e]]} ${m.elem_ids[e]}`),
+    head(`${m.types[m.elem_type[e]]} #${m.elem_ids[e]}`),
     list([
       ["Grids", grids], ["Property ID", prop === NONE ? "none" : String(m.properties[prop][1])],
       [`Strain energy, mode ${state.mode + 1}`, energyRow(e)],

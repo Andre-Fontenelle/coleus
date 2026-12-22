@@ -467,3 +467,44 @@ fn audit2_c04_sparse_solver_returns_every_mode() {
         assert_eq!(sparse.sturm_status, SturmStatus::Verified, "{what}: {}", sparse.sturm_detail);
     }
 }
+
+/// AUDIT 2 FINDING C-17b (Medium): modes destroyed by round-off looked fully checked.
+///
+/// - Location: `nastran-linalg/src/multi_shift.rs:480-487`; `nastran-sol103/src/ofp.rs:47`.
+/// - Defect: the f06 printed only a residual relative to the norm of K, near 1e-18, while a
+///   floor and a waiver hid the mode-relative residual.
+/// - Consequence: a clamped beam with one 0.01 mm bar, 1000 times stiffer, reported a wrong
+///   first mode as VERIFIED (0.000 Hz in the audit, 36.16 Hz with this mesh). The exact finite element value is 12.63 Hz, from a
+///   50-digit solution made for the audit. Double precision cannot represent this model
+///   (C-17a), so the fix is to say so.
+/// - Expected: a warning in the result and the f06, and none for a uniform 1000-element beam,
+///   whose modes match theory to 1e-5.
+#[test]
+fn audit2_c17_round_off_loss_is_reported() {
+    let line = |xs: &[f64], stiff: usize| {
+        let mut s = String::from(
+            "MAT1,1,2.+11,,.3,7850.\nPBAR,1,1,1.-4,1.-8,2.-9,1.-9\nPBAR,2,1,1.-4,1.-5,2.-6,1.-6\nEIGRL,1,,,2\n",
+        );
+        for (i, x) in xs.iter().enumerate() {
+            s += &format!("GRID,{},,{x:?},0.,0.,,{}\n", i + 1, if i == 0 { "123456" } else { "" });
+        }
+        for i in 1..xs.len() {
+            s += &format!("CBAR,{i},{},{i},{},0.,1.,0.\n", if i == stiff { 2 } else { 1 }, i + 1);
+        }
+        deck("METHOD = 1\n", &s)
+    };
+    let mut xs: Vec<f64> = (0..=40).map(|i| i as f64 / 40.0).collect();
+    xs.insert(21, xs[20] + 1e-5);
+    let has = |s: &str| s.to_lowercase().contains("round-off");
+    for path in [DEFAULT, SPARSE] {
+        let r = solve(&line(&xs, 21), path);
+        assert!(r.warnings.iter().any(|w| has(w)), "modes {:?}, residuals {:?}, no round-off warning: {:?}", r.frequencies_hz, r.residuals, r.warnings);
+    }
+    let (_, err, f06) = cli("c17", &line(&xs, 21));
+    assert!(has(&err) && has(&f06), "stderr: {err}");
+
+    let fine: Vec<f64> = (0..=1000).map(|i| i as f64 / 1000.0).collect();
+    let r = solve(&line(&fine, 0), DEFAULT);
+    assert_close(r.frequencies_hz[0], 1.875_104_07f64.powi(2) / TAU * (2.0e11f64 * 2e-9 / 7850.0 / 1e-4).sqrt(), 1e-4, "uniform beam");
+    assert!(!r.warnings.iter().any(|w| has(w)), "{:?}", r.warnings);
+}

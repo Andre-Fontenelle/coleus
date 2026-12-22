@@ -567,6 +567,33 @@ fn run_sol103_inner(
     )
 }
 
+/// Warn about elastic modes whose strain energy is lost in the round-off of `K`.
+///
+/// Each stiffness entry carries a relative error of about `eps`, so `phi^T K phi` is uncertain by
+/// about `eps * sum(K_ii phi_i^2)`. When very stiff and very flexible parts meet, that sum is many
+/// decades above the strain energy itself. The residual norm does not show it, because the solver
+/// has solved the rounded matrix correctly.
+fn round_off_warning(k_diag: &[f64], phi: &Mat<f64>, k_hh: &Mat<f64>, is_rigid_body: &[bool]) -> Option<String> {
+    /// Relative uncertainty of the eigenvalue; the frequency has half of it. A uniform beam of
+    /// 1000 elements reaches 4e-4, one of 3000 elements 3e-2.
+    const LIMIT: f64 = 0.05;
+    let bad: Vec<String> = (0..phi.ncols())
+        .filter(|&m| !is_rigid_body[m])
+        .filter_map(|m| {
+            let sum: f64 = k_diag.iter().enumerate().map(|(i, k)| k.abs() * phi[(i, m)] * phi[(i, m)]).sum();
+            let err = f64::EPSILON * sum / k_hh[(m, m)].abs().max(1e-300);
+            (err > LIMIT).then(|| (m + 1).to_string())
+        })
+        .collect();
+    if bad.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "USER WARNING (READ): round-off in the stiffness matrix is comparable to the strain energy of mode(s) {}. Unless these are zero-energy mechanisms, their frequencies may have no correct digits, whatever the Sturm status and residuals say. Look for very short or very stiff elements next to flexible ones, and replace them with rigid elements.",
+        bad.join(", ")
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_steps5_to_12(
     model: &Model,
@@ -773,6 +800,7 @@ fn solve_steps5_to_12(
     }
     let m_hh = symmetrize_dense((phi_a_norm.transpose() * &m_phi_a).as_ref());
     let k_hh = symmetrize_dense((phi_a_norm.transpose() * &k_phi_a).as_ref());
+    warnings.extend(round_off_warning(&smp.k_aa.diagonal(), &phi_a_norm, &k_hh, &read_out.is_rigid_body));
     drop(m_phi_a);
     drop(k_phi_a);
 

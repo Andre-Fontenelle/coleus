@@ -18,6 +18,12 @@
 //!    implementation plan writes the same transform with `z0` measured from mid-surface to
 //!    reference plane, i.e. opposite sign).
 //!
+//! # Membrane
+//! `CQUAD4` adds four incompatible modes (Taylor-Beresford-Wilson QM6) to the bilinear
+//! membrane field and condenses them at element level. Without them, a mesh one element deep is
+//! many times too stiff in in-plane bending. `CTRIA3` is a constant-strain triangle and stays
+//! too stiff in that case.
+//!
 //! # Mass policy
 //! Lumped (`COUPMASS <= 0`): translational mass `(rho t + NSM) * int N_i dA` per grid, no
 //! rotary inertia, offsets ignored. Consistent (`COUPMASS > 0`): `int N_i N_j` with the
@@ -43,7 +49,7 @@ use nastran_core::{
 
 use crate::line::ElemMatrices;
 use crate::util::{
-    DMat, M3, NodeBlock, build_transform, cross3, dot3, grid_info, norm3, q_iso, scale3, sub3,
+    DMat, M3, NodeBlock, build_transform, cross3, dot3, grid_info, lu_solve, norm3, q_iso, scale3, sub3,
     triangle_rule,
 };
 
@@ -639,6 +645,23 @@ fn q4_rows(xy: &[[f64; 2]], xi: f64, eta: f64) -> (PointB, DMat, f64) {
     (pb, bs, det)
 }
 
+/// Rows `(6 x 4)` of the incompatible membrane modes `u, v ~ {1 - xi^2, 1 - eta^2}`. As in
+/// Taylor-Beresford-Wilson QM6, derivatives use the Jacobian at the center, scaled by
+/// `det0 / det`, so they integrate to zero and the patch test holds on any shape. They vanish
+/// at the center, where stresses are recovered.
+fn q4_incompatible_rows(j0inv: &[[f64; 2]; 2], ratio: f64, xi: f64, eta: f64) -> DMat {
+    let mut g = DMat::zeros(6, 4);
+    for (m, dp) in [[-2.0 * xi, 0.0], [0.0, -2.0 * eta]].iter().enumerate() {
+        let dx = ratio * (j0inv[0][0] * dp[0] + j0inv[0][1] * dp[1]);
+        let dy = ratio * (j0inv[1][0] * dp[0] + j0inv[1][1] * dp[1]);
+        g.set(0, 2 * m, dx);
+        g.set(1, 2 * m + 1, dy);
+        g.set(2, 2 * m, dy);
+        g.set(2, 2 * m + 1, dx);
+    }
+    g
+}
+
 struct ShellLocal {
     sg: ShellGeom,
     sec: ShellSection,
@@ -668,6 +691,12 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
     let h2 = [0, 1].map(|d| 4.0 * (j0[0][d] * j0[0][d] + j0[1][d] * j0[1][d]));
     let ds = shear_matrix(&sec, h2, None);
     let gam = drilling_gamma(&sec, model.params.k6rot);
+    // Incompatible membrane modes (QM6): `eps += G a`, with `a` condensed below. They need a
+    // membrane stiffness to act on.
+    let qm6 = sec.a[0][0] > 0.0 && sec.a[2][2] > 0.0;
+    let (j0inv, det0) = inv2(&j0);
+    let mut kaa = DMat::zeros(4, 4);
+    let mut kau = DMat::zeros(4, 24);
     let mut k = DMat::zeros(24, 24);
     let mut m = DMat::zeros(24, 24);
     let mut lump = [0.0f64; 4];
@@ -682,6 +711,13 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
             bmb.data[72..].copy_from_slice(&pb.bb.data);
             k.add_btdb(&bmb, &c6, dv);
             k.add_btdb(&bs, &ds, dv);
+            if qm6 {
+                let g = q4_incompatible_rows(&j0inv, det0 / det, xi, eta);
+                let gtc = g.transpose().matmul(&c6);
+                let (aa, au) = (gtc.matmul(&g), gtc.matmul(&bmb));
+                kaa.data.iter_mut().zip(&aa.data).for_each(|(x, y)| *x += dv * y);
+                kau.data.iter_mut().zip(&au.data).for_each(|(x, y)| *x += dv * y);
+            }
             if gam > 0.0 {
                 for i in 0..24 {
                     if pb.drill[i] == 0.0 {
@@ -708,6 +744,13 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
                 m.set(6 * i + d, 6 * i + d, sec.mu0 * lump[i]);
             }
         }
+    }
+    if qm6 {
+        let a = lu_solve(&kaa, &kau).ok_or_else(|| {
+            NastranError::fatal_2101("EMG", format!("CQUAD4 {}: singular incompatible-mode block.", el.eid))
+        })?;
+        let red = kau.transpose().matmul(&a);
+        k.data.iter_mut().zip(&red.data).for_each(|(x, y)| *x -= y);
     }
     k.symmetrize();
     Ok(ShellLocal { sg, sec, k, m })

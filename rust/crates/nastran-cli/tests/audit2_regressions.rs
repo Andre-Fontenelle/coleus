@@ -240,3 +240,26 @@ fn audit2_c18_rigid_shear_does_not_amplify_round_off() {
         assert_close(r.frequencies_hz[0], exact, 0.005, &format!("{nx} elements"));
     }
 }
+
+/// AUDIT 2 FINDING C-8 (High): CQUAD4 was far too stiff in in-plane bending.
+///
+/// - Location: `nastran-elements/src/shell.rs:629` onward (`quad_local`, membrane part).
+/// - Defect: a plain bilinear membrane, whose parasitic shear multiplies the bending stiffness
+///   of a slender element by `(1 + a^2 (1 - nu) / 2) / (1 - nu^2)`, `a` = aspect ratio.
+/// - Consequence: a web or flange one element deep reached 0.093 of the correct displacement,
+///   i.e. 3.3 times the frequency, although the plan asks for elements free of locking.
+/// - Expected: Timoshenko tip displacement `L^3 / 3EI + L / kGA` under a 1 kg tip mass
+///   (MacNeal-Harder beam, 6 x 0.2 x 0.1, E = 1e7), giving 0.4843 Hz. Altair publishes 0.992
+///   of theory for its QUAD4 on this beam, so 5 % is a loose tolerance.
+#[test]
+fn audit2_c08_cquad4_in_plane_bending_one_element_deep() {
+    let (e, l, h, t) = (1.0e7f64, 6.0f64, 0.2f64, 0.1f64);
+    let flex = l.powi(3) / (3.0 * e * t * h.powi(3) / 12.0) + l / (5.0 / 6.0 * e / 2.6 * t * h);
+    let exact = (1.0 / flex).sqrt() / TAU;
+    for (nx, tol) in [(6usize, 0.05), (30, 0.02)] {
+        let mesh = shell_mesh("CQUAD4", nx, 1, l, h, "", |i, _| if i == 0 { "123456" } else { "345" });
+        let tip = format!("CONM2,901,{},,.5\nCONM2,902,{},,.5\n", nx + 1, 2 * (nx + 1));
+        let bulk = format!("EIGRL,1,,,1\nMAT1,1,1.+7,,.3,0.\nPSHELL,1,1,.1,1,,1\n{mesh}{tip}");
+        assert_close(solve(&deck("METHOD = 1\n", &bulk), DENSE).frequencies_hz[0], exact, tol, &format!("{nx} x 1 mesh"));
+    }
+}

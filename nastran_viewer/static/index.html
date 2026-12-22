@@ -37,6 +37,21 @@
         <span>Amplitude</span><output id="amplitude-text"></output>
       </label>
     </section>
+    <section id="cut" hidden>
+      <h2 class="with-action">Section cut <button type="button" id="close-cut">Turn off</button></h2>
+      <div class="cut-options">
+        <div class="segmented" role="radiogroup" aria-label="Cut across">
+          <label title="Cut across X"><input type="radio" name="cut-axis" value="0"><span>X</span></label>
+          <label title="Cut across Y"><input type="radio" name="cut-axis" value="1"><span>Y</span></label>
+          <label title="Cut across Z"><input type="radio" name="cut-axis" value="2"><span>Z</span></label>
+        </div>
+        <button type="button" id="flip-cut" title="Show the other side of the cut">Flip</button>
+      </div>
+      <label class="slider-row">
+        <input id="cut-position" type="range" min="0" max="100" step="0.5" value="50" title="Position of the cut in the undeformed model, in the basic system">
+        <span>Position</span><output id="cut-text"></output>
+      </label>
+    </section>
     <section>
       <h2><label for="color">Color by</label></h2>
       <select id="color">

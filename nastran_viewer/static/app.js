@@ -34,6 +34,7 @@ const view = new SceneView($("view"));
 const state = {
   info: null, subcase: 0, mode: 0, mesh: null, meshes: new Map(), shape: null, energy: null,
   groups: null, selection: null, checks: new Map(), marked: new Map(), showCg: true,
+  cut: { on: false, sign: 1 },
 };
 let dirty = true;
 let labelsStale = true;
@@ -84,6 +85,7 @@ const refresh = () => load("Loading…", async (stale) => {
     state.selection = null;
     showGroups();
     showMarks();
+    applyCut();
   }
   state.shape = shape;
   state.energy = null;
@@ -615,6 +617,50 @@ function showInfo() {
   );
 }
 
+// ---- section cut -----------------------------------------------------------------------------
+
+/** Opens the controls with a cut through the middle of the longest side, or turns the cut off. */
+function toggleCut(on = !state.cut.on) {
+  state.cut.on = on;
+  $("cut").hidden = !on;
+  if (on) {
+    if (!document.querySelector('input[name="cut-axis"]:checked')) {
+      const { half } = state.mesh;
+      document.querySelector(`input[name="cut-axis"][value="${half.indexOf(Math.max(...half))}"]`).checked = true;
+    }
+    faceCut();
+  }
+  applyCut();
+  if (on) {
+    $("cut").scrollIntoView({ block: "nearest" });
+    $("cut-position").focus({ preventScroll: true });
+  }
+}
+
+/** Removes the side nearer to the viewer, so that the cut is in sight. */
+function faceCut() {
+  const axis = Number(checked("cut-axis"));
+  state.cut.sign = view.camera.position.getComponent(axis) < view.controls.target.getComponent(axis) ? -1 : 1;
+}
+
+function applyCut() {
+  if (!state.cut.on) view.setCut(null);
+  else {
+    const { half, center, size } = state.mesh;
+    // A flat model has nothing to cut across its plane.
+    for (const input of document.querySelectorAll('input[name="cut-axis"]')) input.disabled = half[input.value] < 1e-6 * size;
+    const axis = Number(checked("cut-axis")), { sign } = state.cut;
+    const percent = Number($("cut-position").value), at = half[axis] * (percent / 50 - 1);
+    $("cut-position").style.setProperty("--fill", `${percent}%`);
+    $("cut-text").textContent = `${"XYZ"[axis]} = ${short(Number((at + center[axis]).toPrecision(12)))}`;
+    // Slightly to the side that stays, as faces exactly in the plane would be drawn in part. At the
+    // end of the range nothing is to be cut.
+    const whole = percent === (sign > 0 ? 100 : 0);
+    view.setCut({ normal: [0, 1, 2].map((k) => (k === axis ? sign : 0)), offset: sign * at + (whole ? 1e-5 : -1e-5) * size });
+  }
+  relabel();
+}
+
 // ---- finding an element ---------------------------------------------------------------------
 
 let flight = null; // camera move in progress: a function of the time, true once it has arrived
@@ -632,10 +678,10 @@ function findElement() {
 /** Solids have no drawn faces where they touch others of their group. */
 function isDrawn(e) {
   const { tri_elem: tris, line_elem: lines, marker_elem: markers } = state.mesh;
-  return [tris, lines, markers].some((a) => a.includes(e));
+  return [tris, lines, markers].some((a) => a.includes(e)) || Boolean(view.cut?.range.has(e));
 }
 
-/** Selects `{ element }` or `{ grid }` and moves the camera to it. Shows its group again if it is hidden. */
+/** Selects `{ element }` or `{ grid }` and moves the camera to it. Shows it again if its group is hidden or it is cut away. */
 function goTo(hit) {
   const { element, grid } = hit;
   const { groups, of } = state.groups[checked("grouping")];
@@ -650,6 +696,8 @@ function goTo(hit) {
     }
     showGroups();
   }
+  const grids = element === undefined ? [grid] : [...conn.subarray(offset[element], offset[element + 1])];
+  if (state.cut.on && view.isCutAway(grids)) toggleCut(false);
   select(hit);
   flyTo(hit);
 }
@@ -722,11 +770,18 @@ const labels = { ctx: $("labels").getContext("2d"), grids: [], elements: [], fac
 const point = new THREE.Vector3();
 const part = new THREE.Vector3();
 
+/** In place of the number of a face: the one where the section plane cuts a solid. */
+const CAP_FACE = 255;
+
 /**
  * Label position of element `e`: the center of its drawn face `face`, or, if it has no faces, the
  * mean of its grid positions. False if it has neither.
  */
 function elementPosition(e, out, face = labels.face[e]) {
+  if (face === CAP_FACE) {
+    if (view.capCenter(e, out)) return true;
+    face = 0; // the plane has moved since
+  }
   const { conn, conn_offset: offset, faces, faceOffset } = state.mesh;
   const [ids, from, to] = faceOffset[e + 1] > faceOffset[e]
     ? [faces, 3 * (faceOffset[e] + face), 3 * (faceOffset[e] + face + 1)] : [conn, offset[e], offset[e + 1]];
@@ -749,7 +804,11 @@ function inWindow(p) {
 function locateElement(e, visible) {
   const { faceOffset } = state.mesh;
   const n = Math.max(1, faceOffset[e + 1] - faceOffset[e]);
-  const first = labels.face[e];
+  if (view.cut?.range.has(e) && elementPosition(e, point, CAP_FACE) && inWindow(point) && visible(e, point)) {
+    labels.face[e] = CAP_FACE;
+    return true;
+  }
+  const first = labels.face[e] === CAP_FACE ? 0 : labels.face[e];
   for (let k = 0; k < n; k++) {
     const face = (first + k) % n;
     if (elementPosition(e, point, face) && inWindow(point) && visible(e, point)) {
@@ -995,6 +1054,10 @@ $("subcase").onchange = (e) => { state.subcase = Number(e.target.value); showMod
 $("mode").onchange = (e) => setMode(Number(e.target.value));
 $("previous-mode").onclick = () => setMode(state.mode - 1);
 $("next-mode").onclick = () => setMode(state.mode + 1);
+$("cut-position").oninput = applyCut;
+$("close-cut").onclick = () => { toggleCut(false); $("open-palette").focus(); };
+$("flip-cut").onclick = () => { state.cut.sign *= -1; applyCut(); };
+for (const input of document.querySelectorAll('input[name="cut-axis"]')) input.onchange = () => { faceCut(); applyCut(); };
 $("show-checks").onclick = () => togglePanel("checks");
 for (const id of ["overview", "checks"]) $(`close-${id}`).onclick = () => { openPanel(null); $("open-palette").focus(); };
 $("color").onchange = () => {
@@ -1039,6 +1102,7 @@ const COMMANDS = [
   { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && !isRigid(), run: findHighestEnergy },
   { title: "Next mode", keys: "Mod+ArrowRight", available: () => state.info !== null && state.mode < current().frequencies.length - 1, run: () => setMode(state.mode + 1) },
   { title: "Previous mode", keys: "Mod+ArrowLeft", available: () => state.info !== null && state.mode > 0, run: () => setMode(state.mode - 1) },
+  { title: () => (state.cut.on ? "Turn off section cut" : "Section cut"), words: "plane slice clip inside", available: hasMesh, run: () => toggleCut() },
   { title: "Copy image", words: "screenshot picture clipboard png", available: hasMesh, run: copyImage },
   { title: "Save GIF", words: "animation export download", available: () => hasShape() && !$("save-gif").disabled, run: saveGif },
   { title: "Fit the model in the window", words: "view zoom reset", available: hasMesh, run: () => { flight = null; view.fit(); relabel(); } },

@@ -340,7 +340,7 @@ def test_server_routes() -> None:
         assert base.startswith("http://127.0.0.1:")
         page = get(base)[2].decode()
         assert "importmap" in page and "http://" not in page and "https://" not in page
-        for name in ("app.js", "scene.js", "data.js", "capture.js", "gif.js", "palette.js", "style.css", "vendor/three.module.min.js", "vendor/OrbitControls.js"):
+        for name in ("app.js", "scene.js", "data.js", "capture.js", "gif.js", "palette.js", "cut.js", "style.css", "vendor/three.module.min.js", "vendor/OrbitControls.js"):
             assert get(base + name)[0] == 200
         info = json.loads(get(base + "api/info")[2])["subcases"]
         assert [s["id"] for s in info] == [1, 2, 3] and [s["mesh"] for s in info] == [0, 0, 0]

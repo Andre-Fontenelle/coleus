@@ -26,6 +26,31 @@ function decodeMesh(buf, sections) {
   return mesh;
 }
 
+/**
+ * `faces`: three grid indices per drawn face, whose mean is a point on it near its center.
+ * `faceOffset[e]` to `faceOffset[e + 1]` are the faces of element `e`.
+ */
+function addFaces(mesh) {
+  const { tris, tri_elem: owner, tri_edges: edges } = mesh;
+  const found = [];
+  let last = "";
+  for (let t = 0; t < owner.length; t++) {
+    const g = tris.subarray(3 * t, 3 * t + 3);
+    // An edge inside the face is the diagonal that splits a quadrilateral: use its midpoint,
+    // once for both triangles.
+    const inner = [0, 1, 2].find((k) => !((edges[t] >> k) & 1));
+    const face = inner === undefined ? [...g] : [g[inner], g[(inner + 1) % 3], NONE].sort((a, b) => a - b);
+    const key = `${owner[t]} ${face}`;
+    if (key !== last) found.push([owner[t], face]);
+    last = key;
+  }
+  found.sort((a, b) => a[0] - b[0]);
+  mesh.faces = new Uint32Array(3 * found.length);
+  mesh.faceOffset = new Uint32Array(mesh.nElems + 1);
+  found.forEach(([e, face], i) => { mesh.faces.set(face, 3 * i); mesh.faceOffset[e + 1]++; });
+  for (let e = 0; e < mesh.nElems; e++) mesh.faceOffset[e + 1] += mesh.faceOffset[e];
+}
+
 /** Mesh arrays, plus positions relative to the model center (small enough for `float32`). */
 export async function loadMesh(subcase) {
   const [tables, buf] = await Promise.all([
@@ -54,6 +79,7 @@ export async function loadMesh(subcase) {
   mesh.grid_ids.forEach((id, i) => mesh.gridIndex.set(id, i));
   // Grid indices of the connected grids; NONE for scalar points, which have no position.
   mesh.conn = mesh.conn_ids.map((id) => mesh.gridIndex.get(id) ?? NONE);
+  addFaces(mesh);
   return mesh;
 }
 

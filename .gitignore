@@ -19,3 +19,7 @@
 
 # line counting extensions file
 /.VsCodeCounter/
+
+# files to play around with
+/sandbox/
+sandbox*

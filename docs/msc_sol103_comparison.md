@@ -1,15 +1,16 @@
 # SOL 103 Comparison Against MSC Nastran
 
 **Date:** 2026-12-22
-**Solver revision:** `aafed80`, release build of `nastran-cli`
+**Solver revision:** `5ecaf10` (after audit round 2), release build of `nastran-cli`. First run on `aafed80`; "before audit" below means that revision.
 **Scope:** eight public SOL 103 decks with published MSC Nastran `.f06` outputs
 
 ## Summary
 
 - The four truss, bar and beam decks match MSC to every digit printed in the `.f06`.
 - Both 7,000-grid rod models **stop with a fatal error**. Rounding-level mass sets a bad starting shift in the eigensolver. This is a bug and is not yet fixed.
-- With the shift set by hand, the rod models match MSC on their global modes. Local ripple modes in a very thin skin do not match, mainly because `CQUAD4` lacks MSC's residual bending flexibility.
-- A shell model with one `CQUAD4` per bending span is 12.4% high on its first mode. The gap closes as the mesh is refined, so it is a formulation difference. MacNeal's published correction reduces it to 0.4%.
+- With the shift set by hand, flexible rod modes are within 1.5% of MSC. Local ripple modes in the rigid rod's thin skin do not match, mainly because `CQUAD4` lacks MSC's residual bending flexibility.
+- A shell model with one `CQUAD4` per bending span is 12.4% high on its first mode. The audit fixes did not change this. MacNeal's published correction reduces it to 0.4%.
+- With that correction, all ten flexible rod modes come within 0.15% of MSC.
 
 ## Reference decks
 
@@ -40,10 +41,24 @@ MAC measures mode shape agreement, where 1 means identical shapes.
 | Stepped beam | 10 | 0.0000% | 1.0000 |
 | Stepped bar | 10 | 0.0000% | 1.0000 |
 | Three element types | 10 | 0.0000% | Not printed in `.f06` |
-| Mixed elements | 3 | +0.24% to +1.36% | 0.998 or better |
-| Bolted shells | 2 | +12.44%, +2.84% | 0.998 or better |
-| Flexible rod | 10 | Fatal error. With a manual shift: -0.84% to +0.22% | 0.984 or better |
-| Rigid rod | 10 | Fatal error. With a manual shift, modes 1 to 7: -0.75% to +1.86% | 0.997 or better, modes 1 to 7 |
+| Mixed elements | 3 | +0.18% to +0.82% | 0.999 or better |
+| Bolted shells | 2 | +12.44%, +2.78% | 0.997 or better |
+| Flexible rod | 10 | Fatal error. With a manual shift: +0.01% to +1.49% | 0.988 or better |
+| Rigid rod | 10 | Fatal error. With a manual shift, modes 1 to 7: 0.00% to +2.68% | 0.997 or better, modes 1 to 7 |
+
+### What the audit fixes changed
+
+| Quantity | Before audit | Now | Cause |
+|---|---|---|---|
+| Truss, beam, bar and three-element decks | 0.0000% | 0.0000% | No change |
+| Mixed elements, modes 1 to 3 | +0.84, +0.24, +1.36% | +0.30, +0.18, +0.82% | Incompatible membrane modes (C-8), per the audit fix report |
+| Bolted shells, mode 2 | +2.84% | +2.78% | C-8, per the audit fix report |
+| Flexible rod, mode 3 | -0.84% | +0.61% | `PBEAM` neutral-axis offset (C-2) |
+| Flexible rod, mode 5 | +0.19% | +0.01% | C-8 |
+| Flexible rod, mode 6 | +0.22% | +1.49% | C-2 |
+| Rigid rod, mode 6 | +1.86% | +2.68% | Not isolated |
+
+The rod causes were confirmed by reverting one fix at a time in a temporary copy. Some errors grew because the old beam offset error had been hiding part of the shell stiffness error in finding 2.
 
 MAC uses all six components per grid, except for the rod models, which use translations only. In metre units the rotations dominate the six-component value and hide the agreement.
 
@@ -68,7 +83,9 @@ Both rod models stop with `USER FATAL MESSAGE 2101 (READ): No eigenvalues found`
 
 From a shift that far away, Lanczos cannot separate the lowest modes. With a shift of -10, both models solve and their Sturm count is `VERIFIED`.
 
-**Proposed fix:** ignore rounding-level masses when computing `lam_diag_max`, and add a regression test with a tiny rotational mass.
+Audit round 2 did not address this. The same masses and the same shift are still present at `5ecaf10`.
+
+**Proposed fix:** ignore rounding-level masses when computing `lam_diag_max`, and add a regression test with a tiny rotational mass. A temporary copy that ignored masses below `1e-20` of the largest one solved both models with no manual shift, with a `VERIFIED` count and the same frequencies. The largest remaining ratio was still 1.1e22, so the cutoff needs care: rotational and translational masses have different units.
 
 ### 2. Thin-skin modes are missing the bending correction (open)
 
@@ -77,13 +94,14 @@ Rigid rod modes 8 to 10 are local ripples in the 12-micron skin (`PSHELL` 10011)
 | Case | Mode 6 | Mode 8 | Mode 9 | Mode 10 |
 |---|---|---|---|---|
 | MSC | 152.6 | 215.7 | 275.4 | 278.0 |
-| Solver, current | 155.4 | 277.5 | 285.9 | 296.6 |
-| Solver, corrected | 151.0 | 207.7 | 275.6 | 278.0 |
-| MAC, corrected | 0.999 | 0.947 | 0.989 | 0.988 |
+| Solver, current | 156.7 | 277.3 | 286.2 | 292.2 |
+| Solver, corrected | 151.4 | 204.3 | 274.1 | 277.7 |
+| Corrected, error | -0.8% | -5.3% | -0.5% | -0.1% |
+| MAC, corrected | 0.999 | 0.971 | 0.962 | 0.924 |
 
-Without the correction, modes 8 to 10 do not pair with MSC by shape.
+Without the correction, modes 8 to 10 do not pair with MSC by shape. Mode 8 is still 5.3% low with it, for a reason not yet found.
 
-Drilling stiffness was first suspected, because `K6ROT = 1` also lowers these modes (230.7, 277.4 and 280.9 Hz). That was compensating for the missing correction. With the correction in place, `K6ROT = 1` makes both rod models worse, so these results give no reason to change the default drilling stiffness.
+Drilling stiffness was first suspected, because `K6ROT = 1` also lowers these modes (226.4, 276.9 and 280.0 Hz). With the correction in place, `K6ROT = 1` makes both rod models worse: rigid rod mode 8 drops to 176.9 Hz and flexible rod mode 10 is lost. These results give no reason to change the default drilling stiffness.
 
 ### 3. Coarse `CQUAD4` bending is stiffer than MSC (formulation difference)
 
@@ -94,7 +112,7 @@ In this test each quad was subdivided while the mass stayed lumped at the origin
 | Elements per quad side | Mode 1 (Hz) | Against MSC, 270.86 Hz |
 |---|---|---|
 | 1 | 304.56 | +12.4% |
-| 2 | 281.94 | +4.1% |
+| 2 | 281.95 | +4.1% |
 | 4 | 274.60 | +1.4% |
 | 8 | 272.58 | +0.6% |
 | 16 | 271.95 | +0.4% |
@@ -109,17 +127,24 @@ MITC4 rotations vary linearly, so one element cannot represent the linearly vary
 |---|---|---|---|
 | One-element cantilever, zero Poisson's ratio | 0.03979 Hz (theory) | +15.5% | 0.0% |
 | Bolted shells, mode 1 | 270.86 Hz (MSC) | +12.4% | +0.4% |
-| Bolted shells, mode 2 | 1269.99 Hz (MSC) | +2.8% | +1.5% |
-| Flexible rod, mode 3 | 40.74 Hz (MSC) | -0.8% | -1.3% |
-| Flexible rod, mode 6 | 133.58 Hz (MSC) | +0.2% | -1.0% |
+| Bolted shells, mode 2 | 1269.99 Hz (MSC) | +2.8% | +1.4% |
+| Flexible rod, mode 3 | 40.74 Hz (MSC) | +0.6% | +0.1% |
+| Flexible rod, mode 6 | 133.58 Hz (MSC) | +1.5% | -0.15% |
+| Flexible rod, mode 7 | 145.41 Hz (MSC) | +0.9% | -0.03% |
+| Mixed elements, mode 3 | 125.79 Hz (MSC) | +0.8% | +0.8% |
+| One-element torsion, square | 0.1802 Hz (theory) | 0.0% | -1.4% |
 
-The paper also changes the twist (equation 17) and evaluates membrane shear at the element centre. Adding the twist change made the bolted and mixed decks slightly worse against MSC. Current MSC versions may differ from the 1978 element; the paper itself notes a later fix for skew angles above 20 degrees.
+Before the audit fixes, the correction made flexible rod modes 3, 6 and 7 worse. With them, it improves all three.
+
+`shell.rs` notes that a `RIGID_SHEAR_Q4` factor of 1 is MacNeal's residual bending flexibility and makes a supported 8x8 plate 3.5% low. That factor applies the flexibility to all of the shear, without equation 27, which limits it for twisting. The plate case has not been run with the full equations and should be part of the validation.
+
+The paper also changes the twist (equation 17) and evaluates membrane shear at the element centre. Adding the twist change made the bolted and mixed decks slightly worse against MSC. The membrane change was not retested, because the C-8 incompatible modes now cover in-plane bending. Current MSC versions may differ from the 1978 element; the paper itself notes a later fix for skew angles above 20 degrees.
 
 MSC values are for the original coarse mesh. No MSC results exist here for the refined meshes.
 
 ### 4. Mixed-element deck (not isolated)
 
-The errors of 0.2% to 1.4% have not been traced to one cause. Two known contributors are possible: the tapered `PBEAM` is approximated by its average section, and the shells are coarse.
+The errors of 0.2% to 0.8% have not been traced to one cause. Two known contributors are possible: the tapered `PBEAM` is approximated by its average section, and the solid and shell mesh is coarse. The shell bending correction barely changes this deck.
 
 ## Coverage gaps
 
@@ -130,7 +155,7 @@ The errors of 0.2% to 1.4% have not been traced to one cause. Two known contribu
 ## Next steps
 
 1. Fix the starting shift and add a regression test.
-2. Add MacNeal's residual bending flexibility to `CQUAD4`, validated on skewed quads, composites and plate benchmarks.
-3. Find the cause of the rod models' mode 3 error, about -1%.
+2. Add MacNeal's residual bending flexibility to `CQUAD4`, validated on skewed quads, composites and plate benchmarks, including the supported 8x8 plate.
+3. Find why rigid rod mode 8 stays 5.3% low with the correction.
 4. Add `GRDSET` and `ASET` support, which unlocks three more reference decks.
 5. Turn the comparison into a repeatable script. The scripts used here were temporary.

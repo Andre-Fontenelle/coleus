@@ -72,6 +72,8 @@ const refresh = () => load("Loading…", async (stale) => {
   if (state.mesh !== state.meshes.get(key)) {
     state.mesh = state.meshes.get(key);
     view.setMesh(state.mesh);
+    labels.face = new Uint8Array(state.mesh.nElems);
+    labels.grids = labels.elements = [];
     state.groups = { type: makeGroups("type"), property: makeGroups("property") };
     state.selection = null;
     showGroups();
@@ -186,22 +188,24 @@ function applyColor() {
     else if (!energy) legend.push(el("p", { textContent: "Computing…" }));
     else {
       legend.push(bar(RAMPS.sequential), ticks("0 %", `${short(energy.max)} %`),
-        el("p", { textContent: "Percent of the mode's total, per element" }), swatch(FLAT.neutral, "No strain energy"));
+        el("p", { textContent: "Percent of the mode's total at the peak of the motion, per element" }), swatch(FLAT.neutral, "No strain energy"));
     }
   } else {
     const component = Number(choice);
     const [low, high] = [-shape.lowest[component], shape.highest[component]];
     const max = Math.max(low, high) < NEGLIGIBLE ? 0 : Math.max(low, high);
     const text = (v) => short(v * shape.peak);
+    // Half a cycle later every grid has moved the other way, so both signs reach the larger peak.
+    const [up, down] = checked("shape") === "animated" ? [max, max] : [high, low];
     u.uColorMode.value = COLOR.DISPLACEMENT;
     u.uComponent.value = component;
     u.uRange.value = max;
     legend.push(el("strong", { textContent: $("color").selectedOptions[0].textContent }));
     if (max === 0) legend.push(el("p", { textContent: "Zero in this mode." }));
-    else if (flat) legend.push(swatch(FLAT.positive, `Positive, up to ${text(high)}`), swatch(FLAT.negative, `Negative, down to ${text(-low)}`));
+    else if (flat) legend.push(swatch(FLAT.positive, `Positive, up to ${text(up)}`), swatch(FLAT.negative, `Negative, down to ${text(-down)}`));
     else if (signed) legend.push(bar(RAMPS.diverging), ticks(text(-max), "0", text(max)));
     else legend.push(bar(RAMPS.sequential), ticks("0", text(max)));
-    if (max > 0) legend.push(el("p", { textContent: "Eigenvector units, at the peak of the motion" }));
+    if (max > 0) legend.push(el("p", { textContent: "Eigenvector units; range at the peak of the motion" }));
   }
   $("legend").replaceChildren(...legend);
   $("legend").hidden = legend.length === 0;
@@ -308,32 +312,60 @@ function showInfo() {
 
 // ---- labels --------------------------------------------------------------------------------
 
-const labels = { ctx: $("labels").getContext("2d"), grids: [], elements: [], time: 0 };
+const labels = { ctx: $("labels").getContext("2d"), grids: [], elements: [], face: null, time: 0 };
 const point = new THREE.Vector3();
 const part = new THREE.Vector3();
 
-/** Mean of the element's grid positions; false if it has none. */
-function elementPosition(e, out) {
-  const m = state.mesh;
+/**
+ * Label position of element `e`: the center of its drawn face `face`, or, if it has no faces, the
+ * mean of its grid positions. False if it has neither.
+ */
+function elementPosition(e, out, face = labels.face[e]) {
+  const { conn, conn_offset: offset, faces, faceOffset } = state.mesh;
+  const [ids, from, to] = faceOffset[e + 1] > faceOffset[e]
+    ? [faces, 3 * (faceOffset[e] + face), 3 * (faceOffset[e] + face + 1)] : [conn, offset[e], offset[e + 1]];
   let n = 0;
   out.set(0, 0, 0);
-  for (let i = m.conn_offset[e]; i < m.conn_offset[e + 1]; i++) {
-    if (m.conn[i] !== NONE) { out.add(view.gridPosition(m.conn[i], part)); n++; }
+  for (let i = from; i < to; i++) {
+    if (ids[i] !== NONE) { out.add(view.gridPosition(ids[i], part)); n++; }
   }
   if (n) out.divideScalar(n);
   return n > 0;
 }
 
-/** Choose what to label: nearest to the viewer first, at most one per cell. */
-function chooseLabels(count, shown, position) {
+/** Projects `p` to the window; false if it is outside. */
+function inWindow(p) {
+  p.project(view.camera);
+  return Math.abs(p.x) <= 1 && Math.abs(p.y) <= 1 && Math.abs(p.z) <= 1;
+}
+
+/** Finds a visible point of element `e`, trying the face labeled before first. */
+function locateElement(e, visible) {
+  const { faceOffset } = state.mesh;
+  const n = Math.max(1, faceOffset[e + 1] - faceOffset[e]);
+  const first = labels.face[e];
+  for (let k = 0; k < n; k++) {
+    const face = (first + k) % n;
+    if (elementPosition(e, point, face) && inWindow(point) && visible(e, point)) {
+      labels.face[e] = face;
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Choose what to label: nearest to the viewer first, at most one per cell. `locate(i)` sets
+ * `point` to the window position of item `i`, or returns false if it is not visible.
+ */
+function chooseLabels(count, locate, keep) {
   const { clientWidth: w, clientHeight: h } = $("view");
   const cells = new Map();
   let candidates = 0;
   for (let i = 0; i < count; i++) {
-    if (!shown(i) || !position(i, point)) continue;
-    point.project(view.camera);
-    if (Math.abs(point.x) > 1 || Math.abs(point.y) > 1 || Math.abs(point.z) > 1) continue;
+    if (!locate(i)) continue;
     candidates++;
+    if (keep.has(i)) point.z -= 2;
     const cell = Math.floor(((point.x + 1) / 2) * w / LABEL_CELL[0]) + 1000 * Math.floor(((1 - point.y) / 2) * h / LABEL_CELL[1]);
     const old = cells.get(cell);
     if (!old || point.z < old.z) cells.set(cell, { i, z: point.z });
@@ -342,17 +374,21 @@ function chooseLabels(count, shown, position) {
   return { chosen, candidates };
 }
 
-function drawLabels(now) {
+function drawLabels(now, animated) {
   const { ctx } = labels;
   const m = state.mesh;
   const show = { grids: $("grid-labels").checked, elements: $("element-labels").checked };
-  // Going through all grids is too slow for every frame of a large model.
-  if (labelsStale && now - labels.time > 150) {
+  // Going through all grids is too slow for every frame of a large model. The motion can hide or
+  // uncover some; labels that stay visible are kept then, so that they do not keep changing.
+  const moving = animated && !labelsStale && (show.grids || show.elements);
+  if ((labelsStale && now - labels.time > 150) || (moving && now - labels.time > 250)) {
+    const keep = (items) => new Set(moving ? items : []);
     labelsStale = false;
     labels.time = now;
     const none = { chosen: [], candidates: 0 };
-    const g = show.grids ? chooseLabels(m.nGrids, (i) => view.gridShown(i), (i, out) => view.gridPosition(i, out)) : none;
-    const e = show.elements ? chooseLabels(m.nElems, (i) => view.elementShown(i), elementPosition) : none;
+    const visible = show.grids || show.elements ? view.visibility({ grid: show.grids, element: show.elements }) : null;
+    const g = show.grids ? chooseLabels(m.nGrids, (i) => view.gridShown(i) && inWindow(view.gridPosition(i, point)) && visible.grid(i, point), keep(labels.grids)) : none;
+    const e = show.elements ? chooseLabels(m.nElems, (i) => view.elementShown(i) && locateElement(i, visible.element), keep(labels.elements)) : none;
     [labels.grids, labels.elements] = [g.chosen, e.chosen];
     const hidden = g.candidates + e.candidates - g.chosen.length - e.chosen.length;
     $("label-note").hidden = hidden === 0;
@@ -363,6 +399,7 @@ function drawLabels(now) {
   ctx.clearRect(0, 0, width, height);
   ctx.font = `${11 * ratio}px system-ui, sans-serif`;
   ctx.textAlign = "center";
+  ctx.lineJoin = "round";
   ctx.lineWidth = 3 * ratio;
   ctx.strokeStyle = "#12161ccc";
   // Grid IDs are plain text above the grid, element IDs are on a tag at the element's center.
@@ -439,10 +476,13 @@ function frame(now) {
   const animated = shape === "animated" && state.shape;
   if (!dirty && !animated && !labelsStale) return;
   dirty = false;
-  const factor = shape === "undeformed" ? 0 : animated ? Math.sin((2 * Math.PI * now) / PERIOD) : 1;
+  // Colors follow the motion; a still shape has the colors of the peak.
+  const phase = animated ? Math.sin((2 * Math.PI * now) / PERIOD) : 1;
+  view.uniforms.uPhase.value = phase;
+  const factor = shape === "undeformed" ? 0 : phase;
   view.setScale(state.shape ? factor * amplitude() : 0);
   view.render();
-  drawLabels(now);
+  drawLabels(now, animated);
   drawGizmo();
 }
 
@@ -471,7 +511,7 @@ $("grid-labels").onchange = $("element-labels").onchange = relabel;
 $("show-all").onclick = () => setAllVisible(true);
 $("hide-all").onclick = () => setAllVisible(false);
 $("fit").onclick = () => { view.fit(); relabel(); };
-for (const [name, handler] of [["shape", relabel], ["style", applyColor], ["grouping", showGroups]]) {
+for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups]]) {
   for (const input of document.querySelectorAll(`input[name="${name}"]`)) input.onchange = handler;
 }
 view.controls.addEventListener("change", relabel);

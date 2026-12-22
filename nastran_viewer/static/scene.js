@@ -39,6 +39,7 @@ const VERTEX = COMMON + /* glsl */ `
   uniform float uScale;
   uniform int uComponent;
   uniform vec2 uViewport;
+  uniform bool uOpaqueOnly; // leave transparent elements out of the ID buffer
   uniform float uPixelRatio;
   flat out vec4 vElem;   // group color, opacity
   flat out float vEnergy;
@@ -62,14 +63,15 @@ const VERTEX = COMMON + /* glsl */ `
     if (vElem.a == 0.0) return false;
     if (uPass == ${PASS.OPAQUE}) return vElem.a == 1.0;
     if (uPass == ${PASS.TRANSPARENT}) return vElem.a < 1.0;
-    return true;
+    return !uOpaqueOnly || vElem.a == 1.0;
   }
   const vec4 CLIPPED = vec4(2.0, 2.0, 2.0, 1.0);
 `;
 const FRAGMENT = COMMON + /* glsl */ `
   uniform int uColorMode, uComponent;
   uniform bool uFlat;
-  uniform float uRange;
+  uniform float uRange; // peak of the motion, so the scale does not move
+  uniform float uPhase; // instant shown: 1 at the peak, -1 at the opposite one
   uniform sampler2D uSequential, uDiverging;
   uniform vec3 uPositive, uNegative, uNeutral;
   uniform uint uSelected;
@@ -86,12 +88,14 @@ const FRAGMENT = COMMON + /* glsl */ `
     vec3 c = vElem.rgb;
     if (uColorMode == ${COLOR.DISPLACEMENT}) {
       if (uRange <= 0.0) c = uNeutral;
-      else if (uComponent == 3) c = texture(uSequential, vec2(vValue / uRange, 0.5)).rgb;
-      else if (!uFlat) c = texture(uDiverging, vec2(0.5 + 0.5 * vValue / uRange, 0.5)).rgb;
-      else if (abs(vValue) < 1e-6) c = uNeutral;
-      else c = vValue > 0.0 ? uPositive : uNegative;
+      else if (uComponent == 3) c = texture(uSequential, vec2(abs(uPhase) * vValue / uRange, 0.5)).rgb;
+      else if (!uFlat) c = texture(uDiverging, vec2(0.5 + 0.5 * uPhase * vValue / uRange, 0.5)).rgb;
+      else if (abs(vValue) < 1e-6 || uPhase == 0.0) c = uNeutral;
+      else c = uPhase * vValue > 0.0 ? uPositive : uNegative;
     } else if (uColorMode == ${COLOR.ENERGY}) {
-      c = vEnergy < 0.0 || uRange <= 0.0 ? uNeutral : texture(uSequential, vec2(vEnergy / uRange, 0.5)).rgb;
+      // Strain energy is quadratic in the displacement.
+      c = vEnergy < 0.0 || uRange <= 0.0 ? uNeutral
+        : texture(uSequential, vec2(uPhase * uPhase * vEnergy / uRange, 0.5)).rgb;
     }
     return vId == uSelected ? mix(c, vec3(1.0, 0.85, 0.1), 0.7) : c;
   }
@@ -250,6 +254,7 @@ export class SceneView {
     this.camera.up.set(0, 0, 1);
     this.controls = new OrbitControls(this.camera, this.canvas);
     this.pickTarget = null;
+    this.idTarget = null;
     this.mesh = null;
     this.mode = null;
     this.scaleNow = 0;
@@ -260,10 +265,10 @@ export class SceneView {
       uPos: { value: null }, uDisp: { value: null }, uElem: { value: null }, uEnergy: { value: null },
       uGrid: { value: null }, uScale: { value: 0 }, uComponent: { value: 3 },
       uViewport: { value: new THREE.Vector2(1, 1) }, uPixelRatio: { value: 1 },
-      uColorMode: { value: COLOR.GROUP }, uFlat: { value: false }, uRange: { value: 0 },
+      uColorMode: { value: COLOR.GROUP }, uFlat: { value: false }, uRange: { value: 0 }, uPhase: { value: 1 },
       uSequential: { value: rampTexture(RAMPS.sequential) }, uDiverging: { value: rampTexture(RAMPS.diverging) },
       uPositive: { value: c(FLAT.positive) }, uNegative: { value: c(FLAT.negative) }, uNeutral: { value: c(FLAT.neutral) },
-      uSelected: { value: NONE }, uSelectedGrid: { value: NONE }, uShowGrids: { value: false }, uEdges: { value: true },
+      uSelected: { value: NONE }, uSelectedGrid: { value: NONE }, uShowGrids: { value: false }, uOpaqueOnly: { value: false }, uEdges: { value: true },
     };
     this.resize();
   }
@@ -304,6 +309,9 @@ export class SceneView {
       const rigid = mesh.types[mesh.elem_type[mesh.line_elem[i]]].startsWith("RBE");
       widths.fill(rigid ? 1.5 : 3, 4 * i, 4 * i + 4);
     }
+    this.offCenter = new Uint8Array(mesh.nElems);
+    for (const e of mesh.marker_elem) this.offCenter[e] = 1;
+    for (const e of mesh.line_elem) if (mesh.types[mesh.elem_type[e]].startsWith("RBE")) this.offCenter[e] = 1;
     const nTris = mesh.tri_elem.length;
     const nMarkers = mesh.marker_elem.length;
     const parts = [
@@ -462,6 +470,66 @@ export class SceneView {
     this.camera.updateProjectionMatrix();
     if (grid !== null) return { grid };
     return element === null ? null : { element };
+  }
+
+  /**
+   * What is visible in the window, at one ID per CSS pixel. Returns `{ grid, element }`, functions
+   * of an index and its position in normalized device coordinates (`grid` or `element` is null
+   * unless wanted). What lies behind transparent elements counts as visible.
+   */
+  visibility(want) {
+    const u = this.uniforms;
+    const w = Math.max(1, this.container.clientWidth), h = Math.max(1, this.container.clientHeight);
+    if (this.idTarget?.width !== w || this.idTarget?.height !== h) {
+      this.idTarget?.dispose();
+      this.idTarget = new THREE.WebGLRenderTarget(w, h, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+    }
+    const ratio = u.uPixelRatio.value;
+    this.updateClipping();
+    u.uPixelRatio.value = 1;
+    u.uViewport.value.set(w, h);
+    this.renderer.setRenderTarget(this.idTarget);
+    const read = () => {
+      const px = new Uint8Array(4 * w * h);
+      this.renderer.readRenderTargetPixels(this.idTarget, 0, 0, w, h, px);
+      return new Uint32Array(px.buffer);
+    };
+    const drawElements = (opaqueOnly) => {
+      u.uOpaqueOnly.value = opaqueOnly;
+      this.renderer.clear();
+      this.renderer.render(this.pickElements, this.camera);
+    };
+    const elementIds = [];
+    if (want.element) {
+      drawElements(false);
+      elementIds.push(read());
+    }
+    if (this.hasTransparent || !want.element) drawElements(true);
+    if (want.element && this.hasTransparent) elementIds.push(read());
+    let gridIds = null;
+    if (want.grid) {
+      this.renderer.render(this.pickGrids, this.camera);
+      gridIds = read();
+    }
+    this.renderer.setRenderTarget(null);
+    u.uOpaqueOnly.value = false;
+    u.uPixelRatio.value = ratio;
+
+    const at = (ids, id, p, radius) => {
+      const x = Math.floor(((p.x + 1) / 2) * w), y = Math.floor(((p.y + 1) / 2) * h);
+      for (let j = Math.max(0, y - radius); j <= Math.min(h - 1, y + radius); j++) {
+        for (let i = Math.max(0, x - radius); i <= Math.min(w - 1, x + radius); i++) if (ids[j * w + i] === id) return true;
+      }
+      return false;
+    };
+    // Rigid elements and markers need not be drawn at their center: any visible pixel will do.
+    const seen = new Uint8Array(this.mesh.nElems);
+    for (const ids of elementIds) for (const id of ids) if (id >>> 24 === KIND.ELEMENT) seen[id & 0xffffff] = 1;
+    return {
+      grid: gridIds && ((g, p) => at(gridIds, ((KIND.GRID << 24) | g) >>> 0, p, 1)),
+      element: want.element ? (e, p) => seen[e] === 1 && (this.offCenter[e] === 1
+        || elementIds.some((ids) => at(ids, ((KIND.ELEMENT << 24) | e) >>> 0, p, 2))) : null,
+    };
   }
 
   nearestId(size, kind) {

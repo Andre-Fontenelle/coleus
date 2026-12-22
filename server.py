@@ -1197,9 +1197,9 @@ def assemble_educational_payload(
             "summary": "When SUPORT (r-set) DOFs are specified, partitions a = l ∪ r, computes rigid-body transformation D = -K_ll⁻¹ K_lr, validates stress-free rigid-body equilibrium X ≈ 0, and builds reduced rigid-body mass MR. With modern EIGRL (Lanczos), SUPORT is a diagnostic grounding check.",
             "equation": "D = -K_ll^{-1} K_lr,    X = K_rr + K_rl D ≈ 0,    m_r = M_rr + M_rl D + D^T M_lr + D^T M_ll D",
             "metrics": [
-                _info_metric("SUPORT Verdict", res.rbmg.status_msg, "r-set", "Pass/fail verdict of the RBMG rigid-body strain-energy check (PASS requires ε < 1e-10 and ≤ 6 SUPORT DOFs)."),
+                _info_metric("SUPORT Verdict", res.rbmg.status_msg, "r-set", "Pass/fail verdict of the RBMG rigid-body strain-energy check (PASS requires ε < 1e-15 and ≤ 6 SUPORT DOFs)."),
                 _info_metric("r-set / l-set Sizes", f"r={len(res.rbmg.r_in_a)}, l={len(res.rbmg.l_in_a)}", "a-set = r ∪ l", "Partition of analysis set into support reference DOFs (r-set) and leftover elastic DOFs (l-set)."),
-                _info_metric("Rigid-Body Check (EPSILON)", f"{res.rbmg.max_epsilon:.3e}", "r-set", "Normalized max |X| / max |diag(K_rr)|; values < 1e-10 confirm stress-free rigid-body motion without spurious grounding."),
+                _info_metric("Rigid-Body Check (EPSILON)", f"{res.rbmg.max_epsilon:.3e}", "r-set", "Largest |X_ij| relative to the forces that cancel in it, (|R|^T |K| |R|)_ij with R = [I; D]; values < 1e-15 confirm stress-free rigid-body motion without spurious grounding."),
             ],
             "matrices": s7_mats,
         }

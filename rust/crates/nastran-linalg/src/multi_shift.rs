@@ -678,6 +678,26 @@ fn run_single_shift_lanczos(
         let mut newly_conv: Vec<usize> = Vec::new();
         let mut keep_unconv: Vec<usize> = Vec::new();
 
+        // Residuals of the leading Ritz pairs, outside the span of the locked vectors. A locked
+        // vector may hold a small part of a close neighbor that is still missing. That part
+        // shows up in the neighbor's residual at every shift and would keep it from converging
+        // for good, but the global Rayleigh-Ritz separates the two once both are locked.
+        let n_check = check_count.min(ritz_ord.len());
+        let u_check = Mat::<f64>::from_fn(active_dim, n_check, |r, c| u[(r, ritz_ord[c])]);
+        let y_check = &q_mat * &u_check;
+        let mut res = &aq_mat * &u_check;
+        for c in 0..n_check {
+            let theta = s[ritz_ord[c]];
+            for r in 0..n_store {
+                res[(r, c)] -= theta * y_check[(r, c)];
+            }
+        }
+        let mut m_res = apply_mass(m_aa, m_idx_opt, res.as_ref());
+        dgks_m_orthogonalize(&mut res, &mut m_res, &pool.q_blocks, &pool.mq_blocks);
+        let res_norm: Vec<f64> = (0..n_check)
+            .map(|c| (0..n_store).map(|r| res[(r, c)] * m_res[(r, c)]).sum::<f64>().max(1e-300).sqrt())
+            .collect();
+
         for (rank_i, &col_i) in ritz_ord.iter().enumerate() {
             let theta = s[col_i];
             if matches!(focus, ShiftFocus::AboveOnly) && theta <= 0.0 {
@@ -692,26 +712,12 @@ fn run_single_shift_lanczos(
                 continue; // below the march window: neither lock nor keep
             }
             if rank_i < check_count {
-                let mut u_col = Mat::<f64>::zeros(active_dim, 1);
-                for r in 0..active_dim {
-                    u_col[(r, 0)] = u[(r, col_i)];
-                }
-                let y = &q_mat * &u_col;
-                let ay = &aq_mat * &u_col;
-                let mut res_v = Mat::<f64>::zeros(n_store, 1);
-                for r in 0..n_store {
-                    res_v[(r, 0)] = ay[(r, 0)] - theta * y[(r, 0)];
-                }
-                let m_res = apply_mass(m_aa, m_idx_opt, res_v.as_ref());
-                let mut r_m2 = 0.0f64;
-                for r in 0..n_store {
-                    r_m2 += res_v[(r, 0)] * m_res[(r, 0)];
-                }
-                let rel_ritz = r_m2.max(0.0).sqrt() / theta.abs().max(1e-300);
+                let rel_ritz = res_norm[rank_i] / theta.abs().max(1e-300);
 
                 // Stage 1 -> Stage 2 floating-point mechanism screen (only on lower-end negative shift)
                 if matches!(focus, ShiftFocus::AboveOnly) && theta > 1e6 / sigma.abs().max(1e-300) {
-                    let my = apply_mass(m_aa, m_idx_opt, y.as_ref());
+                    let y = y_check.as_ref().subcols(rank_i, 1);
+                    let my = apply_mass(m_aa, m_idx_opt, y);
                     let (_, full_y_opt) =
                         fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, my.as_ref(), true)?;
                     let cand_full = full_y_opt.unwrap();
@@ -789,8 +795,9 @@ fn run_single_shift_lanczos(
         }
 
         if locked_in_window >= goal || exhausted || is_last_step || stall_projects >= 4 {
-            // If exhausted on a small-rank subspace, also lock remaining tightly-approximated vectors
-            if (exhausted || is_last_step)
+            // An exhausted space is invariant, so its remaining Ritz vectors are exact enough to
+            // lock. At the step limit they are not: locked, they would pass for found modes.
+            if exhausted
                 && locked_in_window < goal
                 && !keep_unconv.is_empty()
                 && matches!(focus, ShiftFocus::AboveOnly)
@@ -832,7 +839,15 @@ fn run_single_shift_lanczos(
             } else {
                 keep_unconv.len()
             };
-            let last_aq_saved = aq_active.last().unwrap().clone();
+            // Continue with the residuals of the leading unconverged Ritz vectors. In exact
+            // arithmetic all Ritz residuals lie in one block of width `b`, so the restarted
+            // basis is still a Krylov space. `A Q_last` spans the same block, but only after
+            // orthogonalization against the whole old basis, and round-off can then lose it
+            // when the wanted `theta` are far smaller than the locked ones.
+            let lead: Vec<usize> =
+                (0..n_check).filter(|&c| keep_unconv.contains(&ritz_ord[c])).take(b).collect();
+            let r_blk = Mat::<f64>::from_fn(n_store, lead.len(), |r, c| res[(r, lead[c])] / res_norm[lead[c]]);
+            let mr_blk = apply_mass(m_aa, m_idx_opt, r_blk.as_ref());
             q_active.clear();
             mq_active.clear();
             aq_active.clear();
@@ -844,33 +859,12 @@ fn run_single_shift_lanczos(
                         u_keep[(r, dst)] = u[(r, src)];
                     }
                 }
-                let yk = &q_mat * &u_keep;
-                let myk = &mq_mat * &u_keep;
-                let (qk, mqk) = deflate_and_orthonormalize(
-                    m_aa,
-                    m_idx_opt,
-                    m_scale,
-                    yk,
-                    myk,
-                    &[(&pool.q_blocks, &pool.mq_blocks)],
-                );
-                if qk.ncols() > 0 {
-                    let (aqk, _) =
-                        fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mqk.as_ref(), false)?;
-                    q_active.push(qk);
-                    mq_active.push(mqk);
-                    aq_active.push(aqk);
-                }
+                // `Q`, `M Q` and `A Q` turn together, so no new solves are needed.
+                q_active.push(&q_mat * &u_keep);
+                mq_active.push(&mq_mat * &u_keep);
+                aq_active.push(&aq_mat * &u_keep);
             }
 
-            let rw = last_aq_saved.ncols().min(b);
-            let mut r_blk = Mat::<f64>::zeros(n_store, rw);
-            for c in 0..rw {
-                for r in 0..n_store {
-                    r_blk[(r, c)] = last_aq_saved[(r, c)];
-                }
-            }
-            let mr_blk = apply_mass(m_aa, m_idx_opt, r_blk.as_ref());
             let (qr, mqr) = deflate_and_orthonormalize(
                 m_aa,
                 m_idx_opt,
@@ -1053,22 +1047,20 @@ pub fn sparse_step8_multi_shift_lanczos(
     let mut first_fac_opt: Option<(ShiftFactor, Vec<f64>)>;
     let mut cached_v2: Option<(f64, usize)> = None;
 
+    // With V2 and no ND, count the modes below V2 first: every search below then knows how many
+    // modes to look for instead of guessing.
+    if let Some(v2) = eigrl.v2.filter(|&v2| v2 > 0.0)
+        && nd_req_opt.is_none()
+        && let Some((s_v2, nu_v2, fac_v2, _)) =
+            engine.probe_sturm_count(freq_to_eig_bound(v2, sigma_base_neg, false), 1.0)?
+    {
+        cached_v2 = Some((s_v2, nu_v2));
+        engine.reclaim_spd_sym(fac_v2);
+    }
+
     if has_pos_v1 {
         let v1 = eigrl.v1.unwrap();
         let sigma_v1 = freq_to_eig_bound(v1, sigma_base_neg, true);
-        // When both V1 > 0 and V2 are set without ND, probe V2 FIRST so we know the exact
-        // band mode count `nu_v2 - nu_low` before running Shift 0 (avoids over-extracting!).
-        if let Some(v2) = eigrl.v2
-            && nd_req_opt.is_none()
-        {
-            let sv2_init = freq_to_eig_bound(v2, sigma_v1, false);
-            if let Some((s_v2_used, nu_v2, fac_v2, _)) =
-                engine.probe_sturm_count(sv2_init, 1.0)?
-            {
-                cached_v2 = Some((s_v2_used, nu_v2));
-                engine.reclaim_spd_sym(fac_v2);
-            }
-        }
         match engine.probe_sturm_count(sigma_v1, -1.0)? {
             Some((s_used, nu, fac, s_vec)) => {
                 sigma_low = s_used;
@@ -1690,14 +1682,16 @@ pub fn sparse_step8_multi_shift_lanczos(
             let (new_lams, new_phi) = pool.global_rayleigh_ritz(k_aa, m_aa)?;
             rr_lams = new_lams;
             phi_all = new_phi;
+            let found_before = n_found;
             n_found = rr_lams
                 .iter()
                 .filter(|&&l| l > sigma_low && l <= sigma_high)
                 .count();
 
-            // If still missing modes inside (a, b_hi), re-enqueue once if probes allow
+            // Still missing modes inside (a, b_hi): try again while that helps, within the
+            // probe limit. A few fruitless restarts are allowed, as each uses new random vectors.
             let still_in_ab = rr_lams.iter().filter(|&&l| l > a && l <= b_hi).count();
-            if still_in_ab < nu_b.saturating_sub(nu_a) && sturm_restarts < 8 {
+            if still_in_ab < nu_b.saturating_sub(nu_a) && (n_found > found_before || sturm_restarts < 8) {
                 suspect_queue.push_back((a, b_hi, nu_a, nu_b));
             }
         }

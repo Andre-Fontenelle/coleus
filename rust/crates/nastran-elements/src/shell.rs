@@ -18,15 +18,29 @@
 //!    implementation plan writes the same transform with `z0` measured from mid-surface to
 //!    reference plane, i.e. opposite sign).
 //!
+//! # Membrane
+//! `CQUAD4` adds four incompatible modes (Taylor-Beresford-Wilson QM6) to the bilinear
+//! membrane field and condenses them at element level. Without them, a mesh one element deep is
+//! many times too stiff in in-plane bending. `CTRIA3` is a constant-strain triangle and stays
+//! too stiff in that case.
+//!
 //! # Mass policy
-//! Lumped (`COUPMASS <= 0`): translational mass `(rho t + NSM) * int N_i dA` per grid, no
-//! rotary inertia, offsets ignored. Consistent (`COUPMASS > 0`): `int N_i N_j` with the
+//! Lumped (`COUPMASS <= 0`): translational mass `(rho t + NSM) * int N_i dA` per grid,
+//! placed at the mass centroid of the section (`ZOFFS`, or `PCOMP` `Z0`), without the rotary
+//! inertia of the section itself. Consistent (`COUPMASS > 0`): `int N_i N_j` with the
 //! through-thickness moments `mu0, mu1, mu2` about the reference plane, so `ZOFFS` and
 //! unsymmetric laminates couple translations and rotations exactly.
 //!
 //! # Transverse shear
 //! `PSHELL` with blank `MID3` (and `PCOMP` with any ply lacking `G1Z`/`G2Z`) is rigid in
-//! transverse shear (Kirchhoff limit), realized as a penalty `1e3 * 12 * D_max / A_e`.
+//! transverse shear (Kirchhoff limit). A very large penalty would lock `CTRIA3` and amplify
+//! round-off, so a small shear flexibility is left:
+//! - `CQUAD4`: a penalty of `RIGID_SHEAR_Q4 * 12 D / h_i^2` along each local axis.
+//! - `CTRIA3`: `kappa G t^3 / (alpha h^2)`, the thin limit of the Lyly-Stenberg stabilization
+//!   used with a finite shear material.
+//!
+//! Both vanish with mesh refinement: as `h^2` inside the plate, as `h` in the narrow layer along
+//! free and soft simply supported edges that carries the twisting moment. `D` is taken about the neutral plane.
 
 use nastran_core::{
     CQuad4, CTria3, CornerThickness, GIdx, Model, NastranError, PComp, PShell, ResolvedGeometry, ShellOrient,
@@ -35,7 +49,7 @@ use nastran_core::{
 
 use crate::line::ElemMatrices;
 use crate::util::{
-    DMat, M3, NodeBlock, build_transform, cross3, dot3, grid_info, norm3, q_iso, scale3, sub3,
+    DMat, M3, NodeBlock, build_transform, cross3, dot3, grid_info, lu_solve, norm3, q_iso, scale3, sub3,
     triangle_rule,
 };
 
@@ -44,6 +58,15 @@ type G2 = [[f64; 2]; 2];
 
 /// Lyly–Stenberg stabilization coefficient for `CTRIA3` transverse shear.
 pub const MITC3_STENBERG_ALPHA: f64 = 0.1;
+
+/// `kappa G t^3 / D = 5 (1 - nu)` at `nu = 0.3`: turns the stabilized shear stiffness of a
+/// thin `CTRIA3`, `kappa G t^3 / (alpha h^2)`, into a multiple of `D` when `G` is infinite.
+const RIGID_SHEAR_T3: f64 = 3.5;
+
+/// Shear penalty of a `CQUAD4` that is rigid in shear, in units of `12 D / h^2`. Round-off grows
+/// with it: 1000 put errors of 10 % on fine strips. A factor of 1 is MacNeal's residual bending
+/// flexibility, which is a different plate element: it makes a supported 8x8 plate 3.5 % low.
+const RIGID_SHEAR_Q4: f64 = 10.0;
 
 #[derive(Copy, Clone, Debug)]
 struct ShellMat {
@@ -134,12 +157,12 @@ fn add_scaled_q(dst: &mut Q3, src: &Q3, s: f64) {
     }
 }
 
-/// Stress-recovery layer: membrane material (element axes) at fiber `z` (from reference plane),
-/// optionally rotated into ply axes by `ply_angle`.
+/// Stress-recovery fiber: `sigma = q_m eps + q_k kappa` in element axes, from the strain and
+/// curvature of the reference plane, optionally rotated into ply axes by `ply_angle`.
 #[derive(Copy, Clone, Debug)]
 struct RecoveryPoint {
-    z: f64,
-    q_elem: Q3,
+    q_m: Q3,
+    q_k: Q3,
     ply_angle: Option<f64>,
 }
 
@@ -174,6 +197,7 @@ fn pshell_section(model: &Model, p: &PShell, th_mat: f64, zoffs: f64) -> Result<
     let mut d = [[0.0; 3]; 3];
     let mut rho = 0.0;
     let mut q1e = [[0.0; 3]; 3];
+    let mut q2e = [[0.0; 3]; 3];
     if let Some(m1) = p.mid1 {
         let sm = shell_mat(model, m1, p.pid)?;
         q1e = rotate_q(&sm.q, th_mat);
@@ -184,7 +208,8 @@ fn pshell_section(model: &Model, p: &PShell, th_mat: f64, zoffs: f64) -> Result<
     let mut has_bending = false;
     if let Some(m2) = p.mid2 {
         let sm = shell_mat(model, m2, p.pid)?;
-        add_scaled_q(&mut d, &rotate_q(&sm.q, th_mat), p.bend_ratio * t * t * t / 12.0);
+        q2e = rotate_q(&sm.q, th_mat);
+        add_scaled_q(&mut d, &q2e, p.bend_ratio * t * t * t / 12.0);
         has_bending = true;
         if p.mid1.is_none() {
             rho = sm.rho;
@@ -213,9 +238,12 @@ fn pshell_section(model: &Model, p: &PShell, th_mat: f64, zoffs: f64) -> Result<
     apply_offset(&mut sec, z0);
     let z1 = p.z1.unwrap_or(-0.5 * t);
     let z2 = p.z2.unwrap_or(0.5 * t);
-    if p.mid1.is_some() {
-        sec.recovery.push(RecoveryPoint { z: z0 + z1, q_elem: q1e, ply_angle: None });
-        sec.recovery.push(RecoveryPoint { z: z0 + z2, q_elem: q1e, ply_angle: None });
+    // MID1 carries the mid-surface strain `eps + z0 kappa`, MID2 the bending about it.
+    for z in [z1, z2] {
+        let mut q_k = [[0.0; 3]; 3];
+        add_scaled_q(&mut q_k, &q1e, z0);
+        add_scaled_q(&mut q_k, &q2e, z);
+        sec.recovery.push(RecoveryPoint { q_m: q1e, q_k, ply_angle: None });
     }
     Ok(sec)
 }
@@ -285,7 +313,9 @@ fn pcomp_section(model: &Model, p: &PComp, th_mat: f64, zoffs: f64) -> Result<Sh
         sec.mu0 += sm.rho * (zt - zb);
         sec.mu1 += sm.rho * 0.5 * (zt * zt - zb * zb);
         sec.mu2 += sm.rho * (zt * zt * zt - zb * zb * zb) / 3.0;
-        sec.recovery.push(RecoveryPoint { z: zoffs + 0.5 * (zb + zt), q_elem: qb, ply_angle: Some(th) });
+        let mut q_k = [[0.0; 3]; 3];
+        add_scaled_q(&mut q_k, &qb, zoffs + 0.5 * (zb + zt));
+        sec.recovery.push(RecoveryPoint { q_m: qb, q_k, ply_angle: Some(th) });
         z = zt;
     }
     if shear_ok {
@@ -422,20 +452,33 @@ fn shell_transform(sg: &ShellGeom) -> DMat {
     build_transform(&blocks)
 }
 
-/// Transform for **lumped** (translational-only) shell mass: rotation to the grid `CD`
-/// frame without the warping rigid offset. Lumped mass ignores the offset by definition;
-/// routing it through the offset link would also leak `m * h^2` round-off (`h ~ 1e-17`
-/// for any flat element outside the Basic XY plane) into the rotational rows, which
-/// breaks exact massless-DOF detection downstream.
-fn shell_transform_lumped(sg: &ShellGeom) -> DMat {
-    let blocks: Vec<NodeBlock> =
-        (0..sg.xy.len()).map(|i| NodeBlock::Grid6 { r: sg.r, w: [0.0; 3], t_cd: sg.t_cd[i] }).collect();
-    build_transform(&blocks)
+/// Global **lumped** mass: each grid carries its share of the translational mass at the mass
+/// centroid of the section, `z = mu1 / mu0` along the element normal from the grid. The rigid
+/// link to that point adds the coupling `m z` and the inertia `m z^2`; the section's own rotary
+/// inertia and the warping heights are left out.
+///
+/// Round-off must not leak into rotations, because an inertia of `1e-30` would pass as real
+/// and spoil the massless-DOF detection and the starting shift of the eigensolver. So an
+/// offset below `1e-9 t` counts as zero, and offset components below `1e-4` of its length are
+/// dropped: this moves the mass by at most `1e-4 z` and leaves an exact rigid-link mass.
+fn shell_lumped_mass(sl: &ShellLocal) -> DMat {
+    let (mu0, mu1) = (sl.sec.mu0, sl.sec.mu1);
+    let z = if mu1.abs() > 1e-9 * sl.sec.t * mu0.abs() { mu1 / mu0 } else { 0.0 };
+    const I3: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let blocks: Vec<NodeBlock> = (sl.sg.t_cd.iter())
+        .map(|t| {
+            let n = sl.sg.normal;
+            // Normal in the grid's displacement frame (columns of `t`).
+            let c = [0, 1, 2].map(|j| t[0][j] * n[0] + t[1][j] * n[1] + t[2][j] * n[2]);
+            NodeBlock::Grid6 { r: I3, w: c.map(|v| if v.abs() < 1e-4 { 0.0 } else { z * v }), t_cd: I3 }
+        })
+        .collect();
+    sl.m.congruence(&build_transform(&blocks))
 }
 
 fn shell_global(sl: ShellLocal, coupmass: i32) -> ElemMatrices {
     let t = shell_transform(&sl.sg);
-    let m = if coupmass > 0 { sl.m.congruence(&t) } else { sl.m.congruence(&shell_transform_lumped(&sl.sg)) };
+    let m = if coupmass > 0 { sl.m.congruence(&t) } else { shell_lumped_mass(&sl) };
     ElemMatrices { k: Some(sl.k.congruence(&t)), m: Some(m), dofs: sl.sg.dofs }
 }
 
@@ -498,7 +541,9 @@ fn section_matrix(sec: &ShellSection) -> DMat {
     c
 }
 
-fn shear_matrix(sec: &ShellSection, area: f64, stenberg_h2: Option<f64>) -> DMat {
+/// Transverse shear stiffness for an element with squared size `h2[i]` along local axis `i`.
+/// `stenberg_h2` (largest edge squared) turns on the `CTRIA3` stabilization.
+fn shear_matrix(sec: &ShellSection, h2: [f64; 2], stenberg_h2: Option<f64>) -> DMat {
     let mut ds = DMat::zeros(2, 2);
     if !sec.has_bending {
         return ds;
@@ -516,10 +561,16 @@ fn shear_matrix(sec: &ShellSection, area: f64, stenberg_h2: Option<f64>) -> DMat
             }
         }
         None => {
-            let dmax = sec.d[0][0].max(sec.d[1][1]).max(1e-300);
-            let pen = 1e3 * 12.0 * dmax / area.max(1e-300);
-            ds.set(0, 0, pen);
-            ds.set(1, 1, pen);
+            for i in 0..2 {
+                // Bending stiffness about the neutral plane, so that ZOFFS does not change it.
+                let (a, b, d) = (sec.a[i][i], sec.b[i][i], sec.d[i][i]);
+                let d0 = if a > 0.0 { d - b * b / a } else { d };
+                let pen = match stenberg_h2 {
+                    Some(h2) => RIGID_SHEAR_T3 / MITC3_STENBERG_ALPHA * d0 / h2,
+                    None => RIGID_SHEAR_Q4 * 12.0 * d0 / h2[i],
+                };
+                ds.set(i, i, pen);
+            }
         }
     }
     ds
@@ -619,6 +670,23 @@ fn q4_rows(xy: &[[f64; 2]], xi: f64, eta: f64) -> (PointB, DMat, f64) {
     (pb, bs, det)
 }
 
+/// Rows `(6 x 4)` of the incompatible membrane modes `u, v ~ {1 - xi^2, 1 - eta^2}`. As in
+/// Taylor-Beresford-Wilson QM6, derivatives use the Jacobian at the center, scaled by
+/// `det0 / det`, so they integrate to zero and the patch test holds on any shape. They vanish
+/// at the center, where stresses are recovered.
+fn q4_incompatible_rows(j0inv: &[[f64; 2]; 2], ratio: f64, xi: f64, eta: f64) -> DMat {
+    let mut g = DMat::zeros(6, 4);
+    for (m, dp) in [[-2.0 * xi, 0.0], [0.0, -2.0 * eta]].iter().enumerate() {
+        let dx = ratio * (j0inv[0][0] * dp[0] + j0inv[0][1] * dp[1]);
+        let dy = ratio * (j0inv[1][0] * dp[0] + j0inv[1][1] * dp[1]);
+        g.set(0, 2 * m, dx);
+        g.set(1, 2 * m + 1, dy);
+        g.set(2, 2 * m, dy);
+        g.set(2, 2 * m + 1, dx);
+    }
+    g
+}
+
 struct ShellLocal {
     sg: ShellGeom,
     sec: ShellSection,
@@ -631,8 +699,6 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
     let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs, &el.corner_t, 4)?;
     let c6 = section_matrix(&sec);
     let gp = crate::util::gauss_legendre(2);
-    // element area for shear penalty
-    let mut area = 0.0;
     for a in 0..2 {
         for b in 0..2 {
             let (_, dxi, deta) = q4_shape(gp.0[a], gp.0[b]);
@@ -643,11 +709,19 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
                     format!("CQUAD4 {} has a non-positive Jacobian (check grid ordering / convexity).", el.eid),
                 ));
             }
-            area += det * gp.1[a] * gp.1[b];
         }
     }
-    let ds = shear_matrix(&sec, area, None);
+    let (_, dxi, deta) = q4_shape(0.0, 0.0);
+    let j0 = q4_jac(&sg.xy, &dxi, &deta);
+    let h2 = [0, 1].map(|d| 4.0 * (j0[0][d] * j0[0][d] + j0[1][d] * j0[1][d]));
+    let ds = shear_matrix(&sec, h2, None);
     let gam = drilling_gamma(&sec, model.params.k6rot);
+    // Incompatible membrane modes (QM6): `eps += G a`, with `a` condensed below. They need a
+    // membrane stiffness to act on.
+    let qm6 = sec.a[0][0] > 0.0 && sec.a[2][2] > 0.0;
+    let (j0inv, det0) = inv2(&j0);
+    let mut kaa = DMat::zeros(4, 4);
+    let mut kau = DMat::zeros(4, 24);
     let mut k = DMat::zeros(24, 24);
     let mut m = DMat::zeros(24, 24);
     let mut lump = [0.0f64; 4];
@@ -662,6 +736,13 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
             bmb.data[72..].copy_from_slice(&pb.bb.data);
             k.add_btdb(&bmb, &c6, dv);
             k.add_btdb(&bs, &ds, dv);
+            if qm6 {
+                let g = q4_incompatible_rows(&j0inv, det0 / det, xi, eta);
+                let gtc = g.transpose().matmul(&c6);
+                let (aa, au) = (gtc.matmul(&g), gtc.matmul(&bmb));
+                kaa.data.iter_mut().zip(&aa.data).for_each(|(x, y)| *x += dv * y);
+                kau.data.iter_mut().zip(&au.data).for_each(|(x, y)| *x += dv * y);
+            }
             if gam > 0.0 {
                 for i in 0..24 {
                     if pb.drill[i] == 0.0 {
@@ -688,6 +769,13 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
                 m.set(6 * i + d, 6 * i + d, sec.mu0 * lump[i]);
             }
         }
+    }
+    if qm6 {
+        let a = lu_solve(&kaa, &kau).ok_or_else(|| {
+            NastranError::fatal_2101("EMG", format!("CQUAD4 {}: singular incompatible-mode block.", el.eid))
+        })?;
+        let red = kau.transpose().matmul(&a);
+        k.data.iter_mut().zip(&red.data).for_each(|(x, y)| *x -= y);
     }
     k.symmetrize();
     Ok(ShellLocal { sg, sec, k, m })
@@ -746,7 +834,7 @@ fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
     for (a, b) in [(0, 1), (1, 2), (2, 0)] {
         h2 = h2.max((xy[b][0] - xy[a][0]).powi(2) + (xy[b][1] - xy[a][1]).powi(2));
     }
-    let ds = shear_matrix(&sec, 0.5 * area2, Some(h2));
+    let ds = shear_matrix(&sec, [h2; 2], Some(h2));
     let gam = drilling_gamma(&sec, model.params.k6rot);
     let mut k = DMat::zeros(18, 18);
     let mut m = DMat::zeros(18, 18);
@@ -799,11 +887,10 @@ fn recover(sl: &ShellLocal, t: &DMat, bm: &DMat, bb: &DMat, u_e: &[f64]) -> Vec<
     let kap = bb.matvec(&ul);
     let mut out = Vec::with_capacity(3 * sl.sec.recovery.len());
     for rp in &sl.sec.recovery {
-        let e = [eps[0] + rp.z * kap[0], eps[1] + rp.z * kap[1], eps[2] + rp.z * kap[2]];
         let mut sig = [0.0; 3];
         for i in 0..3 {
             for j in 0..3 {
-                sig[i] += rp.q_elem[i][j] * e[j];
+                sig[i] += rp.q_m[i][j] * eps[j] + rp.q_k[i][j] * kap[j];
             }
         }
         if let Some(th) = rp.ply_angle {
@@ -983,7 +1070,7 @@ mod tests {
         assert!((coupling - 2700.0 * 0.01 * 0.02 * 2.0).abs() < 1e-9);
     }
 
-    /// Lumped shell mass is translational only: a flat element outside the Basic XY plane
+    /// Without an offset, lumped shell mass is translational only: a flat element outside the Basic XY plane
     /// (round-off warping height `h ~ 1e-17`) must keep its rotational mass rows exactly zero.
     #[test]
     fn lumped_mass_rotational_rows_exactly_zero_out_of_xy_plane() {

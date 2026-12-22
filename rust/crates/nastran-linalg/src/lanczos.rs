@@ -734,6 +734,12 @@ pub(crate) fn m_orthonormalize_block(
     let q_out = &vs * &t;
     // Recompute M * q_out fresh so mq never accumulates floating-point subtraction drift
     let mq_out = apply_mass(m_aa, m_idx_opt, q_out.as_ref());
+    // Dividing by a small `sqrt(s)` magnifies round-off by `smax / s`, up to 1e-4 here. A second
+    // pass on the now well-conditioned block restores orthonormality; without it, Rayleigh-Ritz
+    // residuals stall at that level.
+    if keep.iter().any(|&i| s[i] < 1e-3 * smax) {
+        return m_orthonormalize_block(m_aa, m_idx_opt, m_scale, q_out.as_ref(), mq_out.as_ref());
+    }
     (q_out, mq_out)
 }
 

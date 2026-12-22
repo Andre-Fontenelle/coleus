@@ -360,7 +360,14 @@ fn beam_setup(
             k_ab.set(i, j, k_ab12[i][j]);
         }
     }
-    let t_n = local_offset_transform(n, n_off);
+    // Neutral-axis offset: the axial force and the bending moments act at (N1, N2), but the
+    // transverse shear acts through the shear center. So only the axial displacement couples,
+    // `u_na = u + N2 theta_y - N1 theta_z`. (The mass offset below is a full rigid link.)
+    let mut t_n = DMat::identity(n);
+    for o in [0, 6] {
+        t_n.set(o, o + 4, p.n2);
+        t_n.set(o, o + 5, -p.n1);
+    }
     let mut k_loc = k_ab.congruence(&t_n);
 
     // Torsion about the shear center (Saint-Venant + optional Vlasov warping).

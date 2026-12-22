@@ -151,11 +151,49 @@ fn resolve_blank_comps(
     });
 }
 
+/// `SPC1,SID,C,first,THRU,last`, kept until all points are known.
+struct Spc1Range {
+    sid: u32,
+    first: u32,
+    last: u32,
+    step: u32,
+    comps: Vec<u8>,
+}
+
+/// Expand SPC1 THRU ranges. The two ends must exist (a missing one is refused later, like any
+/// other named point); points missing between them are skipped with a warning.
+fn expand_spc1_ranges(
+    ranges: &[Spc1Range],
+    grids: &HashMap<u32, (u32, [f64; 3])>,
+    spoints: &HashSet<u32>,
+    spc_sets: &mut HashMap<u32, Vec<(u32, Vec<u8>)>>,
+    warnings: &mut Vec<String>,
+) {
+    for r in ranges {
+        let entry = spc_sets.entry(r.sid).or_default();
+        let mut skipped = 0usize;
+        for gid in (r.first..=r.last).step_by(r.step as usize) {
+            if gid == r.first || gid == r.last || grids.contains_key(&gid) || spoints.contains(&gid) {
+                entry.push((gid, r.comps.clone()));
+            } else {
+                skipped += 1;
+            }
+        }
+        if skipped > 0 {
+            warnings.push(format!(
+                "SPC1 {}: {skipped} point(s) in the range {} THRU {} do not exist and were skipped.",
+                r.sid, r.first, r.last
+            ));
+        }
+    }
+}
+
 fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, NastranError> {
     let lexed = lex_deck(lines)?;
     let cc = parse_case_control(&lexed.case_control_lines)?;
 
     let mut warnings = lexed.warnings;
+    warnings.extend(cc.warnings.iter().cloned());
     let mut base = Model::default();
     base.title = cc.title.clone();
 
@@ -163,11 +201,13 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
     let mut absolute_conm2s: Vec<usize> = Vec::new();
     let mut grid_coords: HashMap<u32, (u32, [f64; 3])> = HashMap::new();
     let mut spc_sets: HashMap<u32, Vec<(u32, Vec<u8>)>> = HashMap::new();
+    let mut spc1_ranges: Vec<Spc1Range> = Vec::new();
     let mut spcadd_sets: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut mpc_sets: HashMap<u32, Vec<MpcEquation>> = HashMap::new();
     let mut mpcadd_sets: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut suport1_sets: HashMap<u32, Vec<(u32, Vec<u8>)>> = HashMap::new();
     let mut eigrl_sets: HashMap<u32, EigrlCard> = HashMap::new();
+    let mut used_ids: HashSet<(&'static str, u32)> = HashSet::new();
     let mut bulk_params = ModelParams::default();
 
     for card in &lexed.bulk_cards {
@@ -178,11 +218,13 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
             &mut absolute_conm2s,
             &mut grid_coords,
             &mut spc_sets,
+            &mut spc1_ranges,
             &mut spcadd_sets,
             &mut mpc_sets,
             &mut mpcadd_sets,
             &mut suport1_sets,
             &mut eigrl_sets,
+            &mut used_ids,
             &mut bulk_params,
             &mut warnings,
         )?;
@@ -190,6 +232,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
 
     // Blank/0 components depend on whether the ID is a scalar point, known only now.
     let spoints: HashSet<u32> = base.spoint_ids.iter().copied().collect();
+    expand_spc1_ranges(&spc1_ranges, &grid_coords, &spoints, &mut spc_sets, &mut warnings);
     resolve_blank_comps(&mut base.omits, &spoints, "OMIT/OMIT1", &mut warnings);
     resolve_blank_comps(&mut base.suports, &spoints, "SUPORT", &mut warnings);
     let mut sids: Vec<u32> = spc_sets.keys().copied().collect();
@@ -352,8 +395,16 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
                     format!("SUBCASE {} references undefined METHOD (EIGRL) set {mid}.", sc.id),
                 )
             })?
-        } else if eigrl_sets.len() == 1 {
-            *eigrl_sets.values().next().unwrap()
+        } else if let (1, Some((sid, only))) = (eigrl_sets.len(), eigrl_sets.iter().next()) {
+            warnings.push(format!("SUBCASE {}: no METHOD command; using the only EIGRL card, SID {sid}.", sc.id));
+            *only
+        } else if !eigrl_sets.is_empty() {
+            let mut sids: Vec<u32> = eigrl_sets.keys().copied().collect();
+            sids.sort_unstable();
+            return Err(NastranError::fatal_2101(
+                "IFP",
+                format!("SUBCASE {} has no METHOD command to select one of the EIGRL sets {sids:?}.", sc.id),
+            ));
         } else {
             EigrlCard::default()
         };
@@ -391,16 +442,43 @@ fn parse_bulk_card(
     absolute_conm2s: &mut Vec<usize>,
     grid_coords: &mut HashMap<u32, (u32, [f64; 3])>,
     spc_sets: &mut HashMap<u32, Vec<(u32, Vec<u8>)>>,
+    spc1_ranges: &mut Vec<Spc1Range>,
     spcadd_sets: &mut HashMap<u32, Vec<u32>>,
     mpc_sets: &mut HashMap<u32, Vec<MpcEquation>>,
     mpcadd_sets: &mut HashMap<u32, Vec<u32>>,
     suport1_sets: &mut HashMap<u32, Vec<(u32, Vec<u8>)>>,
     eigrl_sets: &mut HashMap<u32, EigrlCard>,
+    used_ids: &mut HashSet<(&'static str, u32)>,
     bulk_params: &mut ModelParams,
     warnings: &mut Vec<String>,
 ) -> Result<(), NastranError> {
     let f = &card.fields;
     let get = |idx: usize| f.get(idx).map(|s| s.trim()).unwrap_or("");
+    let mut claim = |kind: &'static str, id: u32| -> Result<(), NastranError> {
+        if used_ids.insert((kind, id)) {
+            return Ok(());
+        }
+        Err(NastranError::fatal_2101(
+            "IFP",
+            format!("Duplicate {kind} ID {id} on {} (line {}); an earlier card already uses it.", card.name, card.line_no),
+        ))
+    };
+    // Property IDs are unique across all property cards, material IDs across all materials.
+    match card.name.as_str() {
+        "PBAR" | "PBEAM" | "PROD" | "PBUSH" | "PSHELL" | "PCOMP" | "PSOLID" => {
+            claim("property", parse_nastran_u32(get(0))?)?;
+        }
+        "PELAS" => {
+            for i in [0, 4] {
+                if !get(i).is_empty() {
+                    claim("property", parse_nastran_u32(get(i))?)?;
+                }
+            }
+        }
+        "MAT1" | "MAT8" => claim("material", parse_nastran_u32(get(0))?)?,
+        "EIGRL" => claim("EIGRL set", parse_nastran_u32(get(0))?)?,
+        _ => {}
+    }
 
     match card.name.as_str() {
         "GRID" => {
@@ -466,7 +544,12 @@ fn parse_bulk_card(
                 (Some(e), None, Some(nu)) => (e, None, nu),
                 (Some(e), Some(g), None) => (e, None, e / (2.0 * g) - 1.0),
                 (None, Some(g), Some(nu)) => (2.0 * g * (1.0 + nu), None, nu),
-                (Some(e), None, None) => (e, None, 0.3),
+                (Some(_), None, None) => {
+                    return Err(NastranError::fatal_2101(
+                        "IFP",
+                        format!("MAT1 {mid} (line {}): G and NU are both blank; give at least one of them.", card.line_no),
+                    ));
+                }
                 _ => {
                     return Err(NastranError::fatal_2101(
                         "IFP",
@@ -584,11 +667,14 @@ fn parse_bulk_card(
         "SPC1" => {
             let sid = parse_nastran_u32(get(0))?;
             let comps = parse_dof_comps(get(1))?;
-            let mut gids = Vec::new();
-            parse_id_list_with_thru(f, 2, &mut gids)?;
             let entry = spc_sets.entry(sid).or_default();
-            for gid in gids {
-                entry.push((gid, comps.clone()));
+            for item in parse_id_items(f, 2)? {
+                match item {
+                    IdItem::One(gid) => entry.push((gid, comps.clone())),
+                    IdItem::Range { first, last, step } => {
+                        spc1_ranges.push(Spc1Range { sid, first, last, step, comps: comps.clone() });
+                    }
+                }
             }
         }
         "SPCADD" => {
@@ -616,7 +702,20 @@ fn parse_bulk_card(
                     if !gs.is_empty() {
                         let gid = parse_nastran_u32(gs)?;
                         // 0 = blank, checked once it is known whether `gid` is a scalar point.
-                        let comp = parse_dof_comps(get(i_c))?.first().copied().unwrap_or(0);
+                        let comp = match parse_dof_comps(get(i_c))?[..] {
+                            [] => 0,
+                            [c] => c,
+                            _ => {
+                                return Err(NastranError::fatal_2101(
+                                    "IFP",
+                                    format!(
+                                        "MPC {sid} (line {}): component '{}' of grid {gid} must be a single digit; write one term per component.",
+                                        card.line_no,
+                                        get(i_c)
+                                    ),
+                                ));
+                            }
+                        };
                         let coeff = parse_nastran_f64(get(i_a))?;
                         terms.push(MpcTerm { gid, comp, coeff });
                     }
@@ -689,6 +788,9 @@ fn parse_bulk_card(
             } else {
                 Some(parse_nastran_u32(get(3))? as usize)
             };
+            // V1, V2 and ND all blank mean the lowest root only (Autodesk Nastran Reference,
+            // EIGRL, remark 6). `EigrlCard::default()` still means all modes for API callers.
+            let nd = if v1.is_none() && v2.is_none() { nd.or(Some(1)) } else { nd };
             let maxset = if get(5).is_empty() {
                 7
             } else {
@@ -1204,23 +1306,26 @@ fn parse_pbeam(
     Ok(())
 }
 
-/// Parse an ID list starting at `start_idx`, expanding NASTRAN `A THRU B [BY S]` ranges.
-fn parse_id_list_with_thru(
-    fields: &[String],
-    start_idx: usize,
-    out: &mut Vec<u32>,
-) -> Result<(), NastranError> {
+/// One entry of an ID list: a single ID, or `A THRU B [BY S]`.
+enum IdItem {
+    One(u32),
+    Range { first: u32, last: u32, step: u32 },
+}
+
+/// Parse an ID list starting at `start_idx`.
+fn parse_id_items(fields: &[String], start_idx: usize) -> Result<Vec<IdItem>, NastranError> {
     let toks: Vec<&str> = fields
         .iter()
         .skip(start_idx)
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .collect();
+    let mut items = Vec::new();
     let mut i = 0usize;
     while i < toks.len() {
-        let a = parse_nastran_u32(toks[i])?;
+        let first = parse_nastran_u32(toks[i])?;
         if i + 2 < toks.len() && toks[i + 1].eq_ignore_ascii_case("THRU") {
-            let b = parse_nastran_u32(toks[i + 2])?;
+            let last = parse_nastran_u32(toks[i + 2])?;
             let mut step = 1u32;
             if i + 4 < toks.len() && toks[i + 3].eq_ignore_ascii_case("BY") {
                 step = parse_nastran_u32(toks[i + 4])?.max(1);
@@ -1228,17 +1333,25 @@ fn parse_id_list_with_thru(
             } else {
                 i += 3;
             }
-            let mut cur = a;
-            while cur <= b {
-                out.push(cur);
-                match cur.checked_add(step) {
-                    Some(next) => cur = next,
-                    None => break,
-                }
-            }
+            items.push(IdItem::Range { first, last, step });
         } else {
-            out.push(a);
+            items.push(IdItem::One(first));
             i += 1;
+        }
+    }
+    Ok(items)
+}
+
+/// Parse an ID list starting at `start_idx`, expanding NASTRAN `A THRU B [BY S]` ranges.
+fn parse_id_list_with_thru(
+    fields: &[String],
+    start_idx: usize,
+    out: &mut Vec<u32>,
+) -> Result<(), NastranError> {
+    for item in parse_id_items(fields, start_idx)? {
+        match item {
+            IdItem::One(id) => out.push(id),
+            IdItem::Range { first, last, step } => out.extend((first..=last).step_by(step as usize)),
         }
     }
     Ok(())

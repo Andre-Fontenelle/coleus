@@ -14,6 +14,18 @@ use nastran_linalg::{
 
 use crate::smp::SparseSmpResult;
 
+/// Largest reciprocal condition number of the equilibrated `K_ll` that counts as singular.
+///
+/// Mesh refinement alone lowers this number (as `n^-4` for a beam of `n` elements: 4e-12 at 400,
+/// 2e-16 at 3000), so the limit has to sit at round-off. Models with a free rigid-body motion
+/// (beams, arcs and plates of 10 to 3000 elements, SI and mm) stay below 3e-17.
+const SINGULAR_RCOND: f64 = 1e-16;
+/// The same for the smallest to largest eigenvalue ratio on the dense path (at most a few
+/// hundred DOFs), where the eigensolver adds round-off: singular below 2e-16, valid above 1e-12.
+const SINGULAR_EIG_RATIO: f64 = 1e-15;
+/// Largest [`grounding_ratio`] of stress-free motions. Free models reach 2e-16.
+const EPSILON_LIMIT: f64 = 1e-15;
+
 /// Output of Step 7 (`RBMG1`–`RBMG4`).
 #[derive(Clone, Debug)]
 pub struct RbmgResult {
@@ -130,6 +142,48 @@ where
     }
 }
 
+/// Largest entry of `X = R^T K R` relative to the forces that cancel in it, `|R|^T |K| |R|`,
+/// where `R = [I; DM]` holds the rigid-body motions of all a-set DOFs.
+///
+/// Entry by entry, so forces and moments are never compared with each other: the ratio does not
+/// depend on units. A relative error `e` in the entries of `K` changes it by at most `e`, so
+/// stress-free motions give round-off, whatever the mesh density or the lever arms.
+fn grounding_ratio(k_aa: &SymCsc<u32>, r_in_a: &[usize], l_in_a: &[usize], dm: &Mat<f64>, x: &Mat<f64>) -> f64 {
+    let nr = r_in_a.len();
+    let mut r_abs = Mat::<f64>::zeros(k_aa.nrows, nr);
+    for c in 0..nr {
+        r_abs[(r_in_a[c], c)] = 1.0;
+        for (l, &a) in l_in_a.iter().enumerate() {
+            r_abs[(a, c)] = dm[(l, c)].abs();
+        }
+    }
+    let mut scale = Mat::<f64>::zeros(nr, nr);
+    for q in 0..k_aa.nrows {
+        for idx in k_aa.col_ptr[q] as usize..k_aa.col_ptr[q + 1] as usize {
+            let p = k_aa.row_idx[idx] as usize;
+            let v = k_aa.values[idx].abs();
+            for i in 0..nr {
+                for j in 0..nr {
+                    let mut s = r_abs[(p, i)] * r_abs[(q, j)];
+                    if p != q {
+                        s += r_abs[(q, i)] * r_abs[(p, j)];
+                    }
+                    scale[(i, j)] += v * s;
+                }
+            }
+        }
+    }
+    let mut max = 0.0f64;
+    for i in 0..nr {
+        for j in 0..nr {
+            if x[(i, j)] != 0.0 {
+                max = max.max(x[(i, j)].abs() / scale[(i, j)]);
+            }
+        }
+    }
+    max
+}
+
 /// Run Step 7 (`RBMG1`–`RBMG4`).
 ///
 /// For `n_a <= dense_threshold`, uses exact dense equilibrated `eigh` + `lblt` solve.
@@ -206,7 +260,7 @@ pub fn step7_rigid_body_support(
             .fold(0.0f64, f64::max)
             .max(1e-300);
         let kll_min = kll_eigs.iter().map(|v| v.abs()).fold(f64::INFINITY, f64::min);
-        if kll_min <= 1e-11 * kll_scale {
+        if kll_min <= SINGULAR_EIG_RATIO * kll_scale {
             return Err(NastranError::fatal_module(
                 "RBMG2",
                 "Supported elastic stiffness K_ll is singular — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions.",
@@ -243,13 +297,13 @@ pub fn step7_rigid_body_support(
 
         match FaerSpdCholesky::factorize(sym_taken, &k_tilde_eq, par, memory_budget_bytes) {
             Ok(fac) => {
-                // Hager–Higham 1-norm condition check on equilibrated K_ll (<= 1e-11 => singular)
+                // Hager–Higham 1-norm condition check on equilibrated K_ll
                 let rcond = hager_higham_rcond(&k_tilde_eq, |m| fac.solve_in_place(m), &is_r_dof);
-                if rcond <= 1e-11 {
+                if rcond <= SINGULAR_RCOND {
                     return Err(NastranError::fatal_module(
                         "RBMG2",
                         format!(
-                            "Supported elastic stiffness K_ll is singular (Hager-Higham rcond={rcond:.2e} <= 1e-11) — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions."
+                            "Supported elastic stiffness K_ll is singular (Hager-Higham rcond={rcond:.2e} <= {SINGULAR_RCOND:.0e}) — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions."
                         ),
                     ));
                 }
@@ -276,11 +330,11 @@ pub fn step7_rigid_body_support(
                     ));
                 }
                 let rcond = hager_higham_rcond(&k_tilde_eq, |m| mf_fac.solve_in_place(m), &is_r_dof);
-                if rcond <= 1e-11 {
+                if rcond <= SINGULAR_RCOND {
                     return Err(NastranError::fatal_module(
                         "RBMG2",
                         format!(
-                            "Supported elastic stiffness K_ll is singular (Hager-Higham rcond={rcond:.2e} <= 1e-11) — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions."
+                            "Supported elastic stiffness K_ll is singular (Hager-Higham rcond={rcond:.2e} <= {SINGULAR_RCOND:.0e}) — SUPORT (r-set) is under-determined and does not restrain all rigid-body motions."
                         ),
                     ));
                 }
@@ -307,17 +361,7 @@ pub fn step7_rigid_body_support(
     k_rl_sp.spmv_dense(dm.as_ref(), k_rl_dm.as_mut());
     let x_error = symmetrize_dense((&k_rr + &k_rl_dm).as_ref());
 
-    let mut k_scale = 1e-30f64;
-    for i in 0..nr {
-        k_scale = k_scale.max(k_rr[(i, i)].abs());
-    }
-    let mut x_max = 0.0f64;
-    for i in 0..nr {
-        for j in 0..nr {
-            x_max = x_max.max(x_error[(i, j)].abs());
-        }
-    }
-    let max_epsilon = x_max / k_scale;
+    let max_epsilon = grounding_ratio(&smp.k_aa, &r_in_a, &l_in_a, &dm, &x_error);
 
     let (passed, status_msg) = if nr > max_nonredundant_r {
         (
@@ -326,15 +370,15 @@ pub fn step7_rigid_body_support(
                 "FAIL (redundant SUPORT: {nr} > {max_nonredundant_r} DOFs; ε = {max_epsilon:.3e})"
             ),
         )
-    } else if max_epsilon < 1e-10 {
+    } else if max_epsilon < EPSILON_LIMIT {
         (
             true,
-            format!("PASS (ε = {max_epsilon:.3e} < 1e-10 — stress-free rigid-body modes)"),
+            format!("PASS (ε = {max_epsilon:.3e} < {EPSILON_LIMIT:.0e} — stress-free rigid-body modes)"),
         )
     } else {
         (
             false,
-            format!("FAIL (ε = {max_epsilon:.3e} >= 1e-10 — over-constrained or grounded!)"),
+            format!("FAIL (ε = {max_epsilon:.3e} >= {EPSILON_LIMIT:.0e} — over-constrained or grounded!)"),
         )
     };
 

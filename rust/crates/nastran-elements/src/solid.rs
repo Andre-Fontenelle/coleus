@@ -310,14 +310,25 @@ fn cart_derivs(jinv: &M3, d: &[[f64; 3]]) -> Vec<[f64; 3]> {
         .collect()
 }
 
+/// Limit below which a Jacobian determinant counts as non-positive.
+fn min_jacobian(x: &[[f64; 3]]) -> f64 {
+    1e-12 * norm3(sub3(x[1], x[0])).max(1e-300).powi(3)
+}
+
+/// The Jacobian must be positive at every point where stiffness, mass or stress is evaluated.
+/// Elsewhere (the nodes) a non-positive value only gives a warning, see [`solid_quality_warnings`].
 fn check_jacobians(s: &SolidSetup, eid: u32) -> Result<(), NastranError> {
     let card = s.kind.card_name();
-    let pts: Vec<[f64; 3]> = rule(s.kind, false).into_iter().map(|(p, _)| p).chain(node_naturals(s.kind)).collect();
-    let scale = norm3(sub3(s.x[1], s.x[0])).max(1e-300);
-    for p in pts {
+    let centroid = match s.kind {
+        SolidKind::Hexa8 | SolidKind::Hexa20 => [0.0; 3],
+        SolidKind::Penta6 | SolidKind::Penta15 => [1.0 / 3.0, 1.0 / 3.0, 0.0],
+        SolidKind::Tetra4 | SolidKind::Tetra10 => [0.25; 3],
+    };
+    let points = rule(s.kind, false).into_iter().chain(rule(s.kind, true)).map(|(p, _)| p);
+    for p in points.chain([centroid]) {
         let (_, d) = shape(s.kind, p);
         let det = crate::util::det3(&jacobian(&s.x, &d));
-        if !(det > 1e-12 * scale * scale * scale) {
+        if !(det > min_jacobian(&s.x)) {
             return Err(NastranError::fatal_2101(
                 "EMG",
                 format!(
@@ -514,19 +525,34 @@ pub fn csolid_stresses_modes(
 
 /// Mid-side node placement warnings (offset from edge midpoint > 25% of edge length).
 pub fn solid_quality_warnings(el: &CSolid, geom: &ResolvedGeometry) -> Vec<String> {
+    let mut out = Vec::new();
+    let pos = |g: u32| geom.gid_to_idx.get(&g).map(|&i| geom.grid_basic_xyz[i]);
+    if let Some(x) = el.nodes.iter().map(|&g| pos(g)).collect::<Option<Vec<_>>>()
+        && x.len() == node_naturals(el.kind).len()
+    {
+        let worst = node_naturals(el.kind)
+            .into_iter()
+            .map(|p| crate::util::det3(&jacobian(&x, &shape(el.kind, p).1)))
+            .fold(f64::INFINITY, f64::min);
+        if !(worst > min_jacobian(&x)) {
+            out.push(format!(
+                "USER WARNING (EMG): {} {} is badly distorted: the Jacobian determinant is {worst:.3e} at a node. It is positive at all integration points, so the element is used.",
+                el.kind.card_name(),
+                el.eid
+            ));
+        }
+    }
     let edges: &[(usize, usize)] = match el.kind {
         SolidKind::Hexa20 => &HEX20_EDGES,
         SolidKind::Penta15 => &PENTA15_EDGES,
         SolidKind::Tetra10 => &TETRA10_EDGES,
-        _ => return Vec::new(),
+        _ => return out,
     };
     let nc = match el.kind {
         SolidKind::Hexa20 => 8,
         SolidKind::Penta15 => 6,
         _ => 4,
     };
-    let pos = |g: u32| geom.gid_to_idx.get(&g).map(|&i| geom.grid_basic_xyz[i]);
-    let mut out = Vec::new();
     for (k, &(i, j)) in edges.iter().enumerate() {
         let (Some(a), Some(b), Some(m)) = (pos(el.nodes[i]), pos(el.nodes[j]), pos(el.nodes[nc + k])) else {
             continue;

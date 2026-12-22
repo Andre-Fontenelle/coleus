@@ -87,12 +87,12 @@ pub fn format_f06_output(model: &Model, res: &Sol103Result, print_all_modes: boo
         );
         let _ = writeln!(
             out,
-            "  Total Weight/Mass: {:.6}   |   Center of Gravity (CG): ({:.6}, {:.6}, {:.6})",
+            "  Total Weight/Mass: {:.6E}   |   Center of Gravity (CG): ({:.6E}, {:.6E}, {:.6E})",
             res.total_mass_input_units, c[0], c[1], c[2]
         );
         let _ = writeln!(
             out,
-            "  Principal Inertias about CG: ({:.6}, {:.6}, {:.6})",
+            "  Principal Inertias about CG: ({:.6E}, {:.6E}, {:.6E})",
             pi[0], pi[1], pi[2]
         );
     }
@@ -156,16 +156,18 @@ pub fn format_f06_output(model: &Model, res: &Sol103Result, print_all_modes: boo
                 out,
                 "    POINT ID.  TYPE          T1            T2            T3            R1            R2            R3"
             );
-            for gi in 0..model.grids.len() {
-                let gid = model.grids.ids[gi];
-                let base = gi * 6;
-                let _ = write!(out, "    {gid:8}    G  ");
-                for c in 0..6 {
-                    let v = res.phi_g_col_major[i * res.n_g_dofs + base + c];
+            let col = &res.phi_g_col_major[i * res.n_g_dofs..(i + 1) * res.n_g_dofs];
+            let mut g = 0usize;
+            while g < col.len() {
+                let (id, _, is_spoint) = res.g_dof_map[g];
+                let (kind, width) = if is_spoint { ('S', 1) } else { ('G', 6) };
+                let _ = write!(out, "    {id:8}    {kind}  ");
+                for &v in &col[g..g + width] {
                     let v = if v.abs() < 1e-12 { 0.0 } else { v };
                     let _ = write!(out, "{v:14.6E}");
                 }
                 let _ = writeln!(out);
+                g += width;
             }
         }
     }
@@ -184,6 +186,18 @@ pub fn format_f06_output(model: &Model, res: &Sol103Result, print_all_modes: boo
         let _ = write!(out, "  {}={:.4e}", DOF_LABELS[d], meff_sum[d]);
     }
     let _ = writeln!(out);
+
+    for req in &model.output_requests {
+        let place = match req.as_str() {
+            "DISP" => continue,
+            "SPCFORCES" => "The values are in the q_g array of the binary results and in the op2 file.",
+            "ELFORCE" => "The values are in the oef_* arrays of the binary results.",
+            "STRESS" => "The values are in the oes_* arrays of the binary results.",
+            "MEFFMASS" => "Only the total is printed above; the values per mode are in the effective_mass array of the binary results.",
+            _ => "This solver does not compute it.",
+        };
+        let _ = writeln!(out, "  *** NOTICE: {req} was requested, but its table is not written to the f06. {place}");
+    }
 
     out
 }

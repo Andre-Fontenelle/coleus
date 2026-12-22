@@ -161,7 +161,7 @@ def test_r3_m3_consistent_mass_meffmass_sum_rule_and_doc():
     actual_sum = np.sum(r_c.sdr2.effective_mass, axis=0)
     assert np.allclose(actual_sum, exact_sum, rtol=1e-12, atol=1e-12)
 
-    md = Path("NASTRAN_SOL103_REVIEW.md").read_text(encoding="utf-8")
+    md = Path("docs/NASTRAN_SOL103_REVIEW.md").read_text(encoding="utf-8")
     assert "M_{fs} D_s" in md
 
 

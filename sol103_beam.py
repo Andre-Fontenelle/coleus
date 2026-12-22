@@ -863,6 +863,13 @@ def step6_guyan_reduction(uset: USetTable, sce: SCEData) -> SMPData:
 # (NASTRAN DMAP Modules: RBMG1, RBMG2, RBMG3, RBMG4)
 # =============================================================================
 
+# Limits at round-off level: mesh refinement alone lowers the conditioning of K_ll (as n^-4 for a
+# beam of n elements), and stress-free rigid-body motions give a grounding ratio up to 2e-16.
+# Same values as in rust/crates/nastran-sol103/src/rbmg.rs.
+RBMG_SINGULAR_RATIO = 1e-15
+RBMG_EPSILON_LIMIT = 1e-15
+
+
 @dataclass
 class RBMGData:
     active: bool
@@ -939,7 +946,7 @@ def step7_rigid_body_support(uset: USetTable, smp: SMPData) -> RBMGData:
     # RBMG2: Unit-invariant equilibrated check of K_ll nonsingularity (catches under-determined SUPORT)
     kll_eigs, _ = _equilibrated_eigh(K_ll)
     kll_scale = max(float(np.max(np.abs(kll_eigs))), 1e-300)
-    if float(np.min(np.abs(kll_eigs))) <= 1e-11 * kll_scale:
+    if float(np.min(np.abs(kll_eigs))) <= RBMG_SINGULAR_RATIO * kll_scale:
         raise ValueError(
             "USER FATAL MESSAGE (RBMG2): Supported elastic stiffness K_ll is singular — "
             "SUPORT (r-set) is under-determined and does not restrain all rigid-body motions."
@@ -948,18 +955,23 @@ def step7_rigid_body_support(uset: USetTable, smp: SMPData) -> RBMGData:
     # RBMG3: Solve K_ll D = -K_lr and evaluate check X = K_rr + K_rl D
     DM = la.solve(K_ll, -K_lr, assume_a="sym")
     X_error = symmetrize(K_rr + K_rl @ DM)
-    k_scale = max(float(np.max(np.abs(np.diag(K_rr)))), 1e-30)
-    max_eps = float(np.max(np.abs(X_error)) / k_scale)
+    # Compare each entry of X = R^T K R (R = [I; D]) with the forces that cancel in it,
+    # |R|^T |K| |R|. Forces and moments are never mixed, so the ratio is unit-invariant.
+    R_abs = np.zeros((smp.K_aa.shape[0], len(r_in_a)))
+    R_abs[r_in_a, np.arange(len(r_in_a))] = 1.0
+    R_abs[l_in_a, :] = np.abs(DM)
+    X_scale = R_abs.T @ np.abs(smp.K_aa) @ R_abs
+    max_eps = float(np.max(np.divide(np.abs(X_error), X_scale, out=np.zeros_like(X_error), where=X_error != 0.0)))
 
     if len(r_in_a) > 6:
         passed = False
         status_msg = f"FAIL (redundant SUPORT: {len(r_in_a)} > 6 DOFs; ε = {max_eps:.3e})"
-    elif max_eps < 1e-10:
+    elif max_eps < RBMG_EPSILON_LIMIT:
         passed = True
-        status_msg = f"PASS (ε = {max_eps:.3e} < 1e-10 — stress-free rigid-body modes)"
+        status_msg = f"PASS (ε = {max_eps:.3e} < {RBMG_EPSILON_LIMIT:.0e} — stress-free rigid-body modes)"
     else:
         passed = False
-        status_msg = f"FAIL (ε = {max_eps:.3e} >= 1e-10 — over-constrained or grounded!)"
+        status_msg = f"FAIL (ε = {max_eps:.3e} >= {RBMG_EPSILON_LIMIT:.0e} — over-constrained or grounded!)"
 
     # RBMG4: Reduced rigid-body mass matrix MR
     MR = symmetrize(M_rr + M_rl @ DM + DM.T @ M_lr + DM.T @ M_ll @ DM)

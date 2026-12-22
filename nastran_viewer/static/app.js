@@ -138,28 +138,77 @@ function applyGroups() {
     ...[1, 3, 5].map((i) => parseInt(g.color.slice(i, i + 2), 16)), g.visible ? Math.round(255 * g.opacity) : 0,
   ]);
   view.setLook((e) => looks[of[e]]);
+  $("toggle-all").textContent = groups.some((g) => g.visible) ? "Hide all" : "Show all";
   relabel();
 }
 
+const OPACITY_STEP = 0.05;
+
+/** One row per group: click it to hide or show the group, drag across it to set the opacity. */
+function groupRow(g) {
+  const fill = el("div", { className: "fill" });
+  const slider = el("div", { className: "slider", tabIndex: 0, role: "slider", title: g.name, ariaLabel: `Opacity of ${g.name}`, ariaValueMin: 0, ariaValueMax: 100 }, fill);
+  const color = el("input", { type: "color", value: g.color, title: "Change color", ariaLabel: `Color of ${g.name}` });
+  const value = el("span", { className: "value" });
+  const row = el("li", {}, slider, color, el("span", { className: "name", textContent: g.name }),
+    el("span", { className: "count", textContent: g.count }), value);
+  const show = () => {
+    const percent = g.visible ? Math.round(100 * g.opacity) : 0;
+    row.className = g.visible ? "" : "off";
+    fill.style.width = `${percent}%`;
+    fill.style.background = color.style.borderColor = g.color;
+    value.textContent = g.visible ? `${percent} %` : "Hidden";
+    slider.ariaValueNow = percent;
+    slider.ariaValueText = value.textContent;
+  };
+  const changed = () => { show(); applyGroups(); };
+  const toggle = () => { g.visible = !g.visible; changed(); };
+  /** Zero hides the group, which keeps `before` as its opacity for when it is shown again. */
+  const set = (opacity, before) => {
+    const steps = Math.round(20 * Math.min(1, opacity));
+    if (g.visible === steps > 0 && g.opacity === (steps > 0 ? steps / 20 : before)) return;
+    g.visible = steps > 0;
+    g.opacity = g.visible ? steps / 20 : before;
+    changed();
+  };
+
+  let drag = null;
+  slider.onpointerdown = (e) => {
+    if (e.button !== 0) return;
+    drag = { x: e.clientX, before: g.opacity, moved: false };
+    slider.setPointerCapture(e.pointerId);
+  };
+  slider.onpointermove = (e) => {
+    if (!drag || (!drag.moved && Math.abs(e.clientX - drag.x) < 4)) return;
+    drag.moved = true;
+    const box = slider.getBoundingClientRect();
+    set((e.clientX - box.left) / box.width, drag.before);
+  };
+  slider.onpointerup = () => { if (drag && !drag.moved) toggle(); drag = null; };
+  slider.onpointercancel = () => { drag = null; };
+  slider.onkeydown = (e) => {
+    const step = { ArrowRight: OPACITY_STEP, ArrowUp: OPACITY_STEP, ArrowLeft: -OPACITY_STEP, ArrowDown: -OPACITY_STEP }[e.key];
+    if (step) set((g.visible ? g.opacity : 0) + step, g.opacity);
+    else if (e.key === " " || e.key === "Enter") toggle();
+    else return;
+    e.preventDefault();
+  };
+  color.oninput = () => { g.color = color.value; changed(); };
+  show();
+  return row;
+}
+
 function showGroups() {
-  $("groups").replaceChildren(...state.groups[checked("grouping")].sorted.map((g) => {
-    const visible = el("input", { type: "checkbox", checked: g.visible, ariaLabel: `Show ${g.name}` });
-    const color = el("input", { type: "color", value: g.color, ariaLabel: `Color of ${g.name}` });
-    const opacity = el("input", { type: "range", min: 0.05, max: 1, step: 0.05, value: g.opacity, ariaLabel: `Opacity of ${g.name}` });
-    visible.onchange = () => { g.visible = visible.checked; applyGroups(); };
-    color.oninput = () => { g.color = color.value; applyGroups(); };
-    opacity.oninput = () => { g.opacity = Number(opacity.value); applyGroups(); };
-    return el("li", {}, visible, color, el("span", { textContent: g.name }),
-      el("span", { className: "count", textContent: g.count }),
-      el("label", { className: "opacity" }, "Opacity", opacity));
-  }));
+  $("groups").replaceChildren(...state.groups[checked("grouping")].sorted.map(groupRow));
   applyGroups();
 }
 
-const setAllVisible = (visible) => {
-  for (const g of state.groups[checked("grouping")].groups) g.visible = visible;
+function toggleAll() {
+  const { groups } = state.groups[checked("grouping")];
+  const visible = !groups.some((g) => g.visible);
+  for (const g of groups) g.visible = visible;
   showGroups();
-};
+}
 
 // ---- color and legend -----------------------------------------------------------------------
 
@@ -508,8 +557,7 @@ $("amplitude").oninput = () => { $("amplitude-text").textContent = `${$("amplitu
 $("edges").onchange = (e) => { view.uniforms.uEdges.value = e.target.checked; redraw(); };
 $("grids").onchange = (e) => { view.uniforms.uShowGrids.value = e.target.checked; redraw(); };
 $("grid-labels").onchange = $("element-labels").onchange = relabel;
-$("show-all").onclick = () => setAllVisible(true);
-$("hide-all").onclick = () => setAllVisible(false);
+$("toggle-all").onclick = () => { if (state.mesh) toggleAll(); };
 $("fit").onclick = () => { view.fit(); relabel(); };
 for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups]]) {
   for (const input of document.querySelectorAll(`input[name="${name}"]`)) input.onchange = handler;

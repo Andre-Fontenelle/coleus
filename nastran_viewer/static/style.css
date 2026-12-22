@@ -27,13 +27,27 @@ input { accent-color: var(--accent); }
 .segmented input:checked + span { background: var(--accent); color: #0b1622; }
 .segmented input:focus-visible + span { outline: 2px solid var(--text); outline-offset: -2px; }
 .segmented input:disabled + span { opacity: .4; cursor: not-allowed; }
-.links { display: flex; gap: 6px; margin: 6px 0; }
-#groups { list-style: none; margin: 0; padding: 0; }
-#groups li { display: grid; grid-template-columns: auto auto 1fr auto; gap: 2px 7px; align-items: center; padding: 6px 0; border-top: 1px solid var(--line); }
-#groups input[type=color] { width: 24px; height: 18px; padding: 0; border: 0; background: none; }
-#groups .count { color: var(--muted); font-variant-numeric: tabular-nums; }
-#groups .opacity { grid-column: 3 / 5; display: flex; gap: 8px; align-items: center; color: var(--muted); }
-#groups .opacity input { flex: 1; min-width: 0; }
+.with-action { display: flex; justify-content: space-between; }
+.with-action button { padding: 0; border: 0; background: none; color: var(--accent); font-weight: 400; }
+.with-action button:hover { text-decoration: underline; }
+#groups { list-style: none; margin: 8px 0 0; padding: 0; }
+/* The slider fills the row; everything but the color lets clicks through to it. */
+#groups li { position: relative; display: flex; align-items: center; gap: 8px; height: 26px; margin-bottom: 3px; padding: 0 8px; }
+#groups .slider { position: absolute; inset: 0; overflow: hidden; background: #252d37; border: 1px solid transparent; border-radius: 5px; cursor: pointer; touch-action: pan-y; }
+#groups .slider:hover { border-color: #465260; }
+#groups .fill { height: 100%; opacity: .32; }
+#groups span { position: relative; pointer-events: none; }
+#groups .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#groups .count, #groups .value { color: #a9b3be; font-size: 12px; font-variant-numeric: tabular-nums; }
+#groups .value { min-width: 42px; text-align: right; }
+#groups input { position: relative; flex: none; width: 12px; height: 12px; padding: 0; background: none; border: 2px solid; border-radius: 3px; appearance: none; cursor: pointer; }
+#groups input::-webkit-color-swatch-wrapper { padding: 0; }
+#groups input::-webkit-color-swatch { border: 0; border-radius: 0; }
+#groups input::-moz-color-swatch { border: 0; border-radius: 0; }
+#groups .off .slider { background: none; border: 1px dashed #3a4552; }
+#groups .off span { color: #7f8b98; }
+#groups .off input::-webkit-color-swatch { visibility: hidden; }
+#groups .off input::-moz-color-swatch { visibility: hidden; }
 
 #view { position: relative; flex: 1; min-width: 0; overflow: hidden; }
 #view > canvas { position: absolute; inset: 0; display: block; touch-action: none; }

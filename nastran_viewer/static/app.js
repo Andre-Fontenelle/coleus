@@ -240,8 +240,7 @@ function applyColor() {
     if (isRigid()) legend.push(el("p", { textContent: "Not meaningful for a rigid-body mode." }));
     else if (!energy) legend.push(el("p", { textContent: "Computing…" }));
     else {
-      legend.push(bar(RAMPS.sequential), ticks("0 %", `${short(energy.max)} %`),
-        el("p", { textContent: "Percent of the mode's total at the peak of the motion, per element" }), swatch(FLAT.neutral, "No strain energy"));
+      legend.push(bar(RAMPS.sequential), ticks("0 %", `${short(energy.max)} %`), swatch(FLAT.neutral, "No strain energy"));
     }
   } else {
     const component = Number(choice);
@@ -258,7 +257,6 @@ function applyColor() {
     else if (flat) legend.push(swatch(FLAT.positive, `Positive, up to ${text(up)}`), swatch(FLAT.negative, `Negative, down to ${text(-down)}`));
     else if (signed) legend.push(bar(RAMPS.diverging), ticks(text(-max), "0", text(max)));
     else legend.push(bar(RAMPS.sequential), ticks("0", text(max)));
-    if (max > 0) legend.push(el("p", { textContent: "Eigenvector units; range at the peak of the motion" }));
   }
   $("legend").replaceChildren(...legend);
   $("legend").hidden = legend.length === 0;

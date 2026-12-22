@@ -57,6 +57,43 @@ def _mass_percent(r: Any) -> list[list[float | None]]:
     return [[float(v) if ok else None for v, ok in zip(row, has_mass)] for row in percent]
 
 
+def _inertia(r: Any) -> list[list[float]]:
+    """Inertia tensor about the center of gravity, in the basic system and input units."""
+    m0, mass = np.asarray(r.gpwg_m0), r.total_mass_input_units
+    if mass <= 1e-15:
+        return m0[3:, 3:].tolist()
+    # From the reference point of `gpwg_m0` to the center of gravity.
+    d = np.array([m0[1, 5], m0[2, 3], m0[0, 4]]) / mass
+    tensor = m0[3:, 3:] - mass * (d @ d * np.eye(3) - np.outer(d, d))
+    tensor[np.abs(tensor) < 1e-9 * np.abs(m0[3:, 3:]).max()] = 0.0  # round-off
+    return tensor.tolist()
+
+
+def _checks(r: Any) -> dict[str, Any]:
+    """Warnings, mass properties and the directions AUTOSPC found without stiffness."""
+    plain = re.compile(r"^USER WARNING \(GPSP/AUTOSPC\): Free .* was auto-constrained into s-set\.$")
+    warnings = [w for w in r.warnings if not plain.match(w)]  # those are in `autospc`, with less repetition
+    directions: dict[int, str] = {}
+    for gid, comp, _ in r.autospc_dofs:
+        directions[gid] = directions.get(gid, "") + str(comp)
+    grids = set(r.grid_ids.tolist())
+    groups: dict[str, list[int]] = {}
+    for gid, comps in directions.items():
+        # A scalar point has a single direction, without a number.
+        groups.setdefault("".join(sorted(comps)) if gid in grids else "", []).append(gid)
+    return {
+        "warnings": [re.sub(r"^USER WARNING \(\w+(/\w+)?\): ", "", w) for w in warnings],
+        # With PARAM,AUTOSPC,NO they are found but left free, and there is no warning about them.
+        "autospc_fixed": any("(GPSP/AUTOSPC)" in w for w in r.warnings),
+        "autospc": sorted(groups.items()),
+        "mass": r.total_mass_input_units,
+        "wtmass": r.wtmass,
+        "cg": np.asarray(r.gpwg_cg).tolist(),
+        "inertia": _inertia(r),
+        "modes_verified": r.sturm_status == "VERIFIED",
+    }
+
+
 def _info(subcases: list[Subcase]) -> dict[str, Any]:
     """Subcases, their modes, and which of them share a mesh (`mesh` is a subcase index)."""
     first: dict[int, int] = {}
@@ -118,13 +155,15 @@ class _Handler(BaseHTTPRequestHandler):
         subcases = self.server.subcases
         if url.path == "/api/info":
             return self._send_json(_info(subcases))
-        m = re.fullmatch(r"/api/(\d+)/(tables|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)
-        if not m or (m[3] is None) != (m[2] in ("tables", "mesh")):
+        m = re.fullmatch(r"/api/(\d+)/(tables|checks|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)
+        if not m or (m[3] is None) != (m[2] in ("tables", "checks", "mesh")):
             raise KeyError(f"no such page: {url.path}")
         res, what, arg = subcases[int(m[1])].result, m[2], int(m[3] or 0)
         if what == "tables":
             info = res.viewer_info()
             return self._send_json({k: info[k] for k in ("types", "sections", "properties")})
+        if what == "checks":
+            return self._send_json(_checks(res))
         if what == "element":
             if arg >= 2**32:
                 raise KeyError(f"no element with ID {arg}")

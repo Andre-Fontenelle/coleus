@@ -86,7 +86,7 @@ input { accent-color: var(--accent); }
 #groups .off input::-moz-color-swatch { visibility: hidden; }
 
 #overview { flex: none; width: 420px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); padding: 10px 12px; }
-#overview header, #info header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+#overview header, #checks header, #info header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
 #overview p { margin: 0; color: var(--muted); }
 #overview .segmented { flex: none; }
 #overview .scroll { min-height: 0; overflow-y: auto; }
@@ -104,6 +104,23 @@ input { accent-color: var(--accent); }
 #overview .small { color: #6b7682; }
 #overview tbody button { width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: right; }
 #overview tr[aria-current] td { background-color: #2c4a63; }
+#checks { flex: none; width: 320px; overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 10px 12px; }
+#checks h2 { margin-top: 16px; }
+#checks p { margin: 4px 0; }
+#checks p.note { color: var(--muted); }
+#checks ul { list-style: none; margin: 4px 0; padding: 0; }
+#checks li { margin-bottom: 4px; padding: 5px 8px; border-left: 3px solid #ff8033; border-radius: 3px; background: #252d37; overflow-wrap: anywhere; }
+#checks li.usual { border-color: #465260; }
+#checks label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+#checks label span { flex: 1; font-weight: 600; }
+#checks li button { padding: 0 3px; border: 0; background: none; color: var(--accent); font-variant-numeric: tabular-nums; }
+#checks li button:hover { text-decoration: underline; }
+#checks table { width: 100%; table-layout: fixed; border-collapse: collapse; font-variant-numeric: tabular-nums; text-align: right; }
+#checks th { color: var(--muted); font-weight: 400; }
+#checks th:first-child { width: 16px; text-align: left; }
+#checks thead th { border-bottom: 1px solid var(--line); }
+#checks td, #checks th { padding: 2px 0; }
+#checks-count { min-width: 17px; padding: 0 5px; border-radius: 9px; background: #ff8033; color: #12161c; font-size: 11px; text-align: center; }
 #view { position: relative; flex: 1; min-width: 0; overflow: hidden; }
 #view > canvas { position: absolute; inset: 0; display: block; touch-action: none; }
 #labels { pointer-events: none; }
@@ -133,10 +150,10 @@ input { accent-color: var(--accent); }
 #error { top: 52px; left: 12px; right: 140px; border-color: #d6604d; }
 #info { top: 150px; right: 12px; width: 290px; max-height: calc(100% - 162px); overflow-y: auto; }
 #info strong { font-size: 14px; }
-#info h2 { margin: 10px 0 2px; }
-#info dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 12px; margin: 0; }
-#info dt { color: var(--muted); }
-#info dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#info h2, #checks h2 { margin: 10px 0 2px; }
+#info dl, #checks dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 12px; margin: 0; }
+#info dt, #checks dt { color: var(--muted); }
+#info dd, #checks dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 /* Plies. T is left aligned so that its decimal points line up. */
 #info table { width: 100%; margin-top: 6px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 #info th { padding: 0 0 2px; border-bottom: 1px solid var(--line); color: var(--muted); font-weight: 400; text-align: left; }

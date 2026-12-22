@@ -209,16 +209,19 @@ const GRID = {
       vId = aGrid;
       vValue = 0.0; vEnergy = 0.0;
       bool selected = aGrid == uSelectedGrid;
-      vElem = vec4(selected ? vec3(1.0, 0.85, 0.1) : vec3(0.93), 1.0);
-      bool draw = texelFetch(uGrid, texel(aGrid), 0).r > 0.0 && (uPass == ${PASS.PICK} || uShowGrids || selected);
+      float look = texelFetch(uGrid, texel(aGrid), 0).r;
+      bool marked = look > 0.9;
+      bool behind = uPass == ${PASS.SELECTED};
+      vElem = vec4(selected ? vec3(1.0, 0.85, 0.1) : marked ? vec3(1.0, 0.5, 0.2) : vec3(0.93), behind ? 0.5 : 1.0);
+      bool draw = look > 0.0 && (uPass == ${PASS.PICK} || selected || marked || (uShowGrids && !behind));
       gl_Position = draw ? project(aGrid, 0.001) : CLIPPED;
-      gl_PointSize = (uPass == ${PASS.PICK} ? 5.0 : selected ? 12.0 : 5.0) * uPixelRatio;
+      gl_PointSize = (uPass == ${PASS.PICK} ? 5.0 : selected ? 12.0 : marked ? 10.0 : 5.0) * uPixelRatio;
     }`,
   fragmentShader: FRAGMENT + /* glsl */ `
     void main() {
       float d = length(2.0 * gl_PointCoord - 1.0);
       if (d > 1.0) discard;
-      outColor = uPass == ${PASS.PICK} ? packId(${KIND.GRID}) : vec4(d > 0.7 ? vec3(0.05, 0.07, 0.1) : vElem.rgb, 1.0);
+      outColor = uPass == ${PASS.PICK} ? packId(${KIND.GRID}) : vec4(d > 0.7 ? vec3(0.05, 0.07, 0.1) : vElem.rgb, vElem.a);
     }`,
 };
 
@@ -301,6 +304,7 @@ export class SceneView {
     this.geometries = [];
     this.materials = [];
     this.mesh = mesh;
+    this.marks = new Set();
     const u = this.uniforms;
     const f32 = (n, channels) => texture(n, channels === 4 ? THREE.RGBAFormat : THREE.RedFormat, THREE.FloatType, Float32Array, channels);
     u.uPos.value = f32(mesh.nGrids, 4);
@@ -371,6 +375,7 @@ export class SceneView {
     this.opaque.add(object(GRID, THREE.Points, grids, PASS.OPAQUE));
     this.transparent = scene(PASS.TRANSPARENT);
     this.selected = scene(PASS.SELECTED);
+    this.selected.add(object(GRID, THREE.Points, grids, PASS.SELECTED));
     this.pickElements = scene(PASS.PICK);
     this.pickGrids = new THREE.Scene();
     this.pickGrids.add(object(GRID, THREE.Points, grids, PASS.PICK));
@@ -407,8 +412,16 @@ export class SceneView {
         if (mesh.conn[i] !== NONE) state[mesh.conn[i]] |= c[3] > 0 ? SHOWN : HIDDEN;
       }
     }
-    for (let g = 0; g < mesh.nGrids; g++) u.uGrid.value.image.data[g] = state[g] === HIDDEN ? 0 : 255;
+    for (let g = 0; g < mesh.nGrids; g++) u.uGrid.value.image.data[g] = state[g] === HIDDEN ? 0 : this.marks.has(g) ? 255 : 128;
     u.uElem.value.needsUpdate = u.uGrid.value.needsUpdate = true;
+  }
+
+  /** Highlights these grids, as far as they are shown. */
+  setMarks(grids) {
+    this.marks = new Set(grids);
+    const { image } = this.uniforms.uGrid.value;
+    for (let g = 0; g < this.mesh.nGrids; g++) if (image.data[g]) image.data[g] = this.marks.has(g) ? 255 : 128;
+    this.uniforms.uGrid.value.needsUpdate = true;
   }
 
   get hasTransparent() { return this.lowestAlpha < 255; }
@@ -503,15 +516,18 @@ export class SceneView {
     this.renderer.clear();
     this.renderer.render(this.opaque, this.camera);
     if (this.hasTransparent) this.renderer.render(this.transparent, this.camera);
-    // The parts of it that are behind others, half see-through, so that it is never lost.
+    // What is selected or marked but behind others, half see-through, so that it is never lost.
     const e = this.uniforms.uSelected.value;
-    if (e === NONE) return;
+    if (e !== NONE) this.locateSelected(e);
+    if (e !== NONE || this.uniforms.uSelectedGrid.value !== NONE || this.marks.size) this.renderer.render(this.selected, this.camera);
+  }
+
+  locateSelected(e) {
     const { conn, conn_offset: offset } = this.mesh;
     const center = this.uniforms.uSelectedCenter.value.set(0, 0, 0), p = new THREE.Vector3();
     const grids = conn.subarray(offset[e], offset[e + 1]).filter((g) => g !== NONE);
     for (const g of grids) center.add(this.gridPosition(g, p));
     center.divideScalar(Math.max(1, grids.length)).applyMatrix4(this.camera.matrixWorldInverse);
-    this.renderer.render(this.selected, this.camera);
   }
 
   /** What is drawn at CSS pixel `(x, y)`: `{grid}` if there is one, else `{element}` or null. */

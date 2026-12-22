@@ -72,6 +72,7 @@ export async function loadMesh(subcase) {
   }
   const center = lo.map((v, k) => (v + hi[k]) / 2);
   mesh.size = Math.hypot(...hi.map((v, k) => v - lo[k])) || 1;
+  mesh.center = center;
   mesh.positions = new Float32Array(3 * n);
   for (let i = 0; i < 3 * n; i++) mesh.positions[i] = xyz[i] - center[i % 3];
 

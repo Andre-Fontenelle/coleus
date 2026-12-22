@@ -275,6 +275,59 @@ def test_mass_percent_without_inertia() -> None:
     assert row == [[100, 50, 0, None, 25, 100]]
 
 
+def test_checks() -> None:
+    with nastran_viewer.show(solve("checks")[0].result, block=False, open_browser=False) as viewer:
+        checks = json.loads(get(viewer.url + "api/0/checks")[2])
+    # Grids 50 (with a mass) and 51 are not connected to anything.
+    assert checks["autospc"] == [["123456", [50, 51]]]
+    assert checks["autospc_fixed"] and checks["modes_verified"]
+    assert len(checks["warnings"]) == 2  # AUTOSPC's are not repeated
+    assert "FOOBAR" in checks["warnings"][0] and "NOSUCH" in checks["warnings"][1]
+    assert (checks["mass"], checks["wtmass"]) == (pytest.approx(57.0), 0.5)
+    assert checks["cg"] == pytest.approx([58.5 / 57, 0.5, 1.8 / 57])
+
+
+def test_inertia(solved) -> None:
+    from nastran_viewer._server import _inertia
+
+    # Two different reference points, neither at the center of gravity, give the same tensor.
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    moved = _nastran_rs.run_bdf_str(deck.replace("BEGIN BULK", "BEGIN BULK\nPARAM,GRDPNT,7", 1))[0].result
+    shells = solved["shells"][0].result
+    assert not np.allclose(moved.gpwg_m0, shells.gpwg_m0)
+    assert np.allclose(_inertia(moved), _inertia(shells), rtol=1e-9, atol=1e-6)
+    for subcases in solved.values():
+        res = subcases[0].result
+        principal = np.linalg.eigvalsh(_inertia(res))
+        assert np.allclose(principal, res.gpwg_principal_inertias, atol=1e-6 * principal.max())
+    # Two masses of 2 and 3 at a distance of (1, 2, 0): products of inertia are negative.
+    m, d = 2 * 3 / 5, np.array([1.0, 2.0, 0.0])
+    want = m * (d @ d * np.eye(3) - np.outer(d, d))
+    assert want[0, 1] < 0
+    masses = "\n".join(["GRID,1,,1.,1.,1.", "GRID,2,,2.,3.,1.", "CONM2,3,1,,2.", "CONM2,4,2,,3.",
+                        "PBAR,1,1,1.-4,1.-8,1.-8,1.-8", "MAT1,1,1.+9,,.3", "CBAR,5,1,1,2,0.,0.,1.", "EIGRL,1,,,1", "SPC1,1,123456,1"])
+    two = _nastran_rs.run_bdf_str(f"SOL 103\nCEND\nMETHOD = 1\nSPC = 1\nBEGIN BULK\n{masses}\nENDDATA\n")[0].result
+    assert np.allclose(_inertia(two), want)
+
+
+def test_checks_group_autospc_and_keep_other_warnings() -> None:
+    from types import SimpleNamespace
+
+    from nastran_viewer._server import _checks
+
+    fixed = "USER WARNING (GPSP/AUTOSPC): Free (f-set) DOF G1:R1 (ratio 0.00e0 < EPZERO=1.0e-8) was auto-constrained into s-set."
+    res = SimpleNamespace(
+        warnings=[fixed, fixed + " [SKEWED SINGULARITY]", "USER WARNING (MCE1): RBE2 5 ties 900 grids."],
+        autospc_dofs=[(1, 4, 0.0), (1, 5, 0.0), (2, 4, 0.0), (2, 5, 0.0), (3, 1, 0.0), (900, 1, 0.0)],
+        grid_ids=np.array([1, 2, 3], dtype=np.uint32), gpwg_m0=np.eye(6), total_mass_input_units=1.0, wtmass=1.0,
+        gpwg_cg=np.zeros(3), sturm_status="UNCERTIFIED",
+    )
+    checks = _checks(res)
+    assert checks["autospc"] == [("", [900]), ("1", [3]), ("45", [1, 2])]
+    assert checks["warnings"] == [fixed.split(": ", 1)[1] + " [SKEWED SINGULARITY]", "RBE2 5 ties 900 grids."]
+    assert not checks["modes_verified"]
+
+
 def get(url: str):
     with urllib.request.urlopen(url, timeout=30) as r:
         return r.status, r.headers, r.read()

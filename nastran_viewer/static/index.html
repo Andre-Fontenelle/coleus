@@ -88,12 +88,18 @@
       <tfoot><tr id="overview-sum"></tr></tfoot>
     </table></div>
   </aside>
+  <aside id="checks" aria-label="Model checks" hidden>
+    <header><strong>Model checks</strong><button type="button" id="close-checks" aria-label="Close">×</button></header>
+    <div id="checks-list"></div>
+  </aside>
   <main id="view">
     <canvas id="labels"></canvas>
     <div id="gizmo" role="group" aria-label="Standard views"></div>
     <div id="actions">
       <button type="button" id="show-overview" class="action" aria-expanded="false" aria-controls="overview" title="Compare all modes: frequency and effective mass">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 3h16v14H2zM2 7.7h16M2 12.3h16M7.3 3v14"/></svg>Mode overview</button>
+      <button type="button" id="show-checks" class="action" aria-expanded="false" aria-controls="checks" title="Warnings, mass and automatically fixed directions">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 18.5 17h-17zM10 7.5v5M10 14.2v.8"/></svg>Model checks<b id="checks-count" hidden></b></button>
       <button type="button" id="copy-image" class="action" title="Copy a picture of the view, with a transparent background">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 6h4l1.5-2.5h5L14 6h4v10.5H2z"/><circle cx="10" cy="11" r="3"/></svg><span role="status">Copy image</span></button>
       <button type="button" id="save-gif" class="action" title="Save one cycle of the motion as an animated GIF">

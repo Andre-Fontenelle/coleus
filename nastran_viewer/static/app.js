@@ -32,7 +32,7 @@ const NEGLIGIBLE = 1e-6;
 const view = new SceneView($("view"));
 const state = {
   info: null, subcase: 0, mode: 0, mesh: null, meshes: new Map(), shape: null, energy: null,
-  groups: null, selection: null,
+  groups: null, selection: null, checks: new Map(), marked: new Map(), showCg: true,
 };
 let dirty = true;
 let labelsStale = true;
@@ -82,6 +82,7 @@ const refresh = () => load("Loading…", async (stale) => {
     state.groups = { type: makeGroups("type"), property: makeGroups("property") };
     state.selection = null;
     showGroups();
+    showMarks();
   }
   state.shape = shape;
   state.energy = null;
@@ -109,6 +110,7 @@ function showModes() {
   $("subcase-text").textContent = $("subcase").selectedOptions[0].textContent;
   showOverview();
   showMode();
+  loadChecks();
 }
 
 function showMode() {
@@ -165,10 +167,151 @@ function markMode() {
   rows[state.mode]?.scrollIntoView({ block: "nearest" });
 }
 
-function toggleOverview(open) {
-  $("overview").hidden = !open;
-  $("show-overview").setAttribute("aria-expanded", open);
-  if (state.info) { showOverview(); markMode(); }
+/** Opens one of the panels beside the view, or none. */
+function openPanel(name) {
+  for (const id of ["overview", "checks"]) {
+    $(id).hidden = id !== name;
+    $(`show-${id}`).setAttribute("aria-expanded", id === name);
+  }
+  if (!state.info) return;
+  showOverview();
+  markMode();
+  showMarks();
+}
+
+// ---- model checks ----------------------------------------------------------------------------
+
+/** AUTOSPC groups in which a translation has no stiffness, or a scalar point. */
+const isLoose = ([directions]) => directions === "" || /[123]/.test(directions);
+const MAX_LINKS = 24;
+
+async function loadChecks() {
+  const { subcase } = state;
+  if (!state.checks.has(subcase)) {
+    try {
+      const checks = await getJson(`/api/${subcase}/checks`);
+      state.checks.set(subcase, checks);
+      // Mark what probably is a mistake. Rotations can be missing at every grid of a solid model.
+      state.marked.set(subcase, new Set(checks.autospc.filter(isLoose).map(([directions]) => directions)));
+    } catch (e) {
+      if (subcase === state.subcase) $("checks-list").replaceChildren(el("p", { textContent: `Not available: ${e.message}` }));
+      return;
+    }
+  }
+  if (subcase === state.subcase) { showChecks(); showMarks(); }
+}
+
+/** Five digits, which fits the panel; the tooltip has more. */
+const inertia = (v) => (v !== 0 && (Math.abs(v) >= 1e5 || Math.abs(v) < 1e-3) ? v.toExponential(3) : String(Number(v.toPrecision(5))));
+
+function showChecks() {
+  const c = state.checks.get(state.subcase);
+  const marked = state.marked.get(state.subcase);
+  const problems = c.warnings.length + (c.autospc.some(isLoose) ? 1 : 0);
+  $("checks-count").textContent = problems;
+  $("checks-count").hidden = problems === 0;
+  const heading = (textContent) => el("h2", { textContent });
+  const text = (textContent, className = "") => el("p", { textContent, className });
+
+  const group = ([directions, ids]) => {
+    const input = el("input", { type: "checkbox", checked: marked.has(directions), title: "Mark these grids on the model" });
+    input.onchange = () => { marked[input.checked ? "add" : "delete"](directions); showMarks(); };
+    const name = directions === "" ? "Scalar points" : [...directions].map((d) => (d < 4 ? `T${d}` : `R${d - 3}`)).join(" ");
+    const count = `${ids.length} ${directions === "" ? "point" : "grid"}${ids.length === 1 ? "" : "s"}`;
+    const row = directions === "" ? el("label", {}, el("span", { textContent: name }), count)
+      : el("label", {}, input, el("span", { textContent: name }), count);
+    const loose = isLoose([directions]);
+    const links = !loose ? [] : ids.slice(0, MAX_LINKS).map((id) => (directions === "" ? el("span", { textContent: ` ${id} ` })
+      : el("button", { type: "button", textContent: id, title: `Select grid ${id} and zoom in on it`, onclick: () => goToGrid(id) })));
+    if (loose && ids.length > MAX_LINKS) links.push(` and ${ids.length - MAX_LINKS} more`);
+    return el("li", { className: loose ? "" : "usual" }, row, ...links);
+  };
+  const loose = c.autospc.filter(isLoose), usual = c.autospc.filter((g) => !isLoose(g));
+  const what = c.autospc_fixed ? "fixed by AUTOSPC" : "left free (AUTOSPC is off)";
+  const showCg = el("input", { type: "checkbox", checked: state.showCg });
+  showCg.onchange = () => { state.showCg = showCg.checked; redraw(); };
+  const rigid = current().rigid.filter(Boolean).length;
+
+  $("checks-list").replaceChildren(
+    ...(problems ? [] : [text("No problems found.")]),
+    ...(c.warnings.length ? [heading("Warnings"), el("ul", {}, ...c.warnings.map((w) => el("li", { textContent: w })))] : []),
+    ...(loose.length ? [
+      heading("Loose grids"),
+      text(`These have no stiffness in at least one translation, ${what}. Often a connection is missing.`, "note"),
+      el("ul", {}, ...loose.map(group)),
+    ] : []),
+    ...(usual.length ? [
+      heading("Rotations without stiffness"),
+      text(`Usual for grids of solids, rods and flat shells; ${what}.`, "note"),
+      el("ul", {}, ...usual.map(group)),
+    ] : []),
+    heading("Mass"),
+    list([
+      [c.wtmass === 1 ? "Total" : "Total, before WTMASS", c.mass],
+      ...(c.wtmass === 1 ? [] : [["Total × WTMASS", c.mass * c.wtmass]]),
+      ...c.cg.map((v, k) => [`Center of gravity ${"XYZ"[k]}`, v]),
+    ]),
+    el("label", {}, showCg, "Show the center of gravity"),
+    heading("Inertia matrix"),
+    el("table", {},
+      el("thead", {}, el("tr", {}, ...["", "X", "Y", "Z"].map((textContent) => el("th", { textContent })))),
+      el("tbody", {}, ...c.inertia.map((row, k) => el("tr", {}, el("th", { textContent: "XYZ"[k] }),
+        ...row.map((v) => el("td", { textContent: inertia(v), title: num(v) })))))),
+    heading("Modes"),
+    list([["Rigid-body modes", String(rigid)], ["All modes found", c.modes_verified ? "yes, verified" : "not verified"]]),
+  );
+}
+
+/** Marks the chosen groups on the model while the panel is open. */
+function showMarks() {
+  redraw();
+  const checks = state.checks.get(state.subcase);
+  if (!state.mesh || !checks) return;
+  const marked = state.marked.get(state.subcase);
+  const groups = $("checks").hidden ? [] : checks.autospc.filter(([directions]) => directions !== "" && marked.has(directions));
+  view.setMarks(groups.flatMap(([, ids]) => ids.map((id) => state.mesh.gridIndex.get(id))));
+}
+
+function goToGrid(id) {
+  const grid = state.mesh?.gridIndex.get(id);
+  if (grid === undefined) return;
+  // A grid is hidden if all its elements are.
+  if (!view.gridShown(grid)) {
+    const { groups, of } = state.groups[checked("grouping")];
+    const { conn, conn_offset: offset, nElems } = state.mesh;
+    for (let e = 0; e < nElems; e++) {
+      if (conn.subarray(offset[e], offset[e + 1]).includes(grid)) groups[of[e]].visible = true;
+    }
+    showGroups();
+  }
+  select({ grid });
+  flyTo({ grid });
+}
+
+/** The usual symbol, at the undeformed position, also through the model. */
+function drawCg(ctx) {
+  const checks = state.checks.get(state.subcase);
+  if ($("checks").hidden || !state.showCg || !checks) return;
+  if (!inWindow(point.fromArray(checks.cg.map((v, k) => v - state.mesh.center[k])))) return;
+  const ratio = window.devicePixelRatio, r = 8 * ratio;
+  const x = ((point.x + 1) / 2) * ctx.canvas.width, y = ((1 - point.y) / 2) * ctx.canvas.height;
+  for (let quarter = 0; quarter < 4; quarter++) {
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.arc(x, y, r, (quarter * Math.PI) / 2, ((quarter + 1) * Math.PI) / 2);
+    ctx.fillStyle = quarter % 2 ? "#ffffff" : "#12161c";
+    ctx.fill();
+  }
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, 2 * Math.PI);
+  ctx.save();
+  ctx.lineWidth = 1.5 * ratio;
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+  ctx.restore();
+  ctx.strokeText("CG", x, y - r - 4 * ratio);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText("CG", x, y - r - 4 * ratio);
 }
 
 // ---- groups -------------------------------------------------------------------------------
@@ -501,35 +644,36 @@ function findElement() {
     showGroups();
   }
   select({ element: best });
-  flyTo(best);
+  flyTo({ element: best });
   // Solids have no drawn faces where they touch others of their group.
   const { tri_elem: tris, line_elem: lines, marker_elem: markers } = state.mesh;
   if (![tris, lines, markers].some((a) => a.includes(best))) tell($("find-element"), "Inside the model", true);
 }
 
-/** Moves the camera to element `e`, and around it if others are in the way. */
-function flyTo(e) {
+/** Moves the camera to `{ element }`, and around it if others are in the way, or to `{ grid }`. */
+function flyTo({ element: e, grid }) {
   const { conn, conn_offset: offset, size } = state.mesh;
+  const grids = grid === undefined ? conn.subarray(offset[e], offset[e + 1]) : [grid];
   // A moving element is viewed around its position at rest, from far enough to keep it in view.
   const animated = checked("shape") === "animated";
   const scale = view.scaleNow;
   const box = new THREE.Box3(), moved = new THREE.Vector3();
   let motion = 0;
   if (animated) view.setScale(0);
-  for (let i = offset[e]; i < offset[e + 1]; i++) {
-    if (conn[i] === NONE) continue;
-    box.expandByPoint(view.gridPosition(conn[i], point));
-    const d = 4 * conn[i];
+  for (const g of grids) {
+    if (g === NONE) continue;
+    box.expandByPoint(view.gridPosition(g, point));
+    const d = 4 * g;
     if (animated) motion = Math.max(motion, amplitude() * moved.fromArray(state.shape.disp, d).length());
   }
   if (box.isEmpty()) { view.setScale(scale); return; }
   const target = box.getCenter(new THREE.Vector3());
-  const radius = Math.max(box.getSize(moved).length() / 2, 0.004 * size);
+  const radius = Math.max(box.getSize(moved).length() / 2, (grid === undefined ? 0.004 : 0.015) * size);
   const half = Math.tan((view.camera.fov * Math.PI) / 360) * Math.min(1, view.camera.aspect);
   let distance = Math.max(6 * radius, 1.3 * (radius + motion)) / half;
   const from = { target: view.controls.target.clone(), offset: view.camera.position.clone().sub(view.controls.target) };
   const start = from.offset.length(), first = from.offset.normalize();
-  const clear = view.clearDirection(e, target, distance);
+  const clear = grid === undefined ? view.clearDirection(e, target, distance) : first;
   if (!clear) distance *= 3; // seen through others: show what it is inside of
   view.setScale(scale);
   const turn = new THREE.Quaternion().setFromUnitVectors(first, clear ?? first);
@@ -651,6 +795,7 @@ function drawLabels(now, animated) {
   };
   if (show.elements) draw(labels.elements, m.elem_ids, elementPosition, true);
   if (show.grids) draw(labels.grids, m.grid_ids, (i, out) => view.gridPosition(i, out), false);
+  drawCg(ctx);
 }
 
 // ---- axis gizmo ----------------------------------------------------------------------------
@@ -826,8 +971,10 @@ function captureCycle() {
 
 $("subcase").onchange = (e) => { state.subcase = Number(e.target.value); showModes(); refresh(); };
 $("mode").onchange = (e) => setMode(Number(e.target.value));
-$("show-overview").onclick = () => toggleOverview($("overview").hidden);
-$("close-overview").onclick = () => { toggleOverview(false); $("show-overview").focus(); };
+for (const id of ["overview", "checks"]) {
+  $(`show-${id}`).onclick = () => openPanel($(id).hidden ? id : null);
+  $(`close-${id}`).onclick = () => { openPanel(null); $(`show-${id}`).focus(); };
+}
 $("previous-mode").onclick = () => setMode(state.mode - 1);
 $("next-mode").onclick = () => setMode(state.mode + 1);
 {

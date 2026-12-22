@@ -660,3 +660,40 @@ fn audit2_c20_mpc_component_with_several_digits_is_fatal() {
         assert!(e.contains("MPC") && e.contains("component"), "{e}");
     }
 }
+
+/// AUDIT 2 FINDING C-2 (Critical): a CBEAM neutral-axis offset added false twist.
+///
+/// - Location: `nastran-elements/src/line.rs:363-364`.
+/// - Defect: the rigid link to the neutral axis (N1/N2) was applied to transverse shear as
+///   well as to the axial force. Shear acts through the shear center, so a load there must not
+///   twist the beam. Only `u_na = u + N2 theta_y - N1 theta_z` belongs in the stiffness.
+/// - Consequence: 19.21 Hz instead of 38.98 Hz here, with zero recovered torque.
+/// - Expected: `sqrt(3 E I / m L^3) / 2 pi` for a massless cantilever with a tip mass at the
+///   shear center, and no twist. With the mass at the centroid of a free-to-twist beam, bending
+///   and torsion must couple, so the lowest mode lies below the uncoupled one.
+#[test]
+fn audit2_c02_neutral_axis_offset_does_not_twist_the_beam() {
+    let bulk = |n: usize, n1: &str, n2: &str, rho: &str, ps: &str, tail: String| {
+        let mut s = format!(
+            "MAT1,1,2.+11,,.3,{rho}\nPBEAM,1,1,1.-3,1.-6,2.-6,0.,1.-9,0.\n,0.,0.,0.,0.,0.,0.,0.,0.\n,0.,0.,0.,0.,0.,0.,0.,0.\n\
+             ,0.,0.,0.,0.,{n1},{n2},{n1},{n2}\nGRID,1,,0.,0.,0.,,123456\n"
+        );
+        for i in 1..=n {
+            s += &format!("GRID,{},,{:?},0.,0.,,{ps}\nCBEAM,{i},1,{i},{},0.,1.,0.\n", i + 1, i as f64 / n as f64, i + 1);
+        }
+        deck("METHOD = 1\n", &(s + &tail))
+    };
+    let hz = |i: f64| (3.0 * 2.0e11 * i / 10.0).sqrt() / TAU;
+    for n in [1, 4] {
+        let tip = format!("EIGRL,1,,,1\nCONM2,900,{},,10.\n", n + 1);
+        // Plane 1 (Y) with N2, then plane 2 (Z) with N1.
+        for (n1, n2, ps, want, t, tw) in [("0.", ".02", "135", hz(1e-6), 2u8, 4u8), (".02", "0.", "126", hz(2e-6), 3, 4)] {
+            let r = solve(&bulk(n, n1, n2, "0.", ps, tip.clone()), DENSE);
+            assert_close(r.frequencies_hz[0], want, 1e-6, &format!("{n} elements, N1 = {n1}, N2 = {n2}"));
+            let ratio = phi(&r, 0, n as u32 + 1, tw) / phi(&r, 0, n as u32 + 1, t);
+            assert!(ratio.abs() < 1e-8, "tip twist per unit deflection is {ratio}");
+        }
+    }
+    let own = |n2: &str| solve(&bulk(10, "0.", n2, "7800.", "", "EIGRL,1,,,1\n".into()), DENSE).frequencies_hz[0];
+    assert!(own(".05") < 0.999 * own("0."), "centroid mass does not couple bending and twist: {} and {}", own(".05"), own("0."));
+}

@@ -15,7 +15,7 @@ pub const MESH_MAGIC: u32 = u32::from_le_bytes(*b"NRVM");
 pub const MESH_VERSION: u32 = 1;
 
 /// Corner-node face lists (local indices) of each solid topology.
-fn solid_faces(kind: SolidKind) -> &'static [&'static [usize]] {
+pub(crate) fn solid_faces(kind: SolidKind) -> &'static [&'static [usize]] {
     match kind {
         SolidKind::Hexa8 | SolidKind::Hexa20 => &[
             &[0, 3, 2, 1],

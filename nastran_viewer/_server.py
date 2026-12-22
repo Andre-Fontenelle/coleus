@@ -1,0 +1,127 @@
+"""Local HTTP server behind `nastran_viewer.show`."""
+from __future__ import annotations
+
+import json
+import re
+import socketserver
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, NamedTuple
+from urllib.parse import parse_qs, urlsplit
+
+STATIC = Path(__file__).parent / "static"
+# The wheel carries its own copy; a source checkout uses the one in the repository.
+VENDOR = next(
+    (d for d in (STATIC / "vendor", STATIC.parents[1] / "web" / "vendor") if d.is_dir()), STATIC / "vendor"
+)
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+}
+
+
+class Subcase(NamedTuple):
+    id: int
+    label: str
+    result: Any
+
+
+class ViewerServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, subcases: list[Subcase]) -> None:
+        self.subcases = subcases
+        # Only these files can be served.
+        self.files = {f"/{p.name}": p for p in STATIC.iterdir() if p.suffix in CONTENT_TYPES}
+        self.files["/"] = self.files["/index.html"]
+        self.files.update({f"/vendor/{p.name}": p for p in VENDOR.iterdir() if p.suffix == ".js"})
+        super().__init__(("127.0.0.1", 0), _Handler)
+
+    def server_bind(self) -> None:
+        # HTTPServer looks up the host name here, which can take seconds and is not needed.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+
+def _info(subcases: list[Subcase]) -> dict[str, Any]:
+    """Subcases, their modes, and which of them share a mesh (`mesh` is a subcase index)."""
+    first: dict[int, int] = {}
+    out = []
+    for i, sc in enumerate(subcases):
+        r = sc.result
+        out.append(
+            {
+                "id": sc.id,
+                "label": sc.label,
+                "title": r.title,
+                "mesh": first.setdefault(r.viewer_info()["model_key"], i),
+                "frequencies": r.frequencies_hz.tolist(),
+                "rigid": r.is_rigid_body.tolist(),
+            }
+        )
+    return {"subcases": out}
+
+
+class _Handler(BaseHTTPRequestHandler):
+    server: ViewerServer
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+    def _send(self, status: int, body: bytes = b"", content_type: str = "application/octet-stream") -> None:
+        self.send_response(status)
+        if status != 204:
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, obj: object, status: int = 200) -> None:
+        self._send(status, json.dumps(obj).encode(), "application/json")
+
+    def do_GET(self) -> None:
+        # Another site can point its own host name at 127.0.0.1; refuse to answer to it.
+        port = self.server.server_port
+        if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            return self._send_json({"error": "unexpected Host header"}, 403)
+        try:
+            self._route()
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except (IndexError, KeyError) as e:
+            self._send_json({"error": str(e)}, 404)
+        except Exception as e:  # shown in the page
+            self._send_json({"error": f"{type(e).__name__}: {e}"}, 500)
+
+    def _route(self) -> None:
+        url = urlsplit(self.path)
+        if path := self.server.files.get(url.path):
+            return self._send(200, path.read_bytes(), CONTENT_TYPES[path.suffix])
+        subcases = self.server.subcases
+        if url.path == "/api/info":
+            return self._send_json(_info(subcases))
+        m = re.fullmatch(r"/api/(\d+)/(tables|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)
+        if not m or (m[3] is None) != (m[2] in ("tables", "mesh")):
+            raise KeyError(f"no such page: {url.path}")
+        res, what, arg = subcases[int(m[1])].result, m[2], int(m[3] or 0)
+        if what == "tables":
+            info = res.viewer_info()
+            return self._send_json({k: info[k] for k in ("types", "sections", "properties")})
+        if what == "element":
+            if arg >= 2**32:
+                raise KeyError(f"no element with ID {arg}")
+            return self._send_json(res.element_info(arg))
+        if what == "mesh":
+            return self._send(200, res.viewer_mesh_bytes())
+        if arg >= res.n_modes:
+            raise IndexError(f"mode {arg} out of range (n_modes = {res.n_modes})")
+        if what == "mode":
+            return self._send(200, res.mode_bytes(arg))
+        # Strain energy is only computed on explicit request.
+        if not res.strain_energy_ready and "compute" not in parse_qs(url.query, keep_blank_values=True):
+            return self._send(204)
+        self._send(200, res.strain_energy_bytes(arg))

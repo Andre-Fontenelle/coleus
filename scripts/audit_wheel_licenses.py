@@ -19,6 +19,10 @@ FORBIDDEN_LIB_PATTERNS = (
 
 REQUIRED_ABI_TAG = "cp310-abi3"
 
+VIEWER_FILES = ("__init__.py", "_server.py", "static/index.html", "static/vendor/three.module.min.js")
+# Vendored third-party files, by directory: each needs its license text next to it.
+VENDORED_LICENSES = {"nastran_viewer/static/vendor/": "nastran_viewer/static/vendor/LICENSE-three.txt"}
+
 
 def audit_wheel(wheel_path: Path) -> list[str]:
     errors: list[str] = []
@@ -48,6 +52,15 @@ def audit_wheel(wheel_path: Path) -> list[str]:
                     errors.append(
                         f"Forbidden native artifact in core wheel: {member!r} (matched {pat.pattern})"
                     )
+
+        for name in VIEWER_FILES:
+            if f"nastran_viewer/{name}" not in names:
+                errors.append(f"Wheel missing nastran_viewer/{name}")
+        for directory, license_file in VENDORED_LICENSES.items():
+            if any(n.startswith(directory) for n in names) and (
+                license_file not in names or b"Permission is hereby granted" not in zf.read(license_file)
+            ):
+                errors.append(f"Vendored files in {directory} without their license text {license_file}")
 
         # Verify METADATA declares Apache-2.0 and does not claim free-threaded support
         meta_files = [n for n in names if n.endswith(".dist-info/METADATA")]

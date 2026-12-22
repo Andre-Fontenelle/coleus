@@ -1,0 +1,88 @@
+// Loading and decoding of the viewer's binary buffers.
+
+export const NONE = 0xffffffff;
+
+async function request(url) {
+  const res = await fetch(url);
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}));
+    throw new Error(body.error ?? `${url}: HTTP ${res.status}`);
+  }
+  return res;
+}
+
+export const getJson = async (url) => (await request(url)).json();
+
+/** Layout: see `ViewerData::pack` in viewer.rs. */
+function decodeMesh(buf, sections) {
+  const head = new Uint32Array(buf, 0, 4);
+  if (head[0] !== 0x5756524e || head[1] !== 1) throw new Error("unsupported mesh format");
+  const table = new Uint32Array(buf, 16, 4 * head[2]);
+  const mesh = {};
+  for (let i = 0; i < head[2]; i++) {
+    const [id, type, count, offset] = table.subarray(4 * i, 4 * i + 4);
+    mesh[sections[id]] = new (type === 0 ? Uint32Array : Float64Array)(buf, offset, count);
+  }
+  return mesh;
+}
+
+/** Mesh arrays, plus positions relative to the model center (small enough for `float32`). */
+export async function loadMesh(subcase) {
+  const [tables, buf] = await Promise.all([
+    getJson(`/api/${subcase}/tables`),
+    request(`/api/${subcase}/mesh`).then((r) => r.arrayBuffer()),
+  ]);
+  const mesh = decodeMesh(buf, tables.sections);
+  mesh.types = tables.types;
+  mesh.properties = tables.properties;
+  const xyz = mesh.grid_xyz_basic;
+  const n = (mesh.nGrids = mesh.grid_ids.length);
+  mesh.nElems = mesh.elem_ids.length;
+  const lo = [Infinity, Infinity, Infinity];
+  const hi = [-Infinity, -Infinity, -Infinity];
+  for (let i = 0; i < 3 * n; i++) {
+    const k = i % 3;
+    if (xyz[i] < lo[k]) lo[k] = xyz[i];
+    if (xyz[i] > hi[k]) hi[k] = xyz[i];
+  }
+  const center = lo.map((v, k) => (v + hi[k]) / 2);
+  mesh.size = Math.hypot(...hi.map((v, k) => v - lo[k])) || 1;
+  mesh.positions = new Float32Array(3 * n);
+  for (let i = 0; i < 3 * n; i++) mesh.positions[i] = xyz[i] - center[i % 3];
+
+  mesh.gridIndex = new Map();
+  mesh.grid_ids.forEach((id, i) => mesh.gridIndex.set(id, i));
+  // Grid indices of the connected grids; NONE for scalar points, which have no position.
+  mesh.conn = mesh.conn_ids.map((id) => mesh.gridIndex.get(id) ?? NONE);
+  return mesh;
+}
+
+/** Translations scaled to a peak magnitude of 1, as `[x, y, z, magnitude]` per grid. */
+export async function loadMode(subcase, mode) {
+  const raw = new Float32Array(await (await request(`/api/${subcase}/mode/${mode}`)).arrayBuffer());
+  const n = raw.length / 3;
+  let peak = 0;
+  for (let i = 0; i < n; i++) peak = Math.max(peak, Math.hypot(raw[3 * i], raw[3 * i + 1], raw[3 * i + 2]));
+  const disp = new Float32Array(4 * n);
+  const lowest = [0, 0, 0, 0], highest = [0, 0, 0, 0];
+  for (let i = 0; i < n; i++) {
+    for (let k = 0; k < 3; k++) disp[4 * i + k] = peak ? raw[3 * i + k] / peak : 0;
+    disp[4 * i + 3] = Math.hypot(disp[4 * i], disp[4 * i + 1], disp[4 * i + 2]);
+    for (let k = 0; k < 4; k++) {
+      lowest[k] = Math.min(lowest[k], disp[4 * i + k]);
+      highest[k] = Math.max(highest[k], disp[4 * i + k]);
+    }
+  }
+  return { disp, lowest, highest, peak };
+}
+
+/** Percentage of the mode's strain energy per element, or null if not computed yet. */
+export async function loadEnergy(subcase, mode, compute) {
+  const res = await request(`/api/${subcase}/energy/${mode}${compute ? "?compute" : ""}`);
+  if (res.status === 204) return null;
+  const buf = await res.arrayBuffer();
+  const percent = new Float32Array(buf, 8);
+  let max = 0;
+  for (const v of percent) if (v > max) max = v;
+  return { total: new Float64Array(buf, 0, 1)[0], percent, max };
+}

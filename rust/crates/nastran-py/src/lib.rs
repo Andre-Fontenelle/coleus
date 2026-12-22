@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use nastran_core::{
@@ -15,12 +15,13 @@ use nastran_core::{
     SolveConfig, SolveMode,
 };
 use nastran_sol103::output::{flatbin, npy, op2};
+use nastran_sol103::viewer::{Card, SECTION_NAMES, TYPE_NAMES, Value};
 use nastran_sol103::{Sol103Result, SubcaseResult, viz};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyException, PyIOError, PyIndexError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyException, PyIOError, PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
 
 create_exception!(
     _nastran_rs,
@@ -60,6 +61,25 @@ fn element_table_to_dict(
         dict.set_item(eid, arr.into_pyarray(py))?;
     }
     Ok(dict.unbind())
+}
+
+fn rows_to_py<'py>(py: Python<'py>, rows: &[(String, Value)]) -> PyResult<Bound<'py, PyList>> {
+    let out = PyList::empty(py);
+    for (name, v) in rows {
+        match v {
+            Value::Int(i) => out.append((name, i))?,
+            Value::Real(r) => out.append((name, r))?,
+            Value::Text(t) => out.append((name, t))?,
+        }
+    }
+    Ok(out)
+}
+
+fn card_to_py<'py>(py: Python<'py>, card: &Card) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("title", &card.title)?;
+    d.set_item("values", rows_to_py(py, &card.rows)?)?;
+    Ok(d)
 }
 
 /// Python-visible SOL 103 result object satisfying the `Sol103ResultView` protocol.
@@ -338,6 +358,87 @@ impl PySol103Result {
             )));
         }
         let buf = py.detach(|| viz::pack_mode_f32(&self.inner, mode)).map_err(map_nastran_err)?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// Viewer tables that are small for any mesh: element type names, referenced properties,
+    /// names of the `viewer_mesh_bytes` sections, and `model_key`, equal for results that share
+    /// one model. Built on first use.
+    fn viewer_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let data = py.detach(|| self.inner.viewer_data()).map_err(map_nastran_err)?;
+        let d = PyDict::new(py);
+        d.set_item("types", TYPE_NAMES)?;
+        d.set_item("sections", SECTION_NAMES)?;
+        d.set_item("properties", data.props.iter().map(|p| (p.card, p.pid)).collect::<Vec<_>>())?;
+        d.set_item("model_key", Arc::as_ptr(&data) as usize)?;
+        Ok(d)
+    }
+
+    /// Packed element table, grids and display topology (`ViewerData::pack` layout).
+    fn viewer_mesh_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let buf = py.detach(|| self.inner.viewer_data().map(|d| d.pack())).map_err(map_nastran_err)?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// Element, property and material values of element `eid`.
+    fn element_info<'py>(&self, py: Python<'py>, eid: u32) -> PyResult<Bound<'py, PyDict>> {
+        let e = py
+            .detach(|| {
+                let Some(index) = self.inner.viewer_data()?.elem_index(eid) else { return Ok(None) };
+                self.inner.viewer.as_ref().map(|h| h.element_details(index)).transpose()
+            })
+            .map_err(map_nastran_err)?
+            .ok_or_else(|| PyKeyError::new_err(format!("no element with ID {eid}")))?;
+        let d = PyDict::new(py);
+        d.set_item("id", e.eid)?;
+        d.set_item("type", e.type_name)?;
+        d.set_item("pid", e.pid)?;
+        d.set_item("grids", e.grids)?;
+        d.set_item("values", rows_to_py(py, &e.element)?)?;
+        d.set_item("property", e.property.as_ref().map(|c| card_to_py(py, c)).transpose()?)?;
+        d.set_item("materials", e.materials.iter().map(|c| card_to_py(py, c)).collect::<PyResult<Vec<_>>>()?)?;
+        Ok(d)
+    }
+
+    /// IDs of all elements (ascending, rigid elements included): the rows of
+    /// `element_strain_energy`.
+    #[getter]
+    fn element_ids<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray1<u32>>> {
+        let data = py.detach(|| self.inner.viewer_data()).map_err(map_nastran_err)?;
+        Ok(data.elem_ids.clone().into_pyarray(py))
+    }
+
+    /// `(n_elements, n_modes)` strain energies `0.5 u_e^T K_e u_e`, with `NaN` rows for elements
+    /// without stiffness (`CONM2`, `RBE2`, `RBE3`). Computed for all modes on the first call,
+    /// with the GIL released, then cached.
+    fn element_strain_energy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
+        let (n_modes, values) = py
+            .detach(|| self.inner.strain_energy().map(|e| (e.n_modes, e.values.clone())))
+            .map_err(map_nastran_err)?;
+        let n_elem = values.len().checked_div(n_modes).unwrap_or(0);
+        let arr = numpy::ndarray::Array2::from_shape_vec((n_elem, n_modes), values)
+            .map_err(|e| PyRuntimeError::new_err(format!("strain energy shape error: {e}")))?;
+        Ok(arr.into_pyarray(py))
+    }
+
+    /// Whether `element_strain_energy` has already been computed.
+    #[getter]
+    fn strain_energy_ready(&self) -> bool {
+        self.inner.strain_energy_if_ready().is_some()
+    }
+
+    /// Strain energies of 0-based `mode` as `float64` total, then `float32[n_elements]`
+    /// percentages of it (`NaN` without stiffness). Computes them if needed.
+    fn strain_energy_bytes<'py>(&self, py: Python<'py>, mode: usize) -> PyResult<Bound<'py, PyBytes>> {
+        if mode >= self.inner.n_modes {
+            return Err(PyIndexError::new_err(format!(
+                "mode {mode} out of range (n_modes = {})",
+                self.inner.n_modes
+            )));
+        }
+        let buf = py
+            .detach(|| self.inner.strain_energy().map(|e| e.pack_mode(mode)))
+            .map_err(map_nastran_err)?;
         Ok(PyBytes::new(py, &buf))
     }
 
@@ -786,7 +887,7 @@ fn run_sol103(
     };
 
     let result = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
-        nastran_sol103::run_sol103_with_progress(&model, &config, tok, sink)
+        nastran_sol103::run_sol103_shared(Arc::new(model), &config, tok, sink)
     })?;
 
     Ok(PySol103Result { inner: result })
@@ -819,7 +920,7 @@ fn run_bdf_file(
     };
     let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
         let deck = nastran_bdf::parse_bdf_file(std::path::Path::new(&path))?;
-        nastran_sol103::run_sol103_deck_with_progress(&deck, &config, tok, sink)
+        nastran_sol103::run_sol103_deck_shared(Arc::new(deck), &config, tok, sink)
     })?;
     wrap_subcases(py, solved)
 }
@@ -853,7 +954,7 @@ fn run_bdf_str(
     let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
         let bd = base_dir.as_deref().map(std::path::Path::new);
         let deck = nastran_bdf::parse_bdf_str(&content, bd)?;
-        nastran_sol103::run_sol103_deck_with_progress(&deck, &config, tok, sink)
+        nastran_sol103::run_sol103_deck_shared(Arc::new(deck), &config, tok, sink)
     })?;
     wrap_subcases(py, solved)
 }

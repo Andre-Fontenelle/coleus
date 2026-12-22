@@ -1,0 +1,57 @@
+$ Viewer test: every line and spring element, RBE2, RBE3 and CONM2.
+SOL 103
+CEND
+TITLE = Viewer lines
+SPC = 1
+METHOD = 1
+BEGIN BULK
+EIGRL,1,,,8
+PARAM,COUPMASS,1
+MAT1,1,7.+10,,.33,2700.
+MAT1,2,2.+11,,.3,7850.
+PBAR,1,1,1.-3,2.-7,1.-7,2.-7
+PBEAM,2,2,1.-3,2.-7,1.-7,3.-8,2.-7
+PROD,3,2,1.-4,1.-9
+PELAS,4,3.+5
+PBUSH,5,K,1.+6,1.+6,1.+6,1.+4,1.+4,1.+4
+$ Cylindrical system with its axis along basic X, for the grids that carry CP = 7.
+CORD2C,7,0,0.,0.,0.,1.,0.,0.
+,0.,1.,0.
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,2.,0.,0.
+GRID,4,,3.,0.,0.
+GRID,5,,4.,0.,0.
+GRID,6,7,1.,0.,2.,,123456
+GRID,7,7,1.,90.,3.,,123456
+$ Same position as GRID 5.
+GRID,8,,4.,0.,0.
+GRID,9,,5.,0.,0.
+GRID,10,7,.5,0.,5.,7
+GRID,11,7,.5,120.,5.,7
+GRID,12,7,.5,240.,5.,7
+GRID,13,,5.5,0.,0.
+SPOINT,101,102
+CBAR,1,1,1,2,0.,1.,0.
+CBAR,2,1,2,3,0.,1.,0.
+CBEAM,3,2,3,4,0.,1.,0.
+CBEAM,4,2,4,5,0.,1.,0.
+CROD,5,3,3,6
+CONROD,6,4,7,1,2.-4,1.-9
+CELAS1,7,4,5,3,8,3
+CELAS2,8,2.+4,5,2
+CBUSH,9,5,5,8,,,,0
+CBUSH,10,5,8,,,,,0
+CBUSH,11,5,8,9,0.,1.,0.
+$ Spring from a grid to a scalar point, and one between scalar points only.
+CELAS2,12,1.+4,5,1,101
+CELAS2,13,1.+4,101,,102
+CELAS2,14,1.+4,102
+RBE2,20,9,123456,10,11,12
+RBE3,21,,13,123456,1.,123,10,11
+,12
+CONM2,30,13,,25.,.1,0.,0.
+,.5,,.5,,,.5
+CONM2,31,5,,5.
+SPC1,1,123456,1
+ENDDATA

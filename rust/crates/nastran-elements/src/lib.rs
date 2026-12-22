@@ -17,7 +17,7 @@ pub use cbar::{
 pub use conm2::{Conm2Kernel, Mat6, conm2_local_mass, eval_conm2_global};
 pub use dispatch::{
     ElemRef, OutputKind, collect_elements, element_dofs, element_id, element_quality_warnings,
-    eval_element, output_kind, recover_element, recover_element_modes,
+    eval_element, eval_element_with, output_kind, recover_element, recover_element_modes,
 };
 pub use line::ElemMatrices;
 pub use util::DMat;

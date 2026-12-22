@@ -9,10 +9,12 @@ pub mod ofp;
 pub mod rbmg;
 pub mod output;
 pub mod smp;
+pub mod viewer;
 pub mod viz;
 
 use std::collections::{BTreeMap, HashMap};
 use std::f64::consts::TAU;
+use std::sync::Arc;
 
 use faer::{Mat, Par};
 use nastran_core::{
@@ -36,6 +38,7 @@ pub use gpwg::GpwgResult;
 pub use ofp::format_f06_output;
 pub use rbmg::RbmgResult;
 pub use smp::SparseSmpResult;
+use viewer::{RetainedModel, ViewerHandle, ViewerSource};
 
 /// Result of one solved `SUBCASE` inside [`run_sol103_deck`].
 #[derive(Clone, Debug)]
@@ -126,6 +129,9 @@ pub struct Sol103Result {
     pub g_dof_map: Vec<(u32, u8, bool)>,
     /// Output geometry used by writers and the binary visualizer stream.
     pub geometry: OutputGeometry,
+    /// Access to the parsed model for the viewer. Only set by [`run_sol103_shared`] and
+    /// [`run_sol103_deck_shared`], which can keep the model without copying it.
+    pub viewer: Option<ViewerHandle>,
 }
 
 /// Compact per-grid geometry and display topology carried with every result so writers
@@ -297,6 +303,37 @@ pub fn run_sol103_deck_with_progress(
         detail: format!("{} subcase(s)", out.len()),
         fraction: 1.0,
     });
+    Ok(out)
+}
+
+/// [`run_sol103_with_progress`] whose result also keeps `model` for the viewer.
+pub fn run_sol103_shared(
+    model: Arc<Model>,
+    config: &SolveConfig,
+    token: &CancellationToken,
+    progress: &dyn ProgressSink,
+) -> Result<Sol103Result, NastranError> {
+    let mut res = run_sol103_with_progress(&model, config, token, progress)?;
+    let params = model.params;
+    let source = ViewerSource::new(RetainedModel::Model(model), config);
+    res.viewer = Some(ViewerHandle::new(source, params));
+    Ok(res)
+}
+
+/// [`run_sol103_deck_with_progress`] whose results also keep `deck` for the viewer. All
+/// subcases share it; each one holds only its own `PARAM`s.
+pub fn run_sol103_deck_shared(
+    deck: Arc<DeckRequest>,
+    config: &SolveConfig,
+    token: &CancellationToken,
+    progress: &dyn ProgressSink,
+) -> Result<Vec<SubcaseResult>, NastranError> {
+    let mut out = run_sol103_deck_with_progress(&deck, config, token, progress)?;
+    let source = ViewerSource::new(RetainedModel::Deck(deck.clone()), config);
+    // Results come back in deck order.
+    for (sc, spec) in out.iter_mut().zip(&deck.subcases) {
+        sc.result.viewer = Some(ViewerHandle::new(source.clone(), spec.params));
+    }
     Ok(out)
 }
 
@@ -999,6 +1036,7 @@ fn solve_steps5_to_12(
         title: model.title.clone(),
         g_dof_map: uset.index_dof.clone(),
         geometry: viz::build_output_geometry(model, geom, uset)?,
+        viewer: None,
     };
 
     // =========================================================================

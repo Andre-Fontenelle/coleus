@@ -4,14 +4,14 @@
 
 use std::collections::HashSet;
 
-use nastran_core::{GIdx, Mat1, Model, NastranError, PRod, ResolvedGeometry, USetTable};
+use nastran_core::{GIdx, Mat1, Model, ModelParams, NastranError, PRod, ResolvedGeometry, USetTable};
 
 use crate::line::{
     ElemMatrices, cbeam_forces, cbeam_matrices, cbush_forces, cbush_matrices, celas_force,
     celas_matrices, crod_forces, crod_matrices,
 };
 use crate::shell::{
-    cquad4_matrices, cquad4_stresses, cquad4_stresses_modes, ctria3_matrices, ctria3_stresses, ctria3_stresses_modes,
+    cquad4_matrices_with, cquad4_stresses, cquad4_stresses_modes, ctria3_matrices_with, ctria3_stresses, ctria3_stresses_modes,
 };
 use crate::solid::{csolid_matrices, csolid_stresses, csolid_stresses_modes, solid_quality_warnings};
 use crate::util::DMat;
@@ -112,7 +112,19 @@ pub fn eval_element(
     uset: &USetTable,
     er: ElemRef,
 ) -> Result<ElemMatrices, NastranError> {
-    let coup = model.params.coupmass;
+    eval_element_with(model, &model.params, geom, uset, er)
+}
+
+/// [`eval_element`] with `params` in place of `model.params`, so subcases with different
+/// element-level `PARAM`s can share one model.
+pub fn eval_element_with(
+    model: &Model,
+    params: &ModelParams,
+    geom: &ResolvedGeometry,
+    uset: &USetTable,
+    er: ElemRef,
+) -> Result<ElemMatrices, NastranError> {
+    let coup = params.coupmass;
     match er {
         ElemRef::CBar(i) => {
             let bar = &model.cbars[i];
@@ -141,8 +153,8 @@ pub fn eval_element(
             let p = model.pbushes.get(&el.pid).ok_or_else(|| missing("CBUSH", el.eid, "PBUSH", el.pid))?;
             cbush_matrices(el, p, geom, uset)
         }
-        ElemRef::CQuad4(i) => cquad4_matrices(&model.cquad4s[i], model, geom, uset),
-        ElemRef::CTria3(i) => ctria3_matrices(&model.ctria3s[i], model, geom, uset),
+        ElemRef::CQuad4(i) => cquad4_matrices_with(&model.cquad4s[i], model, params, geom, uset),
+        ElemRef::CTria3(i) => ctria3_matrices_with(&model.ctria3s[i], model, params, geom, uset),
         ElemRef::CSolid(i) => {
             let el = &model.csolids[i];
             let p = model.psolids.get(&el.pid).ok_or_else(|| missing(el.kind.card_name(), el.eid, "PSOLID", el.pid))?;

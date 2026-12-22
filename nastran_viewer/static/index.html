@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SOL 103 viewer</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="importmap">
+    { "imports": { "three": "/vendor/three.module.min.js", "three/addons/": "/vendor/" } }
+  </script>
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <aside id="controls">
+    <h1 id="title">SOL 103 viewer</h1>
+    <section>
+      <label class="field">Subcase <select id="subcase"></select></label>
+      <label class="field">Mode <select id="mode"></select></label>
+    </section>
+    <section>
+      <h2>Shape</h2>
+      <div class="segmented" role="radiogroup" aria-label="Shape">
+        <label><input type="radio" name="shape" value="undeformed"><span>Undeformed</span></label>
+        <label><input type="radio" name="shape" value="deformed" checked><span>Deformed</span></label>
+        <label><input type="radio" name="shape" value="animated"><span>Animated</span></label>
+      </div>
+      <label class="field">Amplitude <output id="amplitude-text"></output>
+        <input id="amplitude" type="range" min="0" max="50" step="0.5" value="10" title="Peak displacement as a percentage of the model size">
+      </label>
+    </section>
+    <section>
+      <h2>Color</h2>
+      <label class="field">Color by
+        <select id="color">
+          <option value="group">Group</option>
+          <option value="0">Displacement X (basic)</option>
+          <option value="1">Displacement Y (basic)</option>
+          <option value="2">Displacement Z (basic)</option>
+          <option value="3">Displacement magnitude</option>
+          <option value="energy">Strain energy</option>
+        </select>
+      </label>
+      <div class="segmented" role="radiogroup" aria-label="Color style" id="style">
+        <label><input type="radio" name="style" value="gradient" checked><span>Gradient</span></label>
+        <label title="One color for positive, one for negative values. X, Y and Z only."><input type="radio" name="style" value="flat"><span>Flat (+/−)</span></label>
+      </div>
+    </section>
+    <section>
+      <h2>Show</h2>
+      <label class="check"><input type="checkbox" id="edges" checked> Element edges</label>
+      <label class="check"><input type="checkbox" id="grids"> Grid points</label>
+      <label class="check"><input type="checkbox" id="grid-labels"> Grid IDs</label>
+      <label class="check"><input type="checkbox" id="element-labels"> Element IDs</label>
+      <p id="label-note" class="note" hidden></p>
+    </section>
+    <section>
+      <h2>Groups</h2>
+      <div class="segmented" role="radiogroup" aria-label="Group by">
+        <label><input type="radio" name="grouping" value="type" checked><span>Element type</span></label>
+        <label><input type="radio" name="grouping" value="property"><span>Property ID</span></label>
+      </div>
+      <p class="links"><button type="button" id="show-all">Show all</button><button type="button" id="hide-all">Hide all</button></p>
+      <ul id="groups"></ul>
+    </section>
+  </aside>
+  <main id="view">
+    <canvas id="labels"></canvas>
+    <div id="gizmo" role="group" aria-label="Standard views"></div>
+    <div id="legend" hidden></div>
+    <div id="busy" role="status" hidden></div>
+    <div id="error" role="alert" hidden></div>
+    <aside id="info" hidden></aside>
+    <div id="toolbar">
+      <span>Click selects</span>
+      <div class="segmented" role="radiogroup" aria-label="Click selects">
+        <label title="The grid under the pointer if there is one, otherwise the element"><input type="radio" name="pick" value="auto" checked><span>Auto</span></label>
+        <label><input type="radio" name="pick" value="grid"><span>Grids</span></label>
+        <label><input type="radio" name="pick" value="element"><span>Elements</span></label>
+      </div>
+      <button type="button" id="fit">Fit</button>
+    </div>
+  </main>
+</body>
+</html>

@@ -78,6 +78,16 @@ jobs:
         shell: bash
         run: python scripts/audit_wheel_licenses.py dist/*.whl
 
+      - name: Check the viewer in a clean environment outside the checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/clean"
+          bin="$RUNNER_TEMP/clean/bin"; [ -d "$bin" ] || bin="$RUNNER_TEMP/clean/Scripts"
+          "$bin/python" -m pip install dist/*.whl
+          script="$PWD/scripts/check_viewer_wheel.py"
+          cd "$RUNNER_TEMP" && "$bin/python" -I "$script"
+
       - name: Install built wheel and verify _nastran_rs + pytest parity harness
         shell: bash
         run: |

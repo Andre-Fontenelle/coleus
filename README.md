@@ -476,6 +476,36 @@ deformed_positions = positions + 0.1 * mode0_disp
 
 ---
 
+## Interactive Viewer (`nastran_viewer`)
+
+The wheel includes a browser-based viewer for the Rust solver's results. It needs no extra packages and works offline.
+
+```python
+import _nastran_rs, nastran_viewer
+
+nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))   # blocks until Ctrl-C
+
+viewer = nastran_viewer.show(results, block=False)          # returns at once
+print(viewer.url)
+viewer.close()
+```
+
+`show` takes one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
+
+- **Shape**: undeformed, deformed or animated; the amplitude is the peak displacement as a percentage of the model's bounding-box diagonal.
+- **Color**: by group, by displacement X/Y/Z (basic system) or magnitude, or by strain energy as a percentage of the mode's total.
+- **Groups**: color, opacity and visibility per element type or per property ID.
+- **Click** a grid for its coordinates in CP and basic, or an element for its grids, property and material values. In "Auto" the grid under the pointer wins over the element; switch to "Elements" on dense meshes.
+
+Beams are drawn from grid to grid without their offsets, and solids by their corner nodes. Masses, grounded springs and zero-length elements are markers. Springs that only connect scalar points have no position and are not drawn.
+
+The same data is available from Python. It is built on the first call and costs nothing during a solve:
+
+- `res.element_strain_energy()`: `(n_elements, n_modes)` array of `0.5 u_e^T K_e u_e`, rows ordered as `res.element_ids`, `NaN` for `CONM2`, `RBE2` and `RBE3`. For elastic modes each column sums to `gen_stiff / 2`.
+- `res.element_info(eid)`: type, property ID, grids, and the element, property and material values.
+
+---
+
 ## Complete End-to-End Example Script
 
 The script below creates a multi-subcase SOL 103 `.bdf` file, solves it from Python, and exports the results in **every** supported format:

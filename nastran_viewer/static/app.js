@@ -1,0 +1,499 @@
+// Page state and controls. All drawing is in scene.js.
+
+import * as THREE from "three";
+import { NONE, getJson, loadEnergy, loadMesh, loadMode } from "./data.js";
+import { COLOR, FLAT, RAMPS, SceneView } from "./scene.js";
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, props = {}, ...children) => {
+  const e = Object.assign(document.createElement(tag), props);
+  e.append(...children);
+  return e;
+};
+const checked = (name) => document.querySelector(`input[name="${name}"]:checked`).value;
+const num = (v) => (v === 0 ? "0" : String(Number(v.toPrecision(7))));
+const short = (v) => (v === 0 ? "0" : Number(v.toPrecision(4)).toString());
+
+const PALETTE = [
+  "#6fa8dc", "#e6a15c", "#7bc48a", "#d98a9b", "#b39ddb", "#d9c667", "#6cc5c1", "#c08a6b", "#a3b86c", "#8f9fe0",
+  "#d58bd0", "#90a4ae",
+];
+/** At most this many labels of each kind, one per cell of the window. */
+const MAX_LABELS = 250;
+const LABEL_CELL = [58, 18];
+const PERIOD = 2000; // ms per animation cycle
+/** Components below this fraction of the mode's peak are round-off. */
+const NEGLIGIBLE = 1e-6;
+
+const view = new SceneView($("view"));
+const state = {
+  info: null, subcase: 0, mode: 0, mesh: null, meshes: new Map(), shape: null, energy: null,
+  groups: null, selection: null,
+};
+let dirty = true;
+let labelsStale = true;
+let latest = 0;
+
+const redraw = () => { dirty = true; };
+const relabel = () => { dirty = labelsStale = true; };
+const current = () => state.info.subcases[state.subcase];
+const isRigid = () => current().rigid[state.mode];
+
+// ---- loading ------------------------------------------------------------------------------
+
+/** Run a loading step; its result is dropped if a newer step started meanwhile. */
+async function load(text, step) {
+  const ticket = ++latest;
+  const stale = () => ticket !== latest;
+  $("busy").textContent = text;
+  // Fast loads show no message, to avoid flicker.
+  const timer = setTimeout(() => { if (!stale()) $("busy").hidden = false; }, 120);
+  try {
+    await step(stale);
+    if (!stale()) $("error").hidden = true;
+  } catch (e) {
+    if (!stale()) {
+      $("error").textContent = e instanceof TypeError ? "The viewer is no longer running." : e.message;
+      $("error").hidden = false;
+    }
+  } finally {
+    clearTimeout(timer);
+    if (!stale()) $("busy").hidden = true;
+  }
+}
+
+/** Bring mesh, mode shape and energy in line with the selected subcase, mode and coloring. */
+const refresh = () => load("Loading…", async (stale) => {
+  const { subcase, mode } = state;
+  const key = current().mesh;
+  if (!state.meshes.has(key)) state.meshes.set(key, await loadMesh(key));
+  const shape = current().frequencies.length ? await loadMode(subcase, mode) : null;
+  if (stale()) return;
+  if (state.mesh !== state.meshes.get(key)) {
+    state.mesh = state.meshes.get(key);
+    view.setMesh(state.mesh);
+    state.groups = { type: makeGroups("type"), property: makeGroups("property") };
+    state.selection = null;
+    showGroups();
+  }
+  state.shape = shape;
+  state.energy = null;
+  if (shape) view.setMode(shape);
+  applyColor();
+  showInfo();
+  relabel();
+  if (!shape) return;
+  const wanted = $("color").value === "energy";
+  // Without `wanted` this only fetches energies that were computed before.
+  if (wanted) $("busy").textContent = "Computing strain energies…";
+  const energy = await loadEnergy(subcase, mode, wanted);
+  if (stale()) return;
+  state.energy = energy;
+  applyColor();
+  showInfo();
+});
+
+function showModes() {
+  const { frequencies, rigid } = current();
+  $("mode").replaceChildren(...frequencies.map((f, i) =>
+    el("option", { value: i, textContent: `${i + 1}: ${short(f)} Hz${rigid[i] ? " (rigid body)" : ""}` })));
+  state.mode = Math.min(state.mode, Math.max(0, frequencies.length - 1));
+  $("mode").value = state.mode;
+  $("title").textContent = current().title || "SOL 103 viewer";
+}
+
+// ---- groups -------------------------------------------------------------------------------
+
+/** Elements without a property are grouped by type in both groupings. */
+function makeGroups(kind) {
+  const m = state.mesh;
+  const byKey = new Map();
+  const of = new Uint32Array(m.nElems);
+  const groups = [];
+  for (let e = 0; e < m.nElems; e++) {
+    const prop = m.elem_prop[e];
+    const useProp = kind === "property" && prop !== NONE;
+    const key = useProp ? `p${prop}` : `t${m.elem_type[e]}`;
+    if (!byKey.has(key)) {
+      byKey.set(key, groups.length);
+      const [card, pid] = useProp ? m.properties[prop] : [];
+      groups.push({
+        name: useProp ? `${card} ${pid}` : m.types[m.elem_type[e]] + (kind === "property" ? " (no property)" : ""),
+        order: useProp ? prop : 1e9 + m.elem_type[e], count: 0, opacity: 1, visible: true,
+      });
+    }
+    of[e] = byKey.get(key);
+    groups[of[e]].count++;
+  }
+  const sorted = [...groups].sort((a, b) => a.order - b.order);
+  sorted.forEach((g, i) => { g.color = PALETTE[i % PALETTE.length]; });
+  return { groups, sorted, of };
+}
+
+function applyGroups() {
+  const { groups, of } = state.groups[checked("grouping")];
+  const looks = groups.map((g) => [
+    ...[1, 3, 5].map((i) => parseInt(g.color.slice(i, i + 2), 16)), g.visible ? Math.round(255 * g.opacity) : 0,
+  ]);
+  view.setLook((e) => looks[of[e]]);
+  relabel();
+}
+
+function showGroups() {
+  $("groups").replaceChildren(...state.groups[checked("grouping")].sorted.map((g) => {
+    const visible = el("input", { type: "checkbox", checked: g.visible, ariaLabel: `Show ${g.name}` });
+    const color = el("input", { type: "color", value: g.color, ariaLabel: `Color of ${g.name}` });
+    const opacity = el("input", { type: "range", min: 0.05, max: 1, step: 0.05, value: g.opacity, ariaLabel: `Opacity of ${g.name}` });
+    visible.onchange = () => { g.visible = visible.checked; applyGroups(); };
+    color.oninput = () => { g.color = color.value; applyGroups(); };
+    opacity.oninput = () => { g.opacity = Number(opacity.value); applyGroups(); };
+    return el("li", {}, visible, color, el("span", { textContent: g.name }),
+      el("span", { className: "count", textContent: g.count }),
+      el("label", { className: "opacity" }, "Opacity", opacity));
+  }));
+  applyGroups();
+}
+
+const setAllVisible = (visible) => {
+  for (const g of state.groups[checked("grouping")].groups) g.visible = visible;
+  showGroups();
+};
+
+// ---- color and legend -----------------------------------------------------------------------
+
+function applyColor() {
+  const u = view.uniforms;
+  const choice = $("color").value;
+  const { shape, energy } = state;
+  const signed = ["0", "1", "2"].includes(choice);
+  // Magnitude and strain energy are never negative, so flat coloring has no use there.
+  for (const input of document.querySelectorAll('input[name="style"]')) input.disabled = !signed;
+  const flat = signed && checked("style") === "flat";
+  $("style").hidden = choice === "group";
+  if (!signed) document.querySelector('input[name="style"][value="gradient"]').checked = true;
+  u.uFlat.value = flat;
+
+  const legend = [];
+  if (choice === "group" || !shape) {
+    u.uColorMode.value = COLOR.GROUP;
+  } else if (choice === "energy") {
+    const usable = energy && !isRigid() && energy.total > 0;
+    u.uColorMode.value = COLOR.ENERGY;
+    u.uRange.value = usable ? energy.max : 0;
+    view.setEnergy(usable ? energy.percent : null);
+    legend.push(el("strong", { textContent: "Strain energy" }));
+    if (isRigid()) legend.push(el("p", { textContent: "Not meaningful for a rigid-body mode." }));
+    else if (!energy) legend.push(el("p", { textContent: "Computing…" }));
+    else {
+      legend.push(bar(RAMPS.sequential), ticks("0 %", `${short(energy.max)} %`),
+        el("p", { textContent: "Percent of the mode's total, per element" }), swatch(FLAT.neutral, "No strain energy"));
+    }
+  } else {
+    const component = Number(choice);
+    const [low, high] = [-shape.lowest[component], shape.highest[component]];
+    const max = Math.max(low, high) < NEGLIGIBLE ? 0 : Math.max(low, high);
+    const text = (v) => short(v * shape.peak);
+    u.uColorMode.value = COLOR.DISPLACEMENT;
+    u.uComponent.value = component;
+    u.uRange.value = max;
+    legend.push(el("strong", { textContent: $("color").selectedOptions[0].textContent }));
+    if (max === 0) legend.push(el("p", { textContent: "Zero in this mode." }));
+    else if (flat) legend.push(swatch(FLAT.positive, `Positive, up to ${text(high)}`), swatch(FLAT.negative, `Negative, down to ${text(-low)}`));
+    else if (signed) legend.push(bar(RAMPS.diverging), ticks(text(-max), "0", text(max)));
+    else legend.push(bar(RAMPS.sequential), ticks("0", text(max)));
+    if (max > 0) legend.push(el("p", { textContent: "Eigenvector units, at the peak of the motion" }));
+  }
+  $("legend").replaceChildren(...legend);
+  $("legend").hidden = legend.length === 0;
+  redraw();
+}
+
+function bar(data) {
+  const c = el("canvas", { width: 256, height: 1 });
+  c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(data), 256, 1), 0, 0);
+  return c;
+}
+const ticks = (...values) => el("div", { className: "ticks" }, ...values.map((v) => el("span", { textContent: v })));
+function swatch(color, text) {
+  const s = el("span", { className: "swatch" });
+  s.style.background = color;
+  return el("div", {}, s, text);
+}
+
+// ---- selection -----------------------------------------------------------------------------
+
+const list = (rows) => el("dl", {}, ...rows.flatMap(([k, v]) =>
+  [el("dt", { textContent: k }), el("dd", { textContent: typeof v === "number" ? num(v) : v })]));
+
+const CP_NAMES = [
+  ["rectangular", "X", "Y", "Z"], ["cylindrical", "R", "θ (deg)", "Z"], ["spherical", "R", "θ (deg)", "φ (deg)"],
+];
+
+async function select(hit) {
+  const u = view.uniforms;
+  u.uSelected.value = hit?.element ?? NONE;
+  u.uSelectedGrid.value = hit?.grid ?? NONE;
+  state.selection = hit;
+  redraw();
+  showInfo();
+  if (hit?.element === undefined) return;
+  const eid = state.mesh.elem_ids[hit.element];
+  try {
+    const details = await getJson(`/api/${state.subcase}/element/${eid}`);
+    if (state.selection !== hit) return;
+    hit.details = details;
+    showInfo();
+    // Energies may have been computed since this mode was loaded, for instance from Python.
+    if (!state.energy) {
+      const { subcase, mode } = state;
+      const energy = await loadEnergy(subcase, mode, false);
+      if (energy && !state.energy && subcase === state.subcase && mode === state.mode) {
+        state.energy = energy;
+        showInfo();
+      }
+    }
+  } catch (e) {
+    $("error").textContent = e instanceof TypeError ? "The viewer is no longer running." : e.message;
+    $("error").hidden = false;
+  }
+}
+
+function energyRow(e) {
+  if (!["CONM2", "RBE2", "RBE3"].includes(state.mesh.types[state.mesh.elem_type[e]])) {
+    if (isRigid()) return "not meaningful (rigid-body mode)";
+    if (!state.energy) return "not computed yet (color by strain energy)";
+    const p = state.energy.percent[e];
+    return `${short(p)} % (${short((p / 100) * state.energy.total)})`;
+  }
+  return "none (no stiffness)";
+}
+
+function showInfo() {
+  const box = $("info");
+  const s = state.selection;
+  box.hidden = !s;
+  if (!s) return;
+  const m = state.mesh;
+  const close = el("button", { type: "button", textContent: "×", ariaLabel: "Clear selection", onclick: () => select(null) });
+  const head = (text) => el("header", {}, el("strong", { textContent: text }), close);
+  if (s.grid !== undefined) {
+    const g = s.grid;
+    const [kind, ...names] = CP_NAMES[m.grid_cp_kind[g]];
+    const cp = m.grid_cp[g];
+    const at = (a) => [0, 1, 2].map((k) => a[3 * g + k]);
+    box.replaceChildren(
+      head(`Grid ${m.grid_ids[g]}`),
+      el("h2", { textContent: cp === 0 ? "CP 0 (basic)" : `CP ${cp} (${kind})` }),
+      list(at(m.grid_xyz_cp).map((v, k) => [names[k], v])),
+      el("h2", { textContent: "Basic" }), list(at(m.grid_xyz_basic).map((v, k) => ["XYZ"[k], v])),
+    );
+    return;
+  }
+  const e = s.element, d = s.details;
+  const prop = m.elem_prop[e];
+  const grids = Array.from(m.conn_ids.subarray(m.conn_offset[e], m.conn_offset[e + 1])).join(", ");
+  const cards = d ? [
+    ...(d.values.length ? [el("h2", { textContent: "Element" }), list(d.values)] : []),
+    ...[d.property, ...d.materials].filter(Boolean).flatMap((c) => [el("h2", { textContent: c.title }), list(c.values)]),
+  ] : [];
+  box.replaceChildren(
+    head(`${m.types[m.elem_type[e]]} ${m.elem_ids[e]}`),
+    list([
+      ["Grids", grids], ["Property ID", prop === NONE ? "none" : String(m.properties[prop][1])],
+      [`Strain energy, mode ${state.mode + 1}`, energyRow(e)],
+    ]),
+    ...cards,
+  );
+}
+
+// ---- labels --------------------------------------------------------------------------------
+
+const labels = { ctx: $("labels").getContext("2d"), grids: [], elements: [], time: 0 };
+const point = new THREE.Vector3();
+const part = new THREE.Vector3();
+
+/** Mean of the element's grid positions; false if it has none. */
+function elementPosition(e, out) {
+  const m = state.mesh;
+  let n = 0;
+  out.set(0, 0, 0);
+  for (let i = m.conn_offset[e]; i < m.conn_offset[e + 1]; i++) {
+    if (m.conn[i] !== NONE) { out.add(view.gridPosition(m.conn[i], part)); n++; }
+  }
+  if (n) out.divideScalar(n);
+  return n > 0;
+}
+
+/** Choose what to label: nearest to the viewer first, at most one per cell. */
+function chooseLabels(count, shown, position) {
+  const { clientWidth: w, clientHeight: h } = $("view");
+  const cells = new Map();
+  let candidates = 0;
+  for (let i = 0; i < count; i++) {
+    if (!shown(i) || !position(i, point)) continue;
+    point.project(view.camera);
+    if (Math.abs(point.x) > 1 || Math.abs(point.y) > 1 || Math.abs(point.z) > 1) continue;
+    candidates++;
+    const cell = Math.floor(((point.x + 1) / 2) * w / LABEL_CELL[0]) + 1000 * Math.floor(((1 - point.y) / 2) * h / LABEL_CELL[1]);
+    const old = cells.get(cell);
+    if (!old || point.z < old.z) cells.set(cell, { i, z: point.z });
+  }
+  const chosen = [...cells.values()].sort((a, b) => a.z - b.z).slice(0, MAX_LABELS).map((c) => c.i);
+  return { chosen, candidates };
+}
+
+function drawLabels(now) {
+  const { ctx } = labels;
+  const m = state.mesh;
+  const show = { grids: $("grid-labels").checked, elements: $("element-labels").checked };
+  // Going through all grids is too slow for every frame of a large model.
+  if (labelsStale && now - labels.time > 150) {
+    labelsStale = false;
+    labels.time = now;
+    const none = { chosen: [], candidates: 0 };
+    const g = show.grids ? chooseLabels(m.nGrids, (i) => view.gridShown(i), (i, out) => view.gridPosition(i, out)) : none;
+    const e = show.elements ? chooseLabels(m.nElems, (i) => view.elementShown(i), elementPosition) : none;
+    [labels.grids, labels.elements] = [g.chosen, e.chosen];
+    const hidden = g.candidates + e.candidates - g.chosen.length - e.chosen.length;
+    $("label-note").hidden = hidden === 0;
+    $("label-note").textContent = `${hidden} labels hidden for lack of space. Zoom in to see more.`;
+  }
+  const { width, height } = ctx.canvas;
+  const ratio = window.devicePixelRatio;
+  ctx.clearRect(0, 0, width, height);
+  ctx.font = `${11 * ratio}px system-ui, sans-serif`;
+  ctx.textAlign = "center";
+  ctx.lineWidth = 3 * ratio;
+  ctx.strokeStyle = "#12161ccc";
+  // Grid IDs are plain text above the grid, element IDs are on a tag at the element's center.
+  const draw = (items, ids, position, tag) => {
+    for (const i of items) {
+      position(i, point);
+      point.project(view.camera);
+      const x = ((point.x + 1) / 2) * width, y = ((1 - point.y) / 2) * height + (tag ? 4 : -6) * ratio;
+      if (tag) {
+        const w = ctx.measureText(ids[i]).width + 6 * ratio;
+        ctx.fillStyle = "#ffd479";
+        ctx.fillRect(x - w / 2, y - 10.5 * ratio, w, 13.5 * ratio);
+      } else ctx.strokeText(ids[i], x, y);
+      ctx.fillStyle = tag ? "#12161c" : "#ffffff";
+      ctx.fillText(ids[i], x, y);
+    }
+  };
+  if (show.elements) draw(labels.elements, m.elem_ids, elementPosition, true);
+  if (show.grids) draw(labels.grids, m.grid_ids, (i, out) => view.gridPosition(i, out), false);
+}
+
+// ---- axis gizmo ----------------------------------------------------------------------------
+
+const AXES = [
+  ["X", [1, 0, 0], "#e8706a"], ["Y", [0, 1, 0], "#7fc97f"], ["Z", [0, 0, 1], "#6fa8dc"],
+];
+const gizmo = [];
+{
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  $("gizmo").append(svg);
+  for (const [name, axis, color] of AXES) {
+    const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+    line.setAttribute("stroke", color);
+    line.setAttribute("stroke-width", 2);
+    svg.append(line);
+    for (const sign of [1, -1]) {
+      const label = (sign > 0 ? "+" : "−") + name;
+      const direction = axis.map((v) => v * sign);
+      const button = el("button", {
+        type: "button", textContent: sign > 0 ? name : "", title: `View from ${label}`, ariaLabel: `View from ${label}`,
+        onclick: () => { view.view(direction); relabel(); },
+      });
+      button.style.background = color;
+      if (sign < 0) button.style.opacity = 0.55;
+      $("gizmo").append(button);
+      gizmo.push({ direction: new THREE.Vector3(...direction), button, line: sign > 0 ? line : null });
+    }
+  }
+  $("gizmo").append(el("button", {
+    type: "button", className: "iso", textContent: "Iso", title: "Isometric view",
+    onclick: () => { view.view([1, -1, 1]); relabel(); },
+  }));
+}
+
+function drawGizmo() {
+  for (const { direction, button, line } of gizmo) {
+    point.copy(direction).transformDirection(view.camera.matrixWorldInverse);
+    const x = 55 + 40 * point.x, y = 55 - 40 * point.y;
+    button.style.left = `${x}px`;
+    button.style.top = `${y}px`;
+    button.style.zIndex = Math.round(10 + 9 * point.z);
+    if (line) for (const [k, v] of [["x1", 55], ["y1", 55], ["x2", x], ["y2", y]]) line.setAttribute(k, v);
+  }
+}
+
+// ---- frame loop ----------------------------------------------------------------------------
+
+function amplitude() { return (Number($("amplitude").value) / 100) * state.mesh.size; }
+
+function frame(now) {
+  requestAnimationFrame(frame);
+  if (!state.mesh) return;
+  const shape = checked("shape");
+  const animated = shape === "animated" && state.shape;
+  if (!dirty && !animated && !labelsStale) return;
+  dirty = false;
+  const factor = shape === "undeformed" ? 0 : animated ? Math.sin((2 * Math.PI * now) / PERIOD) : 1;
+  view.setScale(state.shape ? factor * amplitude() : 0);
+  view.render();
+  drawLabels(now);
+  drawGizmo();
+}
+
+function resize() {
+  view.resize();
+  const c = $("labels"), ratio = window.devicePixelRatio;
+  c.width = $("view").clientWidth * ratio;
+  c.height = $("view").clientHeight * ratio;
+  c.style.width = `${$("view").clientWidth}px`;
+  c.style.height = `${$("view").clientHeight}px`;
+  relabel();
+}
+
+// ---- events --------------------------------------------------------------------------------
+
+$("subcase").onchange = (e) => { state.subcase = Number(e.target.value); showModes(); refresh(); };
+$("mode").onchange = (e) => { state.mode = Number(e.target.value); refresh(); };
+$("color").onchange = () => {
+  if ($("color").value === "energy" && !state.energy && state.shape) refresh();
+  else applyColor();
+};
+$("amplitude").oninput = () => { $("amplitude-text").textContent = `${$("amplitude").value} % of model size`; relabel(); };
+$("edges").onchange = (e) => { view.uniforms.uEdges.value = e.target.checked; redraw(); };
+$("grids").onchange = (e) => { view.uniforms.uShowGrids.value = e.target.checked; redraw(); };
+$("grid-labels").onchange = $("element-labels").onchange = relabel;
+$("show-all").onclick = () => setAllVisible(true);
+$("hide-all").onclick = () => setAllVisible(false);
+$("fit").onclick = () => { view.fit(); relabel(); };
+for (const [name, handler] of [["shape", relabel], ["style", applyColor], ["grouping", showGroups]]) {
+  for (const input of document.querySelectorAll(`input[name="${name}"]`)) input.onchange = handler;
+}
+view.controls.addEventListener("change", relabel);
+
+let down = null;
+view.canvas.addEventListener("pointerdown", (e) => { down = e.button === 0 ? [e.offsetX, e.offsetY] : null; });
+view.canvas.addEventListener("pointerup", (e) => {
+  // A drag moves the camera; only a click selects.
+  if (!down || !state.mesh || Math.hypot(e.offsetX - down[0], e.offsetY - down[1]) > 4) return;
+  select(view.pick(e.offsetX, e.offsetY, checked("pick")));
+});
+
+new ResizeObserver(resize).observe($("view"));
+resize();
+$("amplitude").oninput();
+globalThis.nastranViewer = { view, state }; // for use from the browser console
+requestAnimationFrame(frame);
+
+await load("Loading…", async () => {
+  state.info = await getJson("/api/info");
+  $("subcase").replaceChildren(...state.info.subcases.map((s, i) =>
+    el("option", { value: i, textContent: s.label ? `${s.id}: ${s.label}` : s.id })));
+  showModes();
+});
+if (state.info) refresh();

@@ -43,7 +43,7 @@
 //! free and soft simply supported edges that carries the twisting moment. `D` is taken about the neutral plane.
 
 use nastran_core::{
-    CQuad4, CTria3, CornerThickness, GIdx, Model, NastranError, PComp, PShell, ResolvedGeometry, ShellOrient,
+    CQuad4, CTria3, CornerThickness, GIdx, Model, ModelParams, NastranError, PComp, PShell, ResolvedGeometry, ShellOrient,
     USetTable,
 };
 
@@ -694,7 +694,7 @@ struct ShellLocal {
     m: DMat,
 }
 
-fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, coupmass: i32) -> Result<ShellLocal, NastranError> {
+fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, coupmass: i32, k6rot: f64) -> Result<ShellLocal, NastranError> {
     let sg = shell_geometry("CQUAD4", el.eid, &el.g, el.orient, geom, uset)?;
     let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs, &el.corner_t, 4)?;
     let c6 = section_matrix(&sec);
@@ -715,7 +715,7 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
     let j0 = q4_jac(&sg.xy, &dxi, &deta);
     let h2 = [0, 1].map(|d| 4.0 * (j0[0][d] * j0[0][d] + j0[1][d] * j0[1][d]));
     let ds = shear_matrix(&sec, h2, None);
-    let gam = drilling_gamma(&sec, model.params.k6rot);
+    let gam = drilling_gamma(&sec, k6rot);
     // Incompatible membrane modes (QM6): `eps += G a`, with `a` condensed below. They need a
     // membrane stiffness to act on.
     let qm6 = sec.a[0][0] > 0.0 && sec.a[2][2] > 0.0;
@@ -782,8 +782,13 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
 }
 
 pub fn cquad4_matrices(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTable) -> Result<ElemMatrices, NastranError> {
-    let sl = quad_local(el, model, geom, uset, model.params.coupmass)?;
-    Ok(shell_global(sl, model.params.coupmass))
+    cquad4_matrices_with(el, model, &model.params, geom, uset)
+}
+
+/// [`cquad4_matrices`] with `params` in place of `model.params`.
+pub fn cquad4_matrices_with(el: &CQuad4, model: &Model, params: &ModelParams, geom: &ResolvedGeometry, uset: &USetTable) -> Result<ElemMatrices, NastranError> {
+    let sl = quad_local(el, model, geom, uset, params.coupmass, params.k6rot)?;
+    Ok(shell_global(sl, params.coupmass))
 }
 
 // ---------------------------------------------------------------------------
@@ -821,7 +826,7 @@ fn t3_rows(xy: &[[f64; 2]], r: f64, s: f64) -> (PointB, DMat, f64) {
     (pb, bs, det)
 }
 
-fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, coupmass: i32) -> Result<ShellLocal, NastranError> {
+fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, coupmass: i32, k6rot: f64) -> Result<ShellLocal, NastranError> {
     let sg = shell_geometry("CTRIA3", el.eid, &el.g, el.orient, geom, uset)?;
     let sec = section_for(model, el.pid, el.eid, sg.th_mat, el.zoffs, &el.corner_t, 3)?;
     let c6 = section_matrix(&sec);
@@ -835,7 +840,7 @@ fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
         h2 = h2.max((xy[b][0] - xy[a][0]).powi(2) + (xy[b][1] - xy[a][1]).powi(2));
     }
     let ds = shear_matrix(&sec, [h2; 2], Some(h2));
-    let gam = drilling_gamma(&sec, model.params.k6rot);
+    let gam = drilling_gamma(&sec, k6rot);
     let mut k = DMat::zeros(18, 18);
     let mut m = DMat::zeros(18, 18);
     for (r, s, w) in triangle_rule(2) {
@@ -873,8 +878,13 @@ fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
 }
 
 pub fn ctria3_matrices(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTable) -> Result<ElemMatrices, NastranError> {
-    let sl = tria_local(el, model, geom, uset, model.params.coupmass)?;
-    Ok(shell_global(sl, model.params.coupmass))
+    ctria3_matrices_with(el, model, &model.params, geom, uset)
+}
+
+/// [`ctria3_matrices`] with `params` in place of `model.params`.
+pub fn ctria3_matrices_with(el: &CTria3, model: &Model, params: &ModelParams, geom: &ResolvedGeometry, uset: &USetTable) -> Result<ElemMatrices, NastranError> {
+    let sl = tria_local(el, model, geom, uset, params.coupmass, params.k6rot)?;
+    Ok(shell_global(sl, params.coupmass))
 }
 
 // ---------------------------------------------------------------------------
@@ -926,7 +936,7 @@ pub fn cquad4_stresses_modes(
     u_modes: &[f64],
     n_modes: usize,
 ) -> Result<Vec<f64>, NastranError> {
-    let sl = quad_local(el, model, geom, uset, -1)?;
+    let sl = quad_local(el, model, geom, uset, -1, model.params.k6rot)?;
     let (pb, _, _) = q4_rows(&sl.sg.xy, 0.0, 0.0);
     let t = shell_transform(&sl.sg);
     Ok(recover_modes(&sl, &t, &pb.bm, &pb.bb, u_modes, n_modes))
@@ -941,7 +951,7 @@ pub fn ctria3_stresses_modes(
     u_modes: &[f64],
     n_modes: usize,
 ) -> Result<Vec<f64>, NastranError> {
-    let sl = tria_local(el, model, geom, uset, -1)?;
+    let sl = tria_local(el, model, geom, uset, -1, model.params.k6rot)?;
     let (pb, _, _) = t3_rows(&sl.sg.xy, 1.0 / 3.0, 1.0 / 3.0);
     let t = shell_transform(&sl.sg);
     Ok(recover_modes(&sl, &t, &pb.bm, &pb.bb, u_modes, n_modes))

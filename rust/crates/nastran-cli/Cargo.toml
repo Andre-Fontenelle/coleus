@@ -14,3 +14,6 @@ metis = ["nastran-sol103/metis"]
 nastran-core.workspace = true
 nastran-bdf.workspace = true
 nastran-sol103.workspace = true
+
+[dev-dependencies]
+nastran-elements.workspace = true

@@ -724,6 +724,7 @@ version = "0.1.0"
 dependencies = [
  "nastran-bdf",
  "nastran-core",
+ "nastran-elements",
  "nastran-sol103",
 ]
 

@@ -156,6 +156,7 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
     let cc = parse_case_control(&lexed.case_control_lines)?;
 
     let mut warnings = lexed.warnings;
+    warnings.extend(cc.warnings.iter().cloned());
     let mut base = Model::default();
     base.title = cc.title.clone();
 

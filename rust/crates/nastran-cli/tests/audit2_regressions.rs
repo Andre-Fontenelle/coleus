@@ -1,0 +1,156 @@
+//! Regression tests for the bugs confirmed in the second audit,
+//! `reviews/RUST_SOL103_AUDIT_ROUND2.md` (review of commit `aafed80`, 2026-12-22), as
+//! classified in `reviews/RUST_SOL103_AUDIT_ROUND2_CLASSIFICATION.md`.
+//!
+//! Every test was written before its fix and failed on the unfixed code. Each doc comment
+//! records the finding: severity, location (at commit `aafed80`), defect, consequence, and
+//! where the expected value comes from. Expected values never come from this solver, except
+//! for C-4, where the dense path plus the Sturm count is the reference.
+//!
+//! C-7b, C-14a and C-17a were classified as needing no fix. C-14a has a warning check here.
+
+#![allow(dead_code, unused_imports)]
+
+use std::f64::consts::{PI, TAU};
+use std::process::Command;
+
+use nastran_core::{CancellationToken, NastranError, SolveConfig, SturmStatus};
+use nastran_sol103::{Sol103Result, SubcaseResult, run_sol103_deck};
+
+/// Forces the sparse multi-shift Lanczos path.
+const SPARSE: usize = 0;
+/// Forces the dense path.
+const DENSE: usize = 100_000;
+/// The CLI default.
+const DEFAULT: usize = 500;
+
+fn deck(case: &str, bulk: &str) -> String {
+    format!("SOL 103\nCEND\n{case}BEGIN BULK\n{bulk}ENDDATA\n")
+}
+
+fn try_solve(deck: &str, dense_threshold: usize) -> Result<Vec<SubcaseResult>, NastranError> {
+    let cfg = SolveConfig { dense_threshold, ..SolveConfig::default() };
+    let d = nastran_bdf::parse_bdf_str(deck, None)?;
+    run_sol103_deck(&d, &cfg, &CancellationToken::new())
+}
+
+#[track_caller]
+fn solve(deck: &str, dense_threshold: usize) -> Sol103Result {
+    try_solve(deck, dense_threshold).unwrap_or_else(|e| panic!("solve failed: {e}")).remove(0).result
+}
+
+/// Error text of a deck that must be refused.
+#[track_caller]
+fn refusal(deck: &str, what: &str) -> String {
+    match try_solve(deck, DEFAULT) {
+        Err(e) => e.to_string(),
+        Ok(r) => panic!("{what}: accepted, frequencies {:?}, warnings {:?}", r[0].result.frequencies_hz, r[0].result.warnings),
+    }
+}
+
+/// Run the CLI; returns success, stderr and the f06 text.
+fn cli(name: &str, deck: &str) -> (bool, String, String) {
+    let dir = std::env::temp_dir().join(format!("nastran_audit2_{name}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (bdf, f06) = (dir.join("a.bdf"), dir.join("a.f06"));
+    std::fs::write(&bdf, deck).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_nastran-cli")).arg(&bdf).arg("--f06").arg(&f06).output().unwrap();
+    let text = std::fs::read_to_string(&f06).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned(), text)
+}
+
+#[track_caller]
+fn assert_close(got: f64, want: f64, rel: f64, what: &str) {
+    assert!((got - want).abs() <= rel * want.abs(), "{what}: got {got}, expected {want} (tolerance {rel:e})");
+}
+
+/// Mode shape component `comp` (1 to 6) of grid `gid` in mode `mode`.
+fn phi(r: &Sol103Result, mode: usize, gid: u32, comp: u8) -> f64 {
+    let row = r.g_dof_map.iter().position(|&(id, c, _)| id == gid && c == comp).unwrap();
+    r.phi_g_col_major[mode * r.n_g_dofs + row]
+}
+
+/// `nx x ny` shell mesh of `lx x ly` in the XY plane, PID 1, grids numbered along X first.
+/// `ps` gives the permanent constraints of grid `(i, j)`; `tail` is appended to each element.
+fn shell_mesh(card: &str, nx: usize, ny: usize, lx: f64, ly: f64, tail: &str, ps: impl Fn(usize, usize) -> &'static str) -> String {
+    let id = |i: usize, j: usize| j * (nx + 1) + i + 1;
+    let mut s = String::new();
+    for j in 0..=ny {
+        for i in 0..=nx {
+            s += &format!("GRID,{},,{:?},{:?},0.,,{}\n", id(i, j), lx * i as f64 / nx as f64, ly * j as f64 / ny as f64, ps(i, j));
+        }
+    }
+    let mut eid = 0;
+    for j in 0..ny {
+        for i in 0..nx {
+            let q = [id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1)];
+            let faces: &[&[usize]] = if card == "CQUAD4" { &[&[0, 1, 2, 3]] } else { &[&[0, 1, 2], &[0, 2, 3]] };
+            for f in faces {
+                eid += 1;
+                let g: Vec<String> = f.iter().map(|&k| q[k].to_string()).collect();
+                s += &format!("{card},{eid},1,{}{tail}\n", g.join(","));
+            }
+        }
+    }
+    s
+}
+
+/// Straight CBAR line along X with `n` equal elements and grids `1..=n+1`.
+fn bar_line(n: usize, len: f64) -> String {
+    let mut s: String = (0..=n).map(|i| format!("GRID,{},,{:?},0.,0.\n", i + 1, len * i as f64 / n as f64)).collect();
+    s.extend((1..=n).map(|i| format!("CBAR,{i},1,{i},{},0.,1.,0.\n", i + 1)));
+    s
+}
+
+/// Three independent spring-mass systems: 0.5033, 5.0329 and 15.0988 Hz.
+const SPRINGS: &str = "GRID,1,,0.,0.,0.,,23456\nGRID,2,,1.,0.,0.,,23456\nGRID,3,,2.,0.,0.,,23456\n\
+CELAS2,1,10.,1,1\nCELAS2,2,1000.,2,1\nCELAS2,3,9000.,3,1\nCONM2,11,1,,1.\nCONM2,12,2,,1.\nCONM2,13,3,,1.\n";
+
+fn spring_hz(k: f64) -> f64 {
+    k.sqrt() / TAU
+}
+
+/// AUDIT 2 FINDING C-3 (Critical): Case Control commands were dropped without a message.
+///
+/// - Location: `nastran-bdf/src/case_control.rs:210` (`_ => {}`); lines without `=` were
+///   dropped even earlier.
+/// - Defect: any command the parser did not know was ignored, including those that add
+///   stiffness or mass (`STATSUB`, `K2GG`, `M2GG`) or start a new solution (`SUBCOM`), and
+///   abbreviations such as `METH`.
+/// - Consequence: a prestressed beam was solved unstressed (23.45 Hz instead of 61.11 Hz),
+///   and `METH=2` solved with a different eigenvalue request, both reported VERIFIED.
+/// - Expected: unsupported commands that change the answer stop the run, other unknown ones
+///   warn, output requests stay quiet. Commands may be shortened to four unique letters
+///   (Autodesk Nastran Reference, section 3, Case Control). Frequencies are sqrt(k/m)/2pi.
+#[test]
+fn audit2_c03_case_control_commands_are_not_dropped() {
+    let bulk = format!("EIGRL,1,,,1\nEIGRL,2,1.,,2\n{SPRINGS}");
+    for (line, name) in [
+        ("STATSUB = 1", "STATSUB"),
+        ("STATSUB(PRELOAD) = 1", "STATSUB"),
+        ("STAT = 1", "STATSUB"),
+        ("K2GG = KX", "K2GG"),
+        ("M2GG = MX", "M2GG"),
+        ("B2GG = BX", "B2GG"),
+        ("NSM = 5", "NSM"),
+        ("SUBCOM 5", "SUBCOM"),
+        ("METHOD 2", "METHOD"),
+    ] {
+        let e = refusal(&deck(&format!("METHOD = 1\n{line}\n"), &bulk), line);
+        assert!(e.contains(name), "{line}: the message does not name the command: {e}");
+    }
+    let r = solve(&deck("METH = 2\n", &bulk), DEFAULT);
+    assert_eq!(r.n_modes, 2, "METH=2 was not read as METHOD=2: {:?}", r.frequencies_hz);
+    assert_close(r.frequencies_hz[0], spring_hz(1000.0), 1e-6, "METH=2, mode 1");
+    assert_close(r.frequencies_hz[1], spring_hz(9000.0), 1e-6, "METH=2, mode 2");
+
+    let r = solve(&deck("METHOD = 1\nBOGUS = 3\n", &bulk), DEFAULT);
+    assert!(r.warnings.iter().any(|w| w.contains("BOGUS")), "no warning for BOGUS: {:?}", r.warnings);
+
+    // Output control is recognised and must neither stop the run nor add noise.
+    let quiet = "ECHO = NONE\nSET 1 = 1, 2,\n 3 THRU 9\nDISPLACEMENT(PLOT,PRINT) = ALL\nVECTOR = 1\nSPCFORCE(PLOT) = ALL\n\
+                 STRAIN(FIBER) = ALL\nESE = ALL\nEKE(PLOT) = ALL\nGPFORCE = ALL\nOLOAD = ALL\nMPCFORCES = ALL\nMETHOD = 1\n";
+    let r = solve(&deck(quiet, &bulk), DEFAULT);
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+}

@@ -1,8 +1,10 @@
 // Command palette and keyboard shortcuts.
 //
-// A command is `{ title, run, keys, words, detail, available }`, of which only the first two are needed:
+// A command is `{ title, run, options, keys, words, detail, available }`. It needs a title, and either
+// `run` or `options`:
 //   title      text in the list, or a function that returns it
 //   run        called without arguments
+//   options    commands to choose from in a second list, which may have shortcuts of their own
 //   keys       shortcut such as "Mod+Shift+O"; "Mod" is Cmd on a Mac and Ctrl elsewhere. The last
 //              part is a `KeyboardEvent.key`. Setting it is all it takes to add a shortcut.
 //   words      more words to find it by
@@ -47,8 +49,10 @@ function filter(commands, typed) {
  */
 export function createPalette(dialog, commands, search, openKeys) {
   const input = dialog.querySelector("input"), list = dialog.querySelector('[role="listbox"]');
-  const none = dialog.querySelector("p");
+  const none = dialog.querySelector("p"), nothing = none.textContent;
+  const placeholder = input.placeholder;
   let shown = [], active = 0;
+  let parent = null; // the command whose options are listed
 
   const activate = (i) => {
     active = i;
@@ -57,14 +61,29 @@ export function createPalette(dialog, commands, search, openKeys) {
     if (shown.length) input.setAttribute("aria-activedescendant", `command-${i}`);
     else input.removeAttribute("aria-activedescendant");
   };
-  const run = (command) => { dialog.close(); command.run(); };
+  /** Lists the options of `command`, or all commands if it is null. */
+  const show = (command) => {
+    parent = command;
+    input.value = "";
+    input.placeholder = command ? text(command.title) : placeholder;
+    none.textContent = command ? "Nothing found. Press Backspace to go back." : nothing;
+    if (!dialog.open) dialog.showModal();
+    update();
+  };
+  const run = (command) => {
+    if (command.options) return show(command);
+    dialog.close();
+    command.run();
+  };
   const span = (className, textContent) => Object.assign(document.createElement("span"), { className, textContent });
   const update = () => {
-    shown = [...search(input.value), ...filter(commands.filter(usable), input.value)];
+    const typed = input.value;
+    shown = parent ? filter(parent.options.filter(usable), typed) : [...search(typed), ...filter(commands.filter(usable), typed)];
     list.replaceChildren(...shown.map((command, i) => {
       const row = Object.assign(document.createElement("div"), { id: `command-${i}`, role: "option", onclick: () => run(command) });
       row.append(span("title", text(command.title)));
       if (command.detail) row.append(span("detail", text(command.detail)));
+      if (command.options) row.append(span("detail", "›"));
       if (command.keys) row.append(Object.assign(document.createElement("kbd"), { textContent: describeKeys(command.keys) }));
       // Only when the pointer moves: a list that changes under a resting pointer must not select.
       row.onpointermove = () => { if (active !== i) activate(i); };
@@ -74,16 +93,15 @@ export function createPalette(dialog, commands, search, openKeys) {
     activate(0);
   };
   const toggle = () => {
-    if (dialog.open) return dialog.close();
-    input.value = "";
-    dialog.showModal();
-    update();
+    if (dialog.open) dialog.close();
+    else show(null);
   };
 
   input.oninput = update;
   dialog.onkeydown = (e) => {
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
     if (step && shown.length) activate((active + step + shown.length) % shown.length);
+    else if (e.key === "Backspace" && parent && !input.value) show(null);
     else if (e.key === "Enter" && !e.isComposing) { if (shown[active]) run(shown[active]); }
     else return;
     e.preventDefault();
@@ -95,12 +113,12 @@ export function createPalette(dialog, commands, search, openKeys) {
   window.addEventListener("keydown", (e) => {
     const open = pressed(e, openKeys);
     // While the palette is open, keys such as Cmd+Left belong to its text field.
-    const command = open || dialog.open ? null : commands.find((c) => c.keys && pressed(e, c.keys));
+    const command = open || dialog.open ? null : commands.flatMap((c) => [c, ...(c.options ?? [])]).find((c) => c.keys && pressed(e, c.keys));
     if (!open && !command) return;
     e.preventDefault();
     e.stopPropagation();
     if (open) toggle();
-    else if (usable(command)) command.run();
+    else if (usable(command)) run(command);
   }, true);
   return toggle;
 }

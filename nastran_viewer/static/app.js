@@ -1042,9 +1042,14 @@ const COMMANDS = [
   { title: "Copy image", words: "screenshot picture clipboard png", available: hasMesh, run: copyImage },
   { title: "Save GIF", words: "animation export download", available: () => hasShape() && !$("save-gif").disabled, run: saveGif },
   { title: "Fit the model in the window", words: "view zoom reset", available: hasMesh, run: () => { flight = null; view.fit(); relabel(); } },
-  { title: "Isometric view", available: hasMesh, run: () => lookFrom([1, -1, 1]) },
-  ...AXES.flatMap(([name, axis]) => [1, -1].map((sign) => (
-    { title: `View from ${sign > 0 ? "+" : "−"}${name}`, words: `${sign > 0 ? "+" : "-"}${name}`, available: hasMesh, run: () => lookFrom(axis.map((v) => v * sign)) }))),
+  {
+    title: "Change view angle", words: "camera orientation isometric standard views +x -x +y -y +z -z", available: hasMesh,
+    options: [
+      { title: "Isometric", run: () => lookFrom([1, -1, 1]) },
+      ...AXES.flatMap(([name, axis]) => [1, -1].map((sign) => (
+        { title: `From ${sign > 0 ? "+" : "−"}${name}`, words: `${sign > 0 ? "+" : "-"}${name}`, run: () => lookFrom(axis.map((v) => v * sign)) }))),
+    ],
+  },
 ];
 
 /** Colors by strain energy first, which computes it if needed. */

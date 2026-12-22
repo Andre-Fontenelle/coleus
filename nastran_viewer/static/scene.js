@@ -383,11 +383,11 @@ export class SceneView {
     const rgba = u.uElem.value.image.data;
     const HIDDEN = 1, SHOWN = 2;
     const state = new Uint8Array(mesh.nGrids);
-    this.hasTransparent = false;
+    this.lowestAlpha = 255; // of the elements shown
     for (let e = 0; e < mesh.nElems; e++) {
       const c = look(e);
       rgba.set(c, 4 * e);
-      if (c[3] > 0 && c[3] < 255) this.hasTransparent = true;
+      if (c[3] > 0) this.lowestAlpha = Math.min(this.lowestAlpha, c[3]);
       for (let i = mesh.conn_offset[e]; i < mesh.conn_offset[e + 1]; i++) {
         if (mesh.conn[i] !== NONE) state[mesh.conn[i]] |= c[3] > 0 ? SHOWN : HIDDEN;
       }
@@ -396,6 +396,7 @@ export class SceneView {
     u.uElem.value.needsUpdate = u.uGrid.value.needsUpdate = true;
   }
 
+  get hasTransparent() { return this.lowestAlpha < 255; }
   elementShown(e) { return this.uniforms.uElem.value.image.data[4 * e + 3] > 0; }
   gridShown(g) { return this.uniforms.uGrid.value.image.data[g] > 0; }
 

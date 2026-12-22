@@ -73,6 +73,12 @@
   <main id="view">
     <canvas id="labels"></canvas>
     <div id="gizmo" role="group" aria-label="Standard views"></div>
+    <div id="actions">
+      <button type="button" id="copy-image" class="action" title="Copy a picture of the view, with a transparent background">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 6h4l1.5-2.5h5L14 6h4v10.5H2z"/><circle cx="10" cy="11" r="3"/></svg><span role="status">Copy image</span></button>
+      <button type="button" id="save-gif" class="action" title="Save one cycle of the motion as an animated GIF">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h16v12H2zM5.5 4v12M14.5 4v12M2 8h3.5M2 12h3.5M14.5 8H18M14.5 12H18"/></svg><span>Save GIF</span></button>
+    </div>
     <div id="legend" hidden></div>
     <div id="busy" role="status" hidden></div>
     <div id="error" role="alert" hidden></div>
@@ -84,7 +90,7 @@
         <label><input type="radio" name="pick" value="grid"><span>Grids</span></label>
         <label><input type="radio" name="pick" value="element"><span>Elements</span></label>
       </div>
-      <button type="button" id="fit">Fit</button>
+      <button type="button" id="fit" title="Fit the model in the window">Fit</button>
     </div>
   </main>
 </body>

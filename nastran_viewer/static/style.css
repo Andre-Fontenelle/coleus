@@ -26,7 +26,7 @@ input { accent-color: var(--accent); }
 .toggles label:hover span { border-color: var(--accent); }
 .toggles input:checked + span { background: var(--accent); border-color: var(--accent); color: #0b1622; }
 .toggles input:focus-visible + span { outline: 2px solid var(--text); outline-offset: 1px; }
-.toggles svg, .icons svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.4; }
+.toggles svg, .icons svg, .action svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.4; }
 .icons svg.wide { width: 34px; }
 .solid, .toggles text { fill: currentColor; stroke: none; }
 .toggles text { font: 700 10px system-ui, sans-serif; text-anchor: middle; }
@@ -87,10 +87,17 @@ input { accent-color: var(--accent); }
 #legend p { margin: 3px 0 0; color: var(--muted); }
 #toolbar { right: 12px; bottom: 12px; display: flex; align-items: center; gap: 8px; padding: 5px 10px; color: var(--muted); }
 #toolbar .segmented { margin: 0; }
+#actions { position: absolute; top: 12px; left: 12px; display: flex; gap: 6px; }
+.action { display: flex; align-items: center; gap: 6px; }
+.action svg { width: 16px; height: 16px; }
+/* Fixed, so that the buttons do not move while they show progress. */
+.action span { min-width: 68px; text-align: left; white-space: nowrap; }
+#save-gif span { min-width: 52px; }
+.action:disabled { cursor: progress; color: var(--muted); }
 #busy { top: 12px; left: 50%; transform: translateX(-50%); }
 #busy::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 8px; vertical-align: -1px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-#error { top: 12px; left: 12px; right: 140px; border-color: #d6604d; }
+#error { top: 52px; left: 12px; right: 140px; border-color: #d6604d; }
 #info { top: 150px; right: 12px; width: 290px; max-height: calc(100% - 215px); overflow-y: auto; }
 #info header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
 #info strong { font-size: 14px; }

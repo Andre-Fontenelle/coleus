@@ -1,7 +1,9 @@
 // Page state and controls. All drawing is in scene.js.
 
 import * as THREE from "three";
+import { compose, download, drawLegend } from "./capture.js";
 import { NONE, getJson, loadEnergy, loadMesh, loadMode } from "./data.js";
+import { Gif } from "./gif.js";
 import { COLOR, FLAT, RAMPS, SceneView } from "./scene.js";
 
 const $ = (id) => document.getElementById(id);
@@ -551,12 +553,16 @@ function frame(now) {
   dirty = false;
   // Colors follow the motion; a still shape has the colors of the peak.
   const phase = animated ? Math.sin((2 * Math.PI * now) / PERIOD) : 1;
-  view.uniforms.uPhase.value = phase;
-  const factor = shape === "undeformed" ? 0 : phase;
-  view.setScale(state.shape ? factor * amplitude() : 0);
-  view.render();
+  drawModel(phase, shape === "undeformed" ? 0 : phase);
   drawLabels(now, animated);
   drawGizmo();
+}
+
+/** Draws the model at an instant of the motion: `phase` sets the colors, `factor` the displacement. */
+function drawModel(phase, factor) {
+  view.uniforms.uPhase.value = phase;
+  view.setScale(state.shape ? factor * amplitude() : 0);
+  view.render();
 }
 
 function resize() {
@@ -567,6 +573,95 @@ function resize() {
   c.style.width = `${$("view").clientWidth}px`;
   c.style.height = `${$("view").clientHeight}px`;
   relabel();
+}
+
+// ---- pictures ------------------------------------------------------------------------------
+
+const GIF_FRAMES = 40; // per cycle; a multiple of 4
+const GIF_SIZE = 1200; // pixels, of the longer side at most
+
+const fileName = (extension) => `subcase-${current().id}-mode-${state.mode + 1}.${extension}`;
+
+/** Shows `text` on a button, and its own text again after a while if `done`. */
+function tell(button, text, done = false) {
+  const label = button.querySelector("span");
+  label.dataset.text ??= label.textContent;
+  clearTimeout(Number(label.dataset.timer));
+  label.textContent = text;
+  if (done) label.dataset.timer = setTimeout(() => { label.textContent = label.dataset.text; }, 2000);
+}
+
+/** Copies the view as it is now. Saves it instead if the browser does not let the page copy. */
+async function copyImage() {
+  const button = $("copy-image");
+  const canvas = el("canvas", { width: view.canvas.width, height: view.canvas.height });
+  const scale = canvas.width / $("view").clientWidth;
+  view.render(); // the drawing buffer is empty once the browser has shown it
+  compose(canvas.getContext("2d"), [view.canvas, $("labels")], drawLegend($("legend"), $("view"), scale), scale);
+  const png = new Promise((resolve, reject) => {
+    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("The image is too large."))), "image/png");
+  });
+  try {
+    // Safari only allows this right in the click, so the image is handed over as a promise.
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+    tell(button, "Copied", true);
+  } catch {
+    download(await png, fileName("png"));
+    tell(button, "Saved", true);
+  }
+}
+
+/** Saves one cycle of the motion, whatever shape is shown. Browsers cannot copy a GIF. */
+async function saveGif() {
+  const button = $("save-gif");
+  button.disabled = true;
+  tell(button, "0 %");
+  try {
+    await new Promise((resolve) => { setTimeout(resolve, 30); }); // show that before the page is busy
+    const name = fileName("gif");
+    const gif = captureCycle();
+    // The way back shows the same frames. Start at the peak, which is what a still preview shows.
+    const last = GIF_FRAMES / 2;
+    const order = Array.from({ length: GIF_FRAMES }, (_, i) => Math.abs(last - i));
+    download(await gif.encode(order, PERIOD / GIF_FRAMES / 10, (p) => tell(button, `${Math.round(100 * p)} %`)), name);
+    tell(button, "Saved", true);
+  } catch (e) {
+    tell(button, "Failed", true);
+    throw e;
+  } finally {
+    button.disabled = false;
+  }
+}
+
+/** Frames from the lowest to the highest point of the motion. Runs in one go, so nothing can change meanwhile. */
+function captureCycle() {
+  const { clientWidth, clientHeight } = $("view");
+  const scale = Math.min(1, GIF_SIZE / Math.max(clientWidth, clientHeight));
+  const gif = new Gif(Math.round(clientWidth * scale), Math.round(clientHeight * scale));
+  const ctx = el("canvas", { width: gif.width, height: gif.height }).getContext("2d", { willReadFrequently: true });
+  const shape = document.querySelector('input[name="shape"]:checked');
+  document.querySelector('input[name="shape"][value="animated"]').checked = true;
+  try {
+    applyColor(); // the legend differs for a moving shape
+    const legend = drawLegend($("legend"), $("view"), scale);
+    // See-through elements must not vanish: keep even the faintest, on white.
+    const threshold = view.hasTransparent ? Math.min(128, view.lowestAlpha / 2) : 128;
+    labelsStale = false;
+    for (let i = 0; i <= GIF_FRAMES / 2; i++) {
+      const phase = Math.sin(Math.PI * (2 * i / GIF_FRAMES - 0.5));
+      drawModel(phase, phase);
+      labels.time = -Infinity; // choose labels anew in every frame
+      drawLabels(0, true);
+      compose(ctx, [view.canvas, $("labels")], legend, scale);
+      gif.add(ctx.getImageData(0, 0, gif.width, gif.height).data, threshold, view.hasTransparent);
+    }
+  } finally {
+    shape.checked = true;
+    labels.time = 0;
+    applyColor();
+    relabel();
+  }
+  return gif;
 }
 
 // ---- events --------------------------------------------------------------------------------
@@ -588,6 +683,8 @@ $("grids").onchange = (e) => { view.uniforms.uShowGrids.value = e.target.checked
 $("grid-labels").onchange = $("element-labels").onchange = relabel;
 $("toggle-all").onclick = () => { if (state.mesh) toggleAll(); };
 $("fit").onclick = () => { view.fit(); relabel(); };
+$("copy-image").onclick = () => { if (state.mesh) copyImage(); };
+$("save-gif").onclick = () => { if (state.shape) saveGif(); };
 for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups]]) {
   for (const input of document.querySelectorAll(`input[name="${name}"]`)) input.onchange = handler;
 }

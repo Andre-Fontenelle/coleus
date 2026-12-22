@@ -34,9 +34,8 @@
 //! # Transverse shear
 //! `PSHELL` with blank `MID3` (and `PCOMP` with any ply lacking `G1Z`/`G2Z`) is rigid in
 //! transverse shear (Kirchhoff limit). A very large penalty would lock `CTRIA3` and amplify
-//! round-off, so the only shear flexibility left is the one that makes the element accurate:
-//! - `CQUAD4`: `12 D / h_i^2` along each local axis, MacNeal's residual bending flexibility. A
-//!   strip of these elements with `nu = 0` has the exact nodal stiffness of a Bernoulli beam.
+//! round-off, so a small shear flexibility is left:
+//! - `CQUAD4`: a penalty of `RIGID_SHEAR_Q4 * 12 D / h_i^2` along each local axis.
 //! - `CTRIA3`: `kappa G t^3 / (alpha h^2)`, the thin limit of the Lyly-Stenberg stabilization
 //!   used with a finite shear material.
 //!
@@ -63,6 +62,11 @@ pub const MITC3_STENBERG_ALPHA: f64 = 0.1;
 /// `kappa G t^3 / D = 5 (1 - nu)` at `nu = 0.3`: turns the stabilized shear stiffness of a
 /// thin `CTRIA3`, `kappa G t^3 / (alpha h^2)`, into a multiple of `D` when `G` is infinite.
 const RIGID_SHEAR_T3: f64 = 3.5;
+
+/// Shear penalty of a `CQUAD4` that is rigid in shear, in units of `12 D / h^2`. Round-off grows
+/// with it: 1000 put errors of 10 % on fine strips. A factor of 1 is MacNeal's residual bending
+/// flexibility, which is a different plate element: it makes a supported 8x8 plate 3.5 % low.
+const RIGID_SHEAR_Q4: f64 = 10.0;
 
 #[derive(Copy, Clone, Debug)]
 struct ShellMat {
@@ -563,7 +567,7 @@ fn shear_matrix(sec: &ShellSection, h2: [f64; 2], stenberg_h2: Option<f64>) -> D
                 let d0 = if a > 0.0 { d - b * b / a } else { d };
                 let pen = match stenberg_h2 {
                     Some(h2) => RIGID_SHEAR_T3 / MITC3_STENBERG_ALPHA * d0 / h2,
-                    None => 12.0 * d0 / h2[i],
+                    None => RIGID_SHEAR_Q4 * 12.0 * d0 / h2[i],
                 };
                 ds.set(i, i, pen);
             }

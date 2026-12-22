@@ -239,6 +239,24 @@ fn audit2_c18_rigid_shear_does_not_amplify_round_off() {
     }
 }
 
+/// AUDIT 2 FINDING C-18, guard on the fix: curing the round-off must not soften ordinary plates.
+///
+/// - Location: `nastran-elements/src/shell.rs`, `RIGID_SHEAR_Q4`.
+/// - Background: a first version of the fix used a penalty 10 times smaller. It cured the
+///   round-off, but moved a supported 16x16 plate from 0.2 % to 1.3 % below theory.
+/// - Expected: thin simply supported plate, `f = pi / 2 (m^2 + n^2) sqrt(D / rho t)`.
+#[test]
+fn audit2_c18_rigid_shear_keeps_plate_accuracy() {
+    let n = 16;
+    let f1 = PI * (2.1e11f64 * 0.01f64.powi(3) / 12.0 / 0.91 / 78.5).sqrt();
+    let edge = |i: usize, j: usize| if i == 0 || i == n || j == 0 || j == n { "1236" } else { "126" };
+    let mesh = shell_mesh("CQUAD4", n, n, 1.0, 1.0, "", edge);
+    let r = solve(&deck("METHOD = 1\n", &format!("EIGRL,1,,,3\nMAT1,1,2.1+11,,.3,7850.\nPSHELL,1,1,.01,1\n{mesh}")), DEFAULT);
+    for (m, ratio) in [(0, 1.0), (1, 2.5), (2, 2.5)] {
+        assert_close(r.frequencies_hz[m], ratio * f1, 0.005, &format!("mode {}", m + 1));
+    }
+}
+
 /// AUDIT 2 FINDING C-8 (High): CQUAD4 was far too stiff in in-plane bending.
 ///
 /// - Location: `nastran-elements/src/shell.rs:629` onward (`quad_local`, membrane part).

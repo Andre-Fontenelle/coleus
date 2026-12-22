@@ -578,3 +578,25 @@ fn audit2_c09_duplicate_ids_are_fatal() {
         assert!(e.contains(id) && e.to_lowercase().contains("duplicate"), "{card}: {e}");
     }
 }
+
+/// AUDIT 2 FINDING C-12 (Low): MAT1 with only E was given NU = 0.3 silently.
+///
+/// - Location: `nastran-bdf/src/lib.rs:469`.
+/// - Defect: a value was invented for a required constant.
+/// - Consequence: torsion and plate results depended on a number that is not in the deck.
+/// - Expected: Autodesk and Altair set both G and NU to 0.0, which leaves no shear or torsional
+///   stiffness. The owner chose to stop with a clear message instead of either value.
+#[test]
+fn audit2_c12_mat1_without_g_and_nu_is_refused() {
+    let bulk = |mat: &str| {
+        deck(
+            "METHOD = 1\n",
+            &format!("EIGRL,1,,,1\n{mat}\nPBAR,1,1,1.-3,1.-7,2.-7,1.-7\nGRID,1,,0.,0.,0.,,123456\nGRID,2,,1.,0.,0.\nCBAR,1,1,1,2,0.,1.,0.\n"),
+        )
+    };
+    let e = refusal(&bulk("MAT1,1,2.+11,,,7800."), "MAT1 with only E");
+    assert!(e.contains("MAT1 1") && e.contains("NU") && e.contains('G'), "{e}");
+    for ok in ["MAT1,1,2.+11,,0.,7800.", "MAT1,1,2.+11,1.+11,,7800.", "MAT1,1,,1.+11,0.,7800."] {
+        solve(&bulk(ok), DEFAULT);
+    }
+}

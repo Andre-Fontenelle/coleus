@@ -544,7 +544,12 @@ fn parse_bulk_card(
                 (Some(e), None, Some(nu)) => (e, None, nu),
                 (Some(e), Some(g), None) => (e, None, e / (2.0 * g) - 1.0),
                 (None, Some(g), Some(nu)) => (2.0 * g * (1.0 + nu), None, nu),
-                (Some(e), None, None) => (e, None, 0.3),
+                (Some(_), None, None) => {
+                    return Err(NastranError::fatal_2101(
+                        "IFP",
+                        format!("MAT1 {mid} (line {}): G and NU are both blank; give at least one of them.", card.line_no),
+                    ));
+                }
                 _ => {
                     return Err(NastranError::fatal_2101(
                         "IFP",

@@ -26,7 +26,8 @@ export function drawLegend(legend, container, scale) {
     ctx.fillStyle = s.style.background;
     ctx.fillRect(r.x, r.y, r.width, r.height);
   }
-  const texts = document.createTreeWalker(legend, NodeFilter.SHOW_TEXT);
+  const texts = document.createTreeWalker(legend, NodeFilter.SHOW_TEXT,
+    (node) => (node.parentElement.closest("button") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT));
   const range = document.createRange();
   while (texts.nextNode()) {
     const node = texts.currentNode;

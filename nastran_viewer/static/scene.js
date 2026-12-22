@@ -8,7 +8,7 @@ import { OrbitControls } from "three/addons/OrbitControls.js";
 import { NONE } from "./data.js";
 
 const TEX_W = 1024;
-const PASS = { OPAQUE: 0, TRANSPARENT: 1, PICK: 2 };
+const PASS = { OPAQUE: 0, TRANSPARENT: 1, PICK: 2, SELECTED: 3 };
 const KIND = { ELEMENT: 1, GRID: 2 };
 export const COLOR = { GROUP: 0, DISPLACEMENT: 1, ENERGY: 2 };
 
@@ -41,6 +41,7 @@ const VERTEX = COMMON + /* glsl */ `
   uniform vec2 uViewport;
   uniform bool uOpaqueOnly; // leave transparent elements out of the ID buffer
   uniform float uPixelRatio;
+  uniform uint uSelected;
   flat out vec4 vElem;   // group color, opacity
   flat out float vEnergy;
   flat out uint vId;
@@ -63,6 +64,7 @@ const VERTEX = COMMON + /* glsl */ `
     if (vElem.a == 0.0) return false;
     if (uPass == ${PASS.OPAQUE}) return vElem.a == 1.0;
     if (uPass == ${PASS.TRANSPARENT}) return vElem.a < 1.0;
+    if (uPass == ${PASS.SELECTED}) { vElem.a = 0.5; return e == uSelected; }
     return !uOpaqueOnly || vElem.a == 1.0;
   }
   const vec4 CLIPPED = vec4(2.0, 2.0, 2.0, 1.0);
@@ -107,7 +109,7 @@ const FACE = {
     out vec3 vView, vBary;
     void main() {
       bool draw = element(aElem);
-      if (draw && aNeighbor != ${NONE}u) {
+      if (draw && aNeighbor != ${NONE}u && uPass != ${PASS.SELECTED}) {
         // Face shared with another element: only one of its two copies is ever drawn, and none
         // while the other element is opaque and so hides it.
         float other = texelFetch(uElem, texel(aNeighbor), 0).a;
@@ -122,12 +124,19 @@ const FACE = {
     }`,
   fragmentShader: FRAGMENT + /* glsl */ `
     uniform bool uEdges;
+    uniform vec3 uSelectedCenter; // of the selected element, relative to the eye
     in vec3 vView, vBary;
     void main() {
       if (uPass == ${PASS.PICK}) { outColor = packId(${KIND.ELEMENT}); return; }
       vec3 n = normalize(cross(dFdx(vView), dFdy(vView)));
+      if (uPass == ${PASS.SELECTED}) {
+        // The far side of a solid is behind its own near side, which is no reason to show it.
+        vec3 r = vView - uSelectedCenter;
+        float outward = dot(n, r);
+        if (abs(outward) > 0.05 * length(r) && outward * dot(n, vView) > 0.0) discard;
+      }
       vec3 c = surfaceColor() * (0.5 + 0.5 * abs(dot(n, normalize(vView))));
-      if (uEdges) {
+      if (uEdges && uPass != ${PASS.SELECTED}) {
         vec3 d = fwidth(vBary);
         vec3 a = smoothstep(vec3(0.0), 1.3 * d, vBary);
         // Fade out when elements are only a few pixels wide.
@@ -268,7 +277,7 @@ export class SceneView {
       uColorMode: { value: COLOR.GROUP }, uFlat: { value: false }, uRange: { value: 0 }, uPhase: { value: 1 },
       uSequential: { value: rampTexture(RAMPS.sequential) }, uDiverging: { value: rampTexture(RAMPS.diverging) },
       uPositive: { value: c(FLAT.positive) }, uNegative: { value: c(FLAT.negative) }, uNeutral: { value: c(FLAT.neutral) },
-      uSelected: { value: NONE }, uSelectedGrid: { value: NONE }, uShowGrids: { value: false }, uOpaqueOnly: { value: false }, uEdges: { value: true },
+      uSelected: { value: NONE }, uSelectedCenter: { value: new THREE.Vector3() }, uSelectedGrid: { value: NONE }, uShowGrids: { value: false }, uOpaqueOnly: { value: false }, uEdges: { value: true },
     };
     this.resize();
   }
@@ -329,14 +338,16 @@ export class SceneView {
     const grids = geometry({ aGrid: Uint32Array.from({ length: mesh.nGrids }, (_, i) => i) }, mesh.nGrids);
 
     const object = (shader, Type, geom, pass) => {
+      const blend = pass === PASS.TRANSPARENT || pass === PASS.SELECTED;
       const material = new THREE.ShaderMaterial({
         ...shader,
         glslVersion: THREE.GLSL3,
         uniforms: { ...u, uPass: { value: pass } },
         side: THREE.DoubleSide,
-        transparent: pass === PASS.TRANSPARENT,
-        depthWrite: pass !== PASS.TRANSPARENT,
-        blending: pass === PASS.TRANSPARENT ? THREE.NormalBlending : THREE.NoBlending,
+        transparent: blend,
+        depthWrite: !blend,
+        depthFunc: pass === PASS.SELECTED ? THREE.GreaterDepth : THREE.LessEqualDepth,
+        blending: blend ? THREE.NormalBlending : THREE.NoBlending,
         // Lines and markers lie in the faces they are attached to.
         polygonOffset: shader === FACE,
         polygonOffsetFactor: 1.5,
@@ -356,6 +367,7 @@ export class SceneView {
     this.opaque = scene(PASS.OPAQUE);
     this.opaque.add(object(GRID, THREE.Points, grids, PASS.OPAQUE));
     this.transparent = scene(PASS.TRANSPARENT);
+    this.selected = scene(PASS.SELECTED);
     this.pickElements = scene(PASS.PICK);
     this.pickGrids = new THREE.Scene();
     this.pickGrids.add(object(GRID, THREE.Points, grids, PASS.PICK));
@@ -428,6 +440,51 @@ export class SceneView {
 
   fit() { this.view(this.camera.position.clone().sub(this.controls.target).toArray(), true); }
 
+  /** Puts the camera at `distance` from `target`, which becomes the point it turns around, in `direction`. */
+  place(target, direction, distance) {
+    this.controls.target.copy(target);
+    this.camera.position.copy(target).addScaledVector(direction, distance);
+    this.controls.update();
+  }
+
+  /** The direction to look at element `e` from: close to the present one, but with a good view of it. Null if others always hide it. */
+  clearDirection(e, target, distance) {
+    const before = [this.controls.target.clone(), this.camera.position.clone()];
+    const now = before[1].clone().sub(before[0]).normalize();
+    const directions = [now];
+    for (const x of [-1, 0, 1]) for (const y of [-1, 0, 1]) for (const z of [-1, 0, 1]) {
+      // A bit off the axes, where faces would be seen exactly edge-on and "up" may be undefined.
+      if (x || y || z) directions.push(new THREE.Vector3(x + 0.13 * (y || 1), y - 0.17 * (x || 1), z + 0.11).normalize());
+    }
+    const pixels = directions.map((d) => { this.place(target, d, distance); return this.countPixels(e); });
+    this.controls.target.copy(before[0]);
+    this.camera.position.copy(before[1]);
+    this.controls.update();
+    const most = Math.max(...pixels);
+    if (most === 0) return null;
+    return directions.filter((_, i) => pixels[i] >= most / 2).reduce((a, b) => (b.dot(now) > a.dot(now) ? b : a));
+  }
+
+  /** How many pixels of element `e` are visible, in a small rendering of the present view. */
+  countPixels(e) {
+    const size = 160, u = this.uniforms, ratio = u.uPixelRatio.value;
+    this.countTarget ??= new THREE.WebGLRenderTarget(size, size, { minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter });
+    this.updateClipping();
+    u.uPixelRatio.value = size / Math.max(1, this.container.clientHeight);
+    u.uViewport.value.set(size, size);
+    u.uOpaqueOnly.value = u.uElem.value.image.data[4 * e + 3] === 255; // see-through elements do not hide it
+    this.renderer.setRenderTarget(this.countTarget);
+    this.renderer.clear();
+    this.renderer.render(this.pickElements, this.camera);
+    const px = new Uint8Array(4 * size * size);
+    this.renderer.readRenderTargetPixels(this.countTarget, 0, 0, size, size, px);
+    this.renderer.setRenderTarget(null);
+    u.uOpaqueOnly.value = false;
+    u.uPixelRatio.value = ratio;
+    const id = ((KIND.ELEMENT << 24) | e) >>> 0;
+    return new Uint32Array(px.buffer).reduce((n, v) => n + (v === id ? 1 : 0), 0);
+  }
+
   updateClipping() {
     const r = 0.55 * this.mesh.size + Math.abs(this.scaleNow);
     const d = this.camera.position.length();
@@ -443,6 +500,15 @@ export class SceneView {
     this.renderer.clear();
     this.renderer.render(this.opaque, this.camera);
     if (this.hasTransparent) this.renderer.render(this.transparent, this.camera);
+    // The parts of it that are behind others, half see-through, so that it is never lost.
+    const e = this.uniforms.uSelected.value;
+    if (e === NONE) return;
+    const { conn, conn_offset: offset } = this.mesh;
+    const center = this.uniforms.uSelectedCenter.value.set(0, 0, 0), p = new THREE.Vector3();
+    const grids = conn.subarray(offset[e], offset[e + 1]).filter((g) => g !== NONE);
+    for (const g of grids) center.add(this.gridPosition(g, p));
+    center.divideScalar(Math.max(1, grids.length)).applyMatrix4(this.camera.matrixWorldInverse);
+    this.renderer.render(this.selected, this.camera);
   }
 
   /** What is drawn at CSS pixel `(x, y)`: `{grid}` if there is one, else `{element}` or null. */

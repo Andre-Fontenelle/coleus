@@ -75,6 +75,7 @@ const refresh = () => load("Loading…", async (stale) => {
   if (stale()) return;
   if (state.mesh !== state.meshes.get(key)) {
     state.mesh = state.meshes.get(key);
+    flight = null;
     view.setMesh(state.mesh);
     labels.face = new Uint8Array(state.mesh.nElems);
     labels.grids = labels.elements = [];
@@ -253,7 +254,12 @@ function applyColor() {
     u.uColorMode.value = COLOR.ENERGY;
     u.uRange.value = usable ? energy.max : 0;
     view.setEnergy(usable ? energy.percent : null);
-    legend.push(el("strong", { textContent: "Strain energy" }));
+    const title = el("div", { className: "with-action" }, el("strong", { textContent: "Strain energy" }));
+    if (usable) {
+      title.append(el("button", { type: "button", id: "find-element", title: "Select the element with the highest strain energy in this mode, and zoom in on it", onclick: findElement },
+        el("span", { textContent: "Find element" })));
+    }
+    legend.push(title);
     if (isRigid()) legend.push(el("p", { textContent: "Not meaningful for a rigid-body mode." }));
     else if (!energy) legend.push(el("p", { textContent: "Computing…" }));
     else {
@@ -408,6 +414,71 @@ function showInfo() {
   );
 }
 
+// ---- finding an element ---------------------------------------------------------------------
+
+let flight = null; // camera move in progress: a function of the time, true once it has arrived
+
+/** Selects the element with the highest strain energy in this mode, and moves the camera to it. */
+function findElement() {
+  const { percent } = state.energy;
+  let best = -1;
+  for (let e = 0; e < percent.length; e++) if (percent[e] > (best < 0 ? -Infinity : percent[best])) best = e;
+  if (best < 0) return;
+  const { groups, of } = state.groups[checked("grouping")];
+  if (!groups[of[best]].visible) {
+    groups[of[best]].visible = true;
+    showGroups();
+  }
+  select({ element: best });
+  flyTo(best);
+  // Solids have no drawn faces where they touch others of their group.
+  const { tri_elem: tris, line_elem: lines, marker_elem: markers } = state.mesh;
+  if (![tris, lines, markers].some((a) => a.includes(best))) tell($("find-element"), "Inside the model", true);
+}
+
+/** Moves the camera to element `e`, and around it if others are in the way. */
+function flyTo(e) {
+  const { conn, conn_offset: offset, size } = state.mesh;
+  // A moving element is viewed around its position at rest, from far enough to keep it in view.
+  const animated = checked("shape") === "animated";
+  const scale = view.scaleNow;
+  const box = new THREE.Box3(), moved = new THREE.Vector3();
+  let motion = 0;
+  if (animated) view.setScale(0);
+  for (let i = offset[e]; i < offset[e + 1]; i++) {
+    if (conn[i] === NONE) continue;
+    box.expandByPoint(view.gridPosition(conn[i], point));
+    const d = 4 * conn[i];
+    if (animated) motion = Math.max(motion, amplitude() * moved.fromArray(state.shape.disp, d).length());
+  }
+  if (box.isEmpty()) { view.setScale(scale); return; }
+  const target = box.getCenter(new THREE.Vector3());
+  const radius = Math.max(box.getSize(moved).length() / 2, 0.004 * size);
+  const half = Math.tan((view.camera.fov * Math.PI) / 360) * Math.min(1, view.camera.aspect);
+  let distance = Math.max(6 * radius, 1.3 * (radius + motion)) / half;
+  const from = { target: view.controls.target.clone(), offset: view.camera.position.clone().sub(view.controls.target) };
+  const start = from.offset.length(), first = from.offset.normalize();
+  const clear = view.clearDirection(e, target, distance);
+  if (!clear) distance *= 3; // seen through others: show what it is inside of
+  view.setScale(scale);
+  const turn = new THREE.Quaternion().setFromUnitVectors(first, clear ?? first);
+  const time = matchMedia("(prefers-reduced-motion: reduce)").matches ? 0 : 700;
+  const turned = new THREE.Quaternion();
+  let begin = null;
+  flight = (now) => {
+    begin ??= now;
+    const t = time ? Math.min(1, (now - begin) / time) : 1;
+    const s = t * t * (3 - 2 * t);
+    view.place(
+      moved.lerpVectors(from.target, target, s),
+      point.copy(first).applyQuaternion(turned.identity().slerp(turn, s)),
+      start * (distance / start) ** s,
+    );
+    return t === 1;
+  };
+  redraw();
+}
+
 // ---- labels --------------------------------------------------------------------------------
 
 const labels = { ctx: $("labels").getContext("2d"), grids: [], elements: [], face: null, time: 0 };
@@ -530,7 +601,7 @@ const gizmo = [];
       const direction = axis.map((v) => v * sign);
       const button = el("button", {
         type: "button", textContent: sign > 0 ? name : "", title: `View from ${label}`, ariaLabel: `View from ${label}`,
-        onclick: () => { view.view(direction); relabel(); },
+        onclick: () => { flight = null; view.view(direction); relabel(); },
       });
       button.style.background = color;
       if (sign < 0) button.style.opacity = 0.55;
@@ -540,8 +611,8 @@ const gizmo = [];
   }
   const button = (textContent, title, onclick) => el("button", { type: "button", textContent, title, onclick });
   $("gizmo").append(el("div", {},
-    button("Iso", "Isometric view", () => { view.view([1, -1, 1]); relabel(); }),
-    button("Fit", "Fit the model in the window", () => { if (state.mesh) { view.fit(); relabel(); } })));
+    button("Iso", "Isometric view", () => { flight = null; view.view([1, -1, 1]); relabel(); }),
+    button("Fit", "Fit the model in the window", () => { if (state.mesh) { flight = null; view.fit(); relabel(); } })));
 }
 
 function drawGizmo() {
@@ -562,6 +633,7 @@ function amplitude() { return (Number($("amplitude").value) / 100) * state.mesh.
 function frame(now) {
   requestAnimationFrame(frame);
   if (!state.mesh) return;
+  if (flight?.(now)) flight = null;
   const shape = checked("shape");
   const animated = shape === "animated" && state.shape;
   if (!dirty && !animated && !labelsStale) return;
@@ -720,6 +792,7 @@ for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["
   for (const input of document.querySelectorAll(`input[name="${name}"]`)) input.onchange = handler;
 }
 view.controls.addEventListener("change", relabel);
+view.controls.addEventListener("start", () => { flight = null; }); // the user takes over
 
 let down = null;
 view.canvas.addEventListener("pointerdown", (e) => { down = e.button === 0 ? [e.offsetX, e.offsetY] : null; });

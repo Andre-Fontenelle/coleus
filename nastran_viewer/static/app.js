@@ -545,7 +545,12 @@ $("color").onchange = () => {
   if ($("color").value === "energy" && !state.energy && state.shape) refresh();
   else applyColor();
 };
-$("amplitude").oninput = () => { $("amplitude-text").textContent = `${$("amplitude").value} % of model size`; relabel(); };
+$("amplitude").oninput = () => {
+  const { value, max, style } = $("amplitude");
+  style.setProperty("--fill", `${(100 * value) / max}%`);
+  $("amplitude-text").textContent = `${value} % of model size`;
+  relabel();
+};
 $("edges").onchange = (e) => { view.uniforms.uEdges.value = e.target.checked; redraw(); };
 $("grids").onchange = (e) => { view.uniforms.uShowGrids.value = e.target.checked; redraw(); };
 $("grid-labels").onchange = $("element-labels").onchange = relabel;

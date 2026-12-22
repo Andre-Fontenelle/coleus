@@ -11,8 +11,7 @@ h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; }
 section { padding-bottom: 14px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
 section:last-child { border: 0; margin: 0; }
 .field { display: block; margin-top: 6px; color: var(--muted); }
-.field output { float: right; color: var(--text); font-variant-numeric: tabular-nums; }
-.field select, .field input[type=range] { display: block; width: 100%; margin: 3px 0 0; }
+.field select { display: block; width: 100%; margin: 3px 0 0; }
 select, button { font: inherit; color: var(--text); background: #252d37; border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; }
 button { cursor: pointer; }
 button:hover { border-color: var(--accent); }
@@ -39,6 +38,17 @@ input { accent-color: var(--accent); }
 .segmented input:checked + span { background: var(--accent); color: #0b1622; }
 .segmented input:focus-visible + span { outline: 2px solid var(--text); outline-offset: -2px; }
 .segmented input:disabled + span { opacity: .4; cursor: not-allowed; }
+/* A range input that fills its row, with its text on top. It looks like the sliders of the groups. */
+.slider-row { position: relative; display: flex; justify-content: space-between; align-items: center; height: 26px; padding: 0 8px; }
+.slider-row span, .slider-row output { position: relative; pointer-events: none; }
+.slider-row output { color: #a9b3be; font-size: 12px; font-variant-numeric: tabular-nums; }
+.slider-row input { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; appearance: none; border: 1px solid transparent; border-radius: 5px; background: linear-gradient(#5aa9e652 0 0) 0 0 / var(--fill) 100% no-repeat #252d37; cursor: pointer; touch-action: pan-y; }
+.slider-row input:hover { border-color: #465260; }
+/* No visible handle: the edge of the fill shows the value. */
+.slider-row input::-webkit-slider-runnable-track { height: 100%; }
+.slider-row input::-webkit-slider-thumb { appearance: none; width: 1px; height: 100%; }
+.slider-row input::-moz-range-track { height: 100%; background: none; }
+.slider-row input::-moz-range-thumb { width: 1px; height: 100%; border: 0; background: none; }
 .with-action { display: flex; justify-content: space-between; }
 .with-action button { padding: 0; border: 0; background: none; color: var(--accent); font-weight: 400; }
 .with-action button:hover { text-decoration: underline; }

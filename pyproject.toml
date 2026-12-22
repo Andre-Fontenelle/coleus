@@ -6,7 +6,7 @@ build-backend = "maturin"
 name = "nastran-rs"
 version = "0.1.0"
 description = "Commercial-grade NASTRAN SOL 103 core solver in Rust with Python bindings"
-readme = "RUST_SOL103_IMPLEMENTATION_PLAN.md"
+readme = "docs/RUST_SOL103_IMPLEMENTATION_PLAN.md"
 requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 dependencies = [

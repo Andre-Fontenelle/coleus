@@ -232,7 +232,7 @@ def test_r2_m2_m4_l8_l9_labels_and_doc_accuracy():
     assert "Local Nodal Forces" in oef["name"]
     assert "End-A" in oef["description"] or "nodal force" in oef["description"].lower()
 
-    md = Path("NASTRAN_SOL103_REVIEW.md").read_text(encoding="utf-8")
+    md = Path("docs/NASTRAN_SOL103_REVIEW.md").read_text(encoding="utf-8")
     assert "O(m^3)" in md and "O(m^2)" in md
     assert "without re-shifting" in md or "uses one shift" in md
 

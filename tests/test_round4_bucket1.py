@@ -164,7 +164,7 @@ def test_r4_m1_m2_frontend_race_guard_and_meffmass_preconditions():
     assert "SPC-fixed" in frac["info"]
     assert "no Guyan OMIT" in meff_mat["description"] and "nonsingular M_ff" in meff_mat["description"]
 
-    md = Path("NASTRAN_SOL103_REVIEW.md").read_text(encoding="utf-8")
+    md = Path("docs/NASTRAN_SOL103_REVIEW.md").read_text(encoding="utf-8")
     assert "no Guyan reduction" in md and "SPC`-fixed" in md
 
 

@@ -469,9 +469,22 @@ pub fn csolid_stresses(
     uset: &USetTable,
     u_e: &[f64],
 ) -> Result<Vec<f64>, NastranError> {
+    csolid_stresses_modes(el, mat, geom, uset, u_e, 1)
+}
+
+/// Centroid stresses for `n_modes` element displacement vectors stored back to back in
+/// `u_modes` (mode-major). Element setup (including the QM6 condensation) is done once;
+/// the per-mode arithmetic is identical to the single-mode path, so results are bitwise equal.
+pub fn csolid_stresses_modes(
+    el: &CSolid,
+    mat: &Mat1,
+    geom: &ResolvedGeometry,
+    uset: &USetTable,
+    u_modes: &[f64],
+    n_modes: usize,
+) -> Result<Vec<f64>, NastranError> {
     let sl = solid_local(el, mat, geom, uset)?;
     let t = solid_transform(&sl.setup);
-    let ub = t.matvec(u_e);
     let pc = match el.kind {
         SolidKind::Hexa8 | SolidKind::Hexa20 => [0.0, 0.0, 0.0],
         SolidKind::Penta6 | SolidKind::Penta15 => [1.0 / 3.0, 1.0 / 3.0, 0.0],
@@ -480,17 +493,23 @@ pub fn csolid_stresses(
     let (_, d) = shape(el.kind, pc);
     let (jinv, _) = inv3(&jacobian(&sl.setup.x, &d)).unwrap();
     let b = b_matrix(&cart_derivs(&jinv, &d));
-    let mut eps = b.matvec(&ub);
-    if let Some(rec) = &sl.qm6_recover {
-        // At the centroid dP/dxi = 0, so internal modes add no strain; kept for clarity.
-        let a = rec.matvec(&ub);
-        let g = b_matrix(&cart_derivs(&jinv, &qm6_dnat(pc)));
-        let ea = g.matvec(&a);
-        for i in 0..6 {
-            eps[i] += ea[i];
+    let g = sl.qm6_recover.as_ref().map(|_| b_matrix(&cart_derivs(&jinv, &qm6_dnat(pc))));
+    let nd = if n_modes == 0 { 0 } else { u_modes.len() / n_modes };
+    let mut out = Vec::with_capacity(6 * n_modes);
+    for m in 0..n_modes {
+        let ub = t.matvec(&u_modes[m * nd..(m + 1) * nd]);
+        let mut eps = b.matvec(&ub);
+        if let (Some(rec), Some(g)) = (&sl.qm6_recover, &g) {
+            // At the centroid dP/dxi = 0, so internal modes add no strain; kept for clarity.
+            let a = rec.matvec(&ub);
+            let ea = g.matvec(&a);
+            for i in 0..6 {
+                eps[i] += ea[i];
+            }
         }
+        out.extend(sl.c.matvec(&eps));
     }
-    Ok(sl.c.matvec(&eps))
+    Ok(out)
 }
 
 /// Mid-side node placement warnings (offset from edge midpoint > 25% of edge length).

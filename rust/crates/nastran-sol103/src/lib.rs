@@ -22,7 +22,7 @@ use nastran_core::{
 };
 use nastran_elements::{
     OutputKind, collect_elements, element_dofs, element_quality_warnings, eval_element, output_kind,
-    recover_element,
+    recover_element_modes,
 };
 use nastran_linalg::{
     Csc, DynamicIndefinitePlugin, ElemEval, FaerSpdCholesky, FaerSymbolic, IndefiniteBackend,
@@ -639,7 +639,7 @@ fn solve_steps5_to_12(
         }
     }
 
-    let read_out = if use_sparse_path {
+    let mut read_out = if use_sparse_path {
         // Build structural node-block ID per a-set DOF for exact per-node mass rank detection
         let node_block_id: Vec<u32> = smp
             .a_global
@@ -689,7 +689,8 @@ fn solve_steps5_to_12(
     // STEP 9: Eigenvector Normalization & Generalized Properties (MODERS)
     // =========================================================================
     let n_modes = read_out.eigenvalues.len();
-    let mut phi_a_norm = read_out.phi_a.clone();
+    // Phase 5: take ownership instead of cloning (one fewer na x n_modes copy alive).
+    let mut phi_a_norm = std::mem::replace(&mut read_out.phi_a, Mat::<f64>::zeros(0, 0));
 
     // Precompute M_aa * Phi_a for MASS normalization
     let mut w_m = Mat::<f64>::zeros(na, n_modes);
@@ -760,6 +761,8 @@ fn solve_steps5_to_12(
         }
     }
 
+    drop(w_m);
+
     // Recompute sparse-dense M_aa * Phi_a_norm and K_aa * Phi_a_norm (tiny n_modes x n_modes GEMM)
     let mut m_phi_a = Mat::<f64>::zeros(na, n_modes);
     let mut k_phi_a = Mat::<f64>::zeros(na, n_modes);
@@ -769,6 +772,8 @@ fn solve_steps5_to_12(
     }
     let m_hh = symmetrize_dense((phi_a_norm.transpose() * &m_phi_a).as_ref());
     let k_hh = symmetrize_dense((phi_a_norm.transpose() * &k_phi_a).as_ref());
+    drop(m_phi_a);
+    drop(k_phi_a);
 
     let gen_mass: Vec<f64> = (0..n_modes).map(|i| m_hh[(i, i)]).collect();
     let gen_stiff: Vec<f64> = (0..n_modes).map(|i| k_hh[(i, i)]).collect();
@@ -814,6 +819,8 @@ fn solve_steps5_to_12(
         }
     }
 
+    drop(phi_a_norm);
+
     // f -> n: Phi_s = 0
     let nn = uset.n_set.len();
     let mut phi_n = Mat::<f64>::zeros(nn, n_modes);
@@ -824,11 +831,13 @@ fn solve_steps5_to_12(
     }
 
     // n -> g: Phi_m = G_m * Phi_n
+    // Phase 5: Phi_g is assembled directly in the contiguous column-major export buffer and
+    // used through a view, instead of a faer Mat plus a second full copy at export time.
     let ng = uset.ng;
-    let mut phi_g = Mat::<f64>::zeros(ng, n_modes);
+    let mut phi_g_col_major = vec![0.0f64; ng * n_modes];
     for (n_loc, &g) in uset.n_set.iter().enumerate() {
         for m in 0..n_modes {
-            phi_g[(g.as_usize(), m)] = phi_n[(n_loc, m)];
+            phi_g_col_major[m * ng + g.as_usize()] = phi_n[(n_loc, m)];
         }
     }
     if !uset.m_set.is_empty() && n_modes > 0 {
@@ -836,10 +845,12 @@ fn solve_steps5_to_12(
         g_m.spmv_dense(phi_n.as_ref(), phi_m.as_mut());
         for (m_loc, &g) in uset.m_set.iter().enumerate() {
             for m in 0..n_modes {
-                phi_g[(g.as_usize(), m)] = phi_m[(m_loc, m)];
+                phi_g_col_major[m * ng + g.as_usize()] = phi_m[(m_loc, m)];
             }
         }
     }
+    drop(phi_n);
+    let phi_g = faer::MatRef::from_column_major_slice(&phi_g_col_major, ng, n_modes);
 
     prog.checkpoint(token, 11, "SDR2/OQG1", String::new(), 0.95)?;
 
@@ -854,6 +865,7 @@ fn solve_steps5_to_12(
         let mut msf_phi = Mat::<f64>::zeros(ns, n_modes);
         sce.k_sf.spmv_dense(phi_f.as_ref(), ksf_phi.as_mut());
         sce.m_sf.spmv_dense(phi_f.as_ref(), msf_phi.as_mut());
+        drop(phi_f);
         for m in 0..n_modes {
             let lam = read_out.eigenvalues[m];
             let col_off = m * ng;
@@ -871,14 +883,14 @@ fn solve_steps5_to_12(
         .filter(|(_, er)| output_kind(*er) != OutputKind::None)
         .map(|&(eid, er)| -> Result<(u32, OutputKind, Vec<f64>), NastranError> {
             let dofs = element_dofs(model, uset, er)?;
-            let mut out = Vec::new();
-            let mut u_e = vec![0.0f64; dofs.len()];
+            let nd = dofs.len();
+            let mut u_modes = vec![0.0f64; nd * n_modes];
             for m in 0..n_modes {
                 for (k, g) in dofs.iter().enumerate() {
-                    u_e[k] = phi_g[(g.as_usize(), m)];
+                    u_modes[m * nd + k] = phi_g[(g.as_usize(), m)];
                 }
-                out.extend(recover_element(model, geom, uset, er, &u_e)?);
             }
+            let out = recover_element_modes(model, geom, uset, er, &u_modes, n_modes)?;
             Ok((eid, output_kind(er), out))
         })
         .collect::<Result<Vec<_>, NastranError>>()?;
@@ -913,14 +925,6 @@ fn solve_steps5_to_12(
         }
     }
 
-    // Export contiguous column-major Phi_g
-    let mut phi_g_col_major = vec![0.0f64; ng * n_modes];
-    for m in 0..n_modes {
-        let off = m * ng;
-        for r in 0..ng {
-            phi_g_col_major[off + r] = phi_g[(r, m)];
-        }
-    }
 
     let mut result = Sol103Result {
         eigenvalues: read_out.eigenvalues,

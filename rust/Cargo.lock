@@ -975,6 +975,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "phase5-bench"
+version = "0.1.0"
+dependencies = [
+ "nastran-core",
+ "nastran-sol103",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"

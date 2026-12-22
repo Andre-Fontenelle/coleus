@@ -1280,24 +1280,39 @@ pub fn sparse_step8_multi_shift_lanczos(
         loop {
             let found_above = pool.approx_lams.iter().filter(|&&l| l > sigma_low).count();
             if found_above >= want_above
-                || marches >= 6
+                || marches >= 12
                 || engine.probes_used + 2 >= engine.max_probes
                 || pool.len() >= mass_info.rank_bound
             {
                 break;
             }
             let lam_hi = pool.approx_lams.iter().copied().fold(sigma_low, f64::max);
-            let span = (lam_hi - sigma_low).abs().max(lam_diag_min.abs().max(1e-3));
-            let sigma_m = lam_hi + 0.05 * span;
-            let Some((s_m, nu_m, mut fac_m, sv_m)) = engine.probe_sturm_count(sigma_m, 1.0)? else {
+            // Phase 5: step relative to the spectrum found so far. `min K_ii / M_ii` is only a
+            // fallback when nothing is locked yet: on a thin shell it sat ~3e4x above the
+            // highest locked mode, putting the march shift past ~8,500 eigenvalues.
+            let span = if lam_hi > sigma_low {
+                (lam_hi - sigma_low).max(1e-3 * lam_hi.abs()).max(1e-3)
+            } else {
+                lam_diag_min.abs().max(1e-3)
+            };
+            // Step by local mode density (linear count model): aim about mid-way through the
+            // band the missing modes should occupy, but expect at most ~60 new modes per march
+            // so one shift can close its band. Clamped to [5%, 100%] of the span.
+            let missing = want_above.saturating_sub(found_above) as f64;
+            let frac = if found_above > 0 {
+                (0.5 * missing / found_above as f64).min(60.0 / found_above as f64).clamp(0.05, 1.0)
+            } else {
+                0.05
+            };
+            let sigma_m = lam_hi + frac * span;
+            let Some((s_m, _nu_m, mut fac_m, sv_m)) = engine.probe_sturm_count(sigma_m, 1.0)? else {
                 break;
             };
-            if nu_m.saturating_sub(nu_low) >= want_above {
-                // Enough modes already lie below `s_m`: the missing ones are gaps among the
-                // locked modes, which the Sturm-triggered bisection restarts recover below.
-                engine.reclaim_spd_sym(fac_m);
-                break;
-            }
+            // Phase 5: always run the upward Lanczos here, even when `nu(s_m)` already covers
+            // ND. The missing modes may lie in `(lam_hi, s_m)` (dense shell spectra: 26 of 100
+            // modes sat within 5% of the span above `lam_hi` on a 62k-DOF cylinder), not only
+            // in gaps among the locked modes. If they are gaps, this run locks nothing new,
+            // the loop stops, and Phase C's bisection restarts recover them.
             shifts_used += 1;
             marches += 1;
             let (n_new, _) = run_single_shift_lanczos(
@@ -1640,7 +1655,22 @@ pub fn sparse_step8_multi_shift_lanczos(
         .filter(|&&l| l > sigma_low && l <= sigma_high)
         .count();
 
+    // Phase 5: a Sturm-consistent interval that holds fewer than the requested ND modes
+    // (although the mass rank allows more) is a short result, never VERIFIED.
+    let n_short = match (nd_req_opt, sigma_v2_opt) {
+        (Some(_), None) if in_low_range.len() < want_count => {
+            let found_now = rr_lams.iter().filter(|&&l| l > sigma_low).count();
+            (found_now < want_count).then_some(found_now)
+        }
+        _ => None,
+    };
     let (sturm_status, sturm_detail) = match (nu_low_certified, nu_high_opt) {
+        (true, Some(nu_hi)) if let Some(found_now) = n_short => (
+            SturmStatus::Uncertified,
+            format!(
+                "UNCERTIFIED (short: found {found_now} of ND={want_count} modes above sigma_low; interval Sturm-consistent: nu({sigma_low:.3e})={nu_low}, nu({sigma_high:.3e})={nu_hi}, found={n_found_interval}; shifts={shifts_used}, sturm_restarts={sturm_restarts})"
+            ),
+        ),
         (true, Some(nu_hi)) => {
             let expected = nu_hi.saturating_sub(nu_low);
             if n_found_interval == expected {

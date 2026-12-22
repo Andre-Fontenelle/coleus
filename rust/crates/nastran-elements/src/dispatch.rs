@@ -10,8 +10,10 @@ use crate::line::{
     ElemMatrices, cbeam_forces, cbeam_matrices, cbush_forces, cbush_matrices, celas_force,
     celas_matrices, crod_forces, crod_matrices,
 };
-use crate::shell::{cquad4_matrices, cquad4_stresses, ctria3_matrices, ctria3_stresses};
-use crate::solid::{csolid_matrices, csolid_stresses, solid_quality_warnings};
+use crate::shell::{
+    cquad4_matrices, cquad4_stresses, cquad4_stresses_modes, ctria3_matrices, ctria3_stresses, ctria3_stresses_modes,
+};
+use crate::solid::{csolid_matrices, csolid_stresses, csolid_stresses_modes, solid_quality_warnings};
 use crate::util::DMat;
 use crate::{eval_cbar_global, eval_cbar_local_forces, eval_conm2_global};
 
@@ -274,6 +276,37 @@ pub fn recover_element(
             let el = &model.csolids[i];
             let p = &model.psolids[&el.pid];
             csolid_stresses(el, &model.materials[&p.mid], geom, uset, u_e)
+        }
+    }
+}
+
+/// Multi-mode `SDR2` recovery: `u_modes` holds `n_modes` element displacement vectors
+/// back to back (mode-major, each ordered like [`element_dofs`]). Shells and solids do
+/// their element setup once for all modes; results are bitwise identical to calling
+/// [`recover_element`] per mode and concatenating.
+pub fn recover_element_modes(
+    model: &Model,
+    geom: &ResolvedGeometry,
+    uset: &USetTable,
+    er: ElemRef,
+    u_modes: &[f64],
+    n_modes: usize,
+) -> Result<Vec<f64>, NastranError> {
+    match er {
+        ElemRef::CQuad4(i) => cquad4_stresses_modes(&model.cquad4s[i], model, geom, uset, u_modes, n_modes),
+        ElemRef::CTria3(i) => ctria3_stresses_modes(&model.ctria3s[i], model, geom, uset, u_modes, n_modes),
+        ElemRef::CSolid(i) => {
+            let el = &model.csolids[i];
+            let p = &model.psolids[&el.pid];
+            csolid_stresses_modes(el, &model.materials[&p.mid], geom, uset, u_modes, n_modes)
+        }
+        _ => {
+            let nd = if n_modes == 0 { 0 } else { u_modes.len() / n_modes };
+            let mut out = Vec::new();
+            for m in 0..n_modes {
+                out.extend(recover_element(model, geom, uset, er, &u_modes[m * nd..(m + 1) * nd])?);
+            }
+            Ok(out)
         }
     }
 }

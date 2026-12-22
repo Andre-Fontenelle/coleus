@@ -202,28 +202,54 @@ impl SymCsc<u32> {
         assert_eq!(x.ncols(), out.ncols());
         let ncols = x.ncols();
 
-        for c in 0..ncols {
-            for r in 0..self.nrows {
-                out[(r, c)] = 0.0;
-            }
-        }
-
-        for j in 0..self.nrows {
-            let start = self.col_ptr[j] as usize;
-            let end = self.col_ptr[j + 1] as usize;
-            for idx in start..end {
-                let i = self.row_idx[idx] as usize;
-                let aij = self.values[idx];
-                if i == j {
-                    for c in 0..ncols {
-                        out[(i, c)] += aij * x[(j, c)];
+        // Phase 5: one independent pass per right-hand-side column over contiguous slices.
+        // For every output entry the sequence of floating-point additions is the same as
+        // the former interleaved loop, so results are bitwise identical; columns run in
+        // parallel. Stored exact zeros are skipped: `M_aa` shares the `K_aa` pattern, so a
+        // lumped (diagonal) mass otherwise pays ~27 multiply-adds per column for nothing.
+        let col_pass = |xs: &[f64], os: &mut [f64]| {
+            os.fill(0.0);
+            for j in 0..self.nrows {
+                let start = self.col_ptr[j] as usize;
+                let end = self.col_ptr[j + 1] as usize;
+                let xj = xs[j];
+                let mut acc_j = os[j];
+                for idx in start..end {
+                    let aij = self.values[idx];
+                    if aij == 0.0 {
+                        continue;
                     }
-                } else {
-                    for c in 0..ncols {
-                        out[(i, c)] += aij * x[(j, c)];
-                        out[(j, c)] += aij * x[(i, c)];
+                    let i = self.row_idx[idx] as usize;
+                    if i == j {
+                        acc_j += aij * xj;
+                    } else {
+                        os[i] += aij * xj;
+                        acc_j += aij * xs[i];
                     }
                 }
+                os[j] = acc_j;
+            }
+        };
+
+        let x_cols: Vec<Option<&[f64]>> =
+            (0..ncols).map(|c| x.col(c).try_as_col_major().map(|v| v.as_slice())).collect();
+        if x_cols.iter().any(|c| c.is_none()) || out.row_stride() != 1 {
+            // Non-contiguous views (never produced by the solver): copy through owned columns.
+            let xo = x.to_owned();
+            let mut oo = faer::Mat::<f64>::zeros(self.nrows, ncols);
+            self.spmv_dense(xo.as_ref(), oo.as_mut());
+            out.copy_from(&oo);
+            return;
+        }
+        let parallel = ncols > 1 && self.nnz_lower() >= 20_000;
+        if parallel {
+            use rayon::prelude::*;
+            out.par_col_iter_mut().zip(x_cols.par_iter()).for_each(|(oc, xc)| {
+                col_pass(xc.unwrap(), oc.try_as_col_major_mut().unwrap().as_slice_mut());
+            });
+        } else {
+            for (c, xc) in x_cols.iter().enumerate() {
+                col_pass(xc.unwrap(), out.as_mut().col_mut(c).try_as_col_major_mut().unwrap().as_slice_mut());
             }
         }
     }

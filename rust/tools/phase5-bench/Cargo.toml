@@ -1,0 +1,16 @@
+[package]
+name = "phase5-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Phase 5 large-model benchmark: generated CQUAD4 thin-walled shell and CHEXA8/CTETRA10 solid run through the full 12-step SOL 103 pipeline with a counting allocator."
+
+[features]
+default = ["metis"]
+metis = ["nastran-sol103/metis"]
+
+[dependencies]
+nastran-core.workspace = true
+nastran-sol103.workspace = true

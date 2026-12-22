@@ -9,6 +9,7 @@ members = [
     "crates/nastran-py",
     "crates/nastran-cli",
     "tools/phase0-spike",
+    "tools/phase5-bench",
 ]
 exclude = [
     "plugins/nastran-rs-mumps",

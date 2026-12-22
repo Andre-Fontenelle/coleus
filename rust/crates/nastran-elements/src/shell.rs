@@ -408,6 +408,23 @@ fn shell_transform(sg: &ShellGeom) -> DMat {
     build_transform(&blocks)
 }
 
+/// Transform for **lumped** (translational-only) shell mass: rotation to the grid `CD`
+/// frame without the warping rigid offset. Lumped mass ignores the offset by definition;
+/// routing it through the offset link would also leak `m * h^2` round-off (`h ~ 1e-17`
+/// for any flat element outside the Basic XY plane) into the rotational rows, which
+/// breaks exact massless-DOF detection downstream.
+fn shell_transform_lumped(sg: &ShellGeom) -> DMat {
+    let blocks: Vec<NodeBlock> =
+        (0..sg.xy.len()).map(|i| NodeBlock::Grid6 { r: sg.r, w: [0.0; 3], t_cd: sg.t_cd[i] }).collect();
+    build_transform(&blocks)
+}
+
+fn shell_global(sl: ShellLocal, coupmass: i32) -> ElemMatrices {
+    let t = shell_transform(&sl.sg);
+    let m = if coupmass > 0 { sl.m.congruence(&t) } else { sl.m.congruence(&shell_transform_lumped(&sl.sg)) };
+    ElemMatrices { k: Some(sl.k.congruence(&t)), m: Some(m), dofs: sl.sg.dofs }
+}
+
 // ---------------------------------------------------------------------------
 // Strain-displacement rows (local 6-DOF/node layout)
 // ---------------------------------------------------------------------------
@@ -664,8 +681,7 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
 
 pub fn cquad4_matrices(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTable) -> Result<ElemMatrices, NastranError> {
     let sl = quad_local(el, model, geom, uset, model.params.coupmass)?;
-    let t = shell_transform(&sl.sg);
-    Ok(ElemMatrices { k: Some(sl.k.congruence(&t)), m: Some(sl.m.congruence(&t)), dofs: sl.sg.dofs })
+    Ok(shell_global(sl, model.params.coupmass))
 }
 
 // ---------------------------------------------------------------------------
@@ -756,16 +772,14 @@ fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
 
 pub fn ctria3_matrices(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTable) -> Result<ElemMatrices, NastranError> {
     let sl = tria_local(el, model, geom, uset, model.params.coupmass)?;
-    let t = shell_transform(&sl.sg);
-    Ok(ElemMatrices { k: Some(sl.k.congruence(&t)), m: Some(sl.m.congruence(&t)), dofs: sl.sg.dofs })
+    Ok(shell_global(sl, model.params.coupmass))
 }
 
 // ---------------------------------------------------------------------------
 // Stress recovery (OES1)
 // ---------------------------------------------------------------------------
 
-fn recover(sl: &ShellLocal, bm: &DMat, bb: &DMat, u_e: &[f64]) -> Vec<f64> {
-    let t = shell_transform(&sl.sg);
+fn recover(sl: &ShellLocal, t: &DMat, bm: &DMat, bb: &DMat, u_e: &[f64]) -> Vec<f64> {
     let ul = t.matvec(u_e);
     let eps = bm.matvec(&ul);
     let kap = bb.matvec(&ul);
@@ -793,15 +807,52 @@ fn recover(sl: &ShellLocal, bm: &DMat, bb: &DMat, u_e: &[f64]) -> Vec<f64> {
 /// Centroid stresses: `PSHELL` -> `[sx, sy, txy]` at `Z1` then `Z2` (element axes);
 /// `PCOMP` -> `[s1, s2, t12]` at each ply mid-thickness (ply axes).
 pub fn cquad4_stresses(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, u_e: &[f64]) -> Result<Vec<f64>, NastranError> {
-    let sl = quad_local(el, model, geom, uset, -1)?;
-    let (pb, _, _) = q4_rows(&sl.sg.xy, 0.0, 0.0);
-    Ok(recover(&sl, &pb.bm, &pb.bb, u_e))
+    cquad4_stresses_modes(el, model, geom, uset, u_e, 1)
 }
 
 pub fn ctria3_stresses(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTable, u_e: &[f64]) -> Result<Vec<f64>, NastranError> {
+    ctria3_stresses_modes(el, model, geom, uset, u_e, 1)
+}
+
+/// Stresses for `n_modes` element displacement vectors stored back to back in `u_modes`
+/// (mode-major). Element setup is done once; the per-mode arithmetic is identical to
+/// [`cquad4_stresses`], so results are bitwise equal.
+pub fn cquad4_stresses_modes(
+    el: &CQuad4,
+    model: &Model,
+    geom: &ResolvedGeometry,
+    uset: &USetTable,
+    u_modes: &[f64],
+    n_modes: usize,
+) -> Result<Vec<f64>, NastranError> {
+    let sl = quad_local(el, model, geom, uset, -1)?;
+    let (pb, _, _) = q4_rows(&sl.sg.xy, 0.0, 0.0);
+    let t = shell_transform(&sl.sg);
+    Ok(recover_modes(&sl, &t, &pb.bm, &pb.bb, u_modes, n_modes))
+}
+
+/// Multi-mode [`ctria3_stresses`] (see [`cquad4_stresses_modes`]).
+pub fn ctria3_stresses_modes(
+    el: &CTria3,
+    model: &Model,
+    geom: &ResolvedGeometry,
+    uset: &USetTable,
+    u_modes: &[f64],
+    n_modes: usize,
+) -> Result<Vec<f64>, NastranError> {
     let sl = tria_local(el, model, geom, uset, -1)?;
     let (pb, _, _) = t3_rows(&sl.sg.xy, 1.0 / 3.0, 1.0 / 3.0);
-    Ok(recover(&sl, &pb.bm, &pb.bb, u_e))
+    let t = shell_transform(&sl.sg);
+    Ok(recover_modes(&sl, &t, &pb.bm, &pb.bb, u_modes, n_modes))
+}
+
+fn recover_modes(sl: &ShellLocal, t: &DMat, bm: &DMat, bb: &DMat, u_modes: &[f64], n_modes: usize) -> Vec<f64> {
+    let nd = if n_modes == 0 { 0 } else { u_modes.len() / n_modes };
+    let mut out = Vec::with_capacity(3 * sl.sec.recovery.len() * n_modes);
+    for m in 0..n_modes {
+        out.extend(recover(sl, t, bm, bb, &u_modes[m * nd..(m + 1) * nd]));
+    }
+    out
 }
 
 #[cfg(test)]
@@ -916,5 +967,30 @@ mod tests {
         // x-translation couples to theta_y through ZOFFS: mu1 = rho t z0
         let coupling: f64 = (0..4).map(|i| mp[6 * i + 4]).sum();
         assert!((coupling - 2700.0 * 0.01 * 0.02 * 2.0).abs() < 1e-9);
+    }
+
+    /// Lumped shell mass is translational only: a flat element outside the Basic XY plane
+    /// (round-off warping height `h ~ 1e-17`) must keep its rotational mass rows exactly zero.
+    #[test]
+    fn lumped_mass_rotational_rows_exactly_zero_out_of_xy_plane() {
+        for rot in [1.0f64, 30.0, 90.0, 180.0] {
+            let r = rot.to_radians();
+            let uv = [[0.0, 0.0], [1.0, 0.0], [1.1, 0.9], [-0.1, 1.0]];
+            let pts: Vec<[f64; 3]> = uv.iter().map(|p| [p[0], p[1] * r.cos(), p[1] * r.sin()]).collect();
+            let model = base_model(&pts);
+            let (geom, uset) = build_geometry_and_uset(&model, false).unwrap();
+            let q = CQuad4 { eid: 1, pid: 1, g: [1, 2, 3, 4], orient: ShellOrient::Theta(0.0), zoffs: 0.0 };
+            let t = CTria3 { eid: 2, pid: 1, g: [1, 2, 3], orient: ShellOrient::Theta(0.0), zoffs: 0.0 };
+            for em in [cquad4_matrices(&q, &model, &geom, &uset).unwrap(), ctria3_matrices(&t, &model, &geom, &uset).unwrap()] {
+                let m = em.m.unwrap();
+                for i in 0..m.rows {
+                    if i % 6 >= 3 {
+                        for j in 0..m.cols {
+                            assert_eq!(m.data[i * m.cols + j], 0.0, "rot={rot}: M[{i}][{j}] must be exactly 0");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

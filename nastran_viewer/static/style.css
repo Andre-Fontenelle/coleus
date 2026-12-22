@@ -11,7 +11,8 @@ h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; }
 section { padding-bottom: 14px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
 section:last-child { border: 0; margin: 0; }
 .field { display: block; margin-top: 6px; color: var(--muted); }
-.field select { display: block; width: 100%; margin: 3px 0 0; }
+.field select, #color { display: block; width: 100%; margin: 0; }
+.field select { margin-top: 3px; }
 select, button { font: inherit; color: var(--text); background: #252d37; border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; }
 button { cursor: pointer; }
 button:hover { border-color: var(--accent); }

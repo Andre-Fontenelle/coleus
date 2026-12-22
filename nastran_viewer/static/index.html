@@ -34,17 +34,15 @@
       </label>
     </section>
     <section>
-      <h2>Color</h2>
-      <label class="field">Color by
-        <select id="color">
-          <option value="group">Group</option>
-          <option value="0">Displacement X (basic)</option>
-          <option value="1">Displacement Y (basic)</option>
-          <option value="2">Displacement Z (basic)</option>
-          <option value="3">Displacement magnitude</option>
-          <option value="energy">Strain energy</option>
-        </select>
-      </label>
+      <h2><label for="color">Color by</label></h2>
+      <select id="color">
+        <option value="group">Group</option>
+        <option value="0">Displacement X (basic)</option>
+        <option value="1">Displacement Y (basic)</option>
+        <option value="2">Displacement Z (basic)</option>
+        <option value="3">Displacement magnitude</option>
+        <option value="energy">Strain energy</option>
+      </select>
       <div class="segmented" role="radiogroup" aria-label="Color style" id="style">
         <label><input type="radio" name="style" value="gradient" checked><span>Gradient</span></label>
         <label title="One color for positive, one for negative values. X, Y and Z only."><input type="radio" name="style" value="flat"><span>Flat (+/−)</span></label>

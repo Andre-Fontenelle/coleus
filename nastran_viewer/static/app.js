@@ -12,6 +12,8 @@ const el = (tag, props = {}, ...children) => {
 };
 const checked = (name) => document.querySelector(`input[name="${name}"]:checked`).value;
 const num = (v) => (v === 0 ? "0" : String(Number(v.toPrecision(7))));
+/** Like `num`, but always with an exponent, as moduli and stiffnesses usually are written. */
+const scientific = (v) => (v === 0 ? "0" : Number(v.toPrecision(7)).toExponential());
 const short = (v) => (v === 0 ? "0" : Number(v.toPrecision(4)).toString());
 
 const PALETTE = [
@@ -321,6 +323,16 @@ function energyRow(e) {
   return "none (no stiffness)";
 }
 
+/** Which rows of a card are moduli or stiffnesses. K1 and K2 of beams are shear factors, not these. */
+const SCIENTIFIC = [[/^MAT/, /^[EG]/], [/^(CELAS|PELAS|PBUSH)/, /^K/]];
+
+/** Heading and rows of an element, property or material card named `title`. */
+function card(title, rows, heading = title) {
+  const names = SCIENTIFIC.find(([cards]) => cards.test(title))?.[1];
+  const format = ([name, v]) => [name, names?.test(name) && typeof v === "number" ? scientific(v) : v];
+  return [el("h2", { textContent: heading }), list(rows.map(format))];
+}
+
 function showInfo() {
   const box = $("info");
   const s = state.selection;
@@ -346,8 +358,8 @@ function showInfo() {
   const prop = m.elem_prop[e];
   const grids = Array.from(m.conn_ids.subarray(m.conn_offset[e], m.conn_offset[e + 1])).join(", ");
   const cards = d ? [
-    ...(d.values.length ? [el("h2", { textContent: "Element" }), list(d.values)] : []),
-    ...[d.property, ...d.materials].filter(Boolean).flatMap((c) => [el("h2", { textContent: c.title }), list(c.values)]),
+    ...(d.values.length ? card(d.type, d.values, "Element") : []),
+    ...[d.property, ...d.materials].filter(Boolean).flatMap((c) => card(c.title, c.values)),
   ] : [];
   box.replaceChildren(
     head(`${m.types[m.elem_type[e]]} ${m.elem_ids[e]}`),

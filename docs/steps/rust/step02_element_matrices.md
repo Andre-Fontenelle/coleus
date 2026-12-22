@@ -59,13 +59,13 @@ Whereas the educational Python solver only handled `CBAR` + `CONM2` and stored e
 
 Implemented in [`shell.rs`](../../../rust/crates/nastran-elements/src/shell.rs):
 
-- **Shear-locking-free bending**: `CQUAD4` uses **MITC4** (Mixed Interpolation of Tensorial Components) transverse shear interpolation; `CTRIA3` uses **MITC3** with **Lyly–Stenberg stabilization** ($f = t^2 / (t^2 + \alpha h^2)$, $\alpha = 0.1$) to prevent locking in thin plates.
+- **Shear-locking-free bending & incompatible membrane modes**: `CQUAD4` uses **MITC4** (Mixed Interpolation of Tensorial Components) transverse shear interpolation plus Wilson/Taylor **incompatible membrane modes** (preventing in-plane shear locking on coarse bending meshes); `CTRIA3` uses **MITC3** with **Lyly–Stenberg stabilization** ($f = t^2 / (t^2 + \alpha h^2)$, $\alpha = 0.1$) to prevent locking in thin plates.
 - **Drilling stiffness (`PARAM,K6ROT`)**: Adds Hughes–Brezzi drilling stabilization $\gamma = (K6ROT / 100) \cdot 10^{-3} A_{33}$ coupling $\theta_z$ to in-plane rotation $\frac{1}{2}(\partial v/\partial x - \partial u/\partial y)$ so coplanar shells have no singular drilling DOFs while remaining invariant under rigid-body rotations.
 - **Warping & `ZOFFS` offset ordering**:
   1. Non-planar `CQUAD4`s are projected onto their mean plane and connected to their physical grid points via rigid links $\mathbf{w}_i = -h_i \mathbf{n}$ (exact rigid-body invariance).
-  2. `ZOFFS` shifts the section ABD matrices from the mid-surface to the reference plane: $B' = B + z_0 A$, $D' = D + 2 z_0 B + z_0^2 A$.
-- **Composites (`PCOMP` + `MAT8`)**: Integrates ply-by-ply stiffness and through-thickness mass moments $(\mu_0, \mu_1, \mu_2)$ so unsymmetric laminates and `ZOFFS` couple translational and rotational inertia exactly under `COUPMASS > 0`.
-- **Kirchhoff transverse-shear limit**: When `PSHELL` leaves `MID3` blank (or a `PCOMP` ply lacks `G1Z`/`G2Z`), transverse shear is realized via a scaled penalty $10^3 \cdot 12 D_{\max} / A_e$ instead of singular zero shear:
+  2. `ZOFFS` shifts the section ABD matrices from the mid-surface to the reference plane: $B' = B + z_0 A$, $D' = D + 2 z_0 B + z_0^2 A$, and is carried into **both** consistent and lumped (`COUPMASS <= 0`) shell mass matrices (along with `PCOMP` $Z_0$) so offset shell CG and rotary coupling remain exact.
+- **Composites (`PCOMP` + `MAT8`) & `PSHELL` `MID2`**: Integrates ply-by-ply stiffness and through-thickness mass moments $(\mu_0, \mu_1, \mu_2)$ so unsymmetric laminates and `ZOFFS` couple translational and rotational inertia; `PSHELL` bending stress recovery uses `MID2` when specified.
+- **Kirchhoff transverse-shear limit**: When `PSHELL` leaves `MID3` blank (or a `PCOMP` ply lacks `G1Z`/`G2Z`), transverse shear uses calibrated rigid-shear penalties (preventing both shear locking on `CTRIA3` and round-off amplification on fine `CQUAD4` plates).
 
 ```rust
 // rust/crates/nastran-elements/src/shell.rs
@@ -126,7 +126,7 @@ if coupmass > 0 {
 
 | Edge Case | What Could Go Wrong | How Rust Step 2 Handles It |
 | :--- | :--- | :--- |
-| **Inverted or degenerate solid elements ($\det J \le 0$)** | Produces negative stiffness eigenvalues or `NaN` during inversion. | `check_jacobians` evaluates $\det J$ at **every integration point and every node** and rejects any element with $\det J \le 10^{-12} \cdot \text{scale}^3$ (`USER FATAL MESSAGE 2101 (EMG)`). |
+| **Inverted or distorted solid elements ($\det J \le 0$)** | Produces negative stiffness eigenvalues or `NaN` during inversion, while rejecting mildly distorted corners that still have positive interior Jacobians breaks valid curved meshes. | `check_jacobians` rejects any element with $\det J \le 10^{-12} \cdot \text{scale}^3$ at **any stiffness integration point, mass integration point, or stress centroid** (`USER FATAL MESSAGE 2101 (EMG)`), while a non-positive Jacobian at a corner node emits a non-fatal warning in `solid_quality_warnings`. |
 | **Misplaced mid-side nodes on quadratic solids (`CHEXA20`/`CTETRA10`/`CPENTA15`)** | Excessive distortion degrades accuracy or causes singular Jacobians near quarter-points. | `element_quality_warnings` (`solid_quality_warnings`) emits non-fatal diagnostics whenever mid-side nodes deviate significantly from edge midpoints. |
 | **Negative corner masses in quadratic solid lumping** | Row-sum lumping gives negative nodal masses on `CHEXA20`/`CTETRA10`, making $M_{aa}$ indefinite and breaking Lanczos / Sturm inertia. | Uses **HRZ diagonal scaling** (`solid_mass`), which is strictly non-negative and conserves exact translational mass. |
 | **`CBAR`/`CBEAM` zero length, underflowing $L^3$, or collinear orientation vector $\mathbf{v}$** | Division by zero or singular local frame `[ex, ey, ez]`. | `cbar_frame` checks `!l.is_finite() \|\| l <= 0.0`, `!l3.is_finite() \|\| l3 <= 0.0`, `v_norm <= 0.0`, and `ez_norm <= 1e-6 * v_norm`, returning `FATAL 2101 (EMG)`. |

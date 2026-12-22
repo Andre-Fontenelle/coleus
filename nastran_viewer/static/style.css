@@ -73,7 +73,9 @@ input { accent-color: var(--accent); }
 #groups span { position: relative; pointer-events: none; }
 #groups .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #groups .count, #groups .value { color: #a9b3be; font-size: 12px; font-variant-numeric: tabular-nums; }
-#groups .value { min-width: 42px; text-align: right; }
+#groups .value, #group-columns span:last-child { min-width: 46px; text-align: right; }
+#groups .top { color: var(--text); font-weight: 600; }
+#group-columns { display: flex; justify-content: flex-end; gap: 8px; margin: 8px 0 -5px; padding: 0 8px; color: var(--muted); font-size: 11px; }
 #groups input { position: relative; flex: none; width: 12px; height: 12px; padding: 0; background: none; border: 2px solid; border-radius: 3px; appearance: none; cursor: pointer; }
 #groups input::-webkit-color-swatch-wrapper { padding: 0; }
 #groups input::-webkit-color-swatch { border: 0; border-radius: 0; }

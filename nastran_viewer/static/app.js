@@ -217,8 +217,8 @@ function groupRow(g) {
   const slider = el("div", { className: "slider", tabIndex: 0, role: "slider", title: g.name, ariaLabel: `Opacity of ${g.name}`, ariaValueMin: 0, ariaValueMax: 100 }, fill);
   const color = el("input", { type: "color", value: g.color, title: "Change color", ariaLabel: `Color of ${g.name}` });
   const value = el("span", { className: "value" });
-  const row = el("li", {}, slider, color, el("span", { className: "name", textContent: g.name }),
-    el("span", { className: "count", textContent: g.count }), value);
+  g.middle = el("span");
+  const row = el("li", {}, slider, color, el("span", { className: "name", textContent: g.name }), g.middle, value);
   const show = () => {
     const percent = g.visible ? Math.round(100 * g.opacity) : 0;
     row.className = g.visible ? "" : "off";
@@ -265,8 +265,33 @@ function groupRow(g) {
   return row;
 }
 
+/** Whether the current mode has strain energies to show. */
+const energyUsable = () => Boolean(state.energy) && !isRigid() && state.energy.total > 0;
+
+/** The middle column: each group's share of the mode's strain energy while coloring by it, else its element count. */
+function showShares() {
+  if (!state.groups) return;
+  const { groups, of } = state.groups[checked("grouping")];
+  const byEnergy = $("color").value === "energy" && Boolean(state.shape);
+  $("group-columns").hidden = !byEnergy;
+  // Stays null for groups whose elements have no strain energy, such as rigid ones.
+  const shares = groups.map(() => null);
+  if (byEnergy && energyUsable()) {
+    state.energy.percent.forEach((p, e) => { if (!Number.isNaN(p)) shares[of[e]] += p; });
+  }
+  const top = Math.max(...shares);
+  groups.forEach((g, i) => {
+    const share = shares[i];
+    g.middle.textContent = !byEnergy ? g.count
+      : share !== null ? `${share < 0.05 ? "0" : share.toFixed(1)} %`
+      : state.energy ? "–" : "…";
+    g.middle.className = share !== null && share === top ? "count top" : "count";
+  });
+}
+
 function showGroups() {
   $("groups").replaceChildren(...state.groups[checked("grouping")].sorted.map(groupRow));
+  showShares();
   applyGroups();
 }
 
@@ -295,7 +320,7 @@ function applyColor() {
   if (choice === "group" || !shape) {
     u.uColorMode.value = COLOR.GROUP;
   } else if (choice === "energy") {
-    const usable = energy && !isRigid() && energy.total > 0;
+    const usable = energyUsable();
     u.uColorMode.value = COLOR.ENERGY;
     u.uRange.value = usable ? energy.max : 0;
     view.setEnergy(usable ? energy.percent : null);
@@ -328,6 +353,7 @@ function applyColor() {
   }
   $("legend").replaceChildren(...legend);
   $("legend").hidden = legend.length === 0;
+  showShares();
   redraw();
 }
 

@@ -52,6 +52,8 @@ python-packages = ["nastran_viewer"]
 include = [
     { path = "vendor/*", from = "out-dir", to = "nastran_viewer/static/" },
     { path = "web/vendor/*", format = "sdist" },
+    # maturin adds the type stub to wheels by itself, but not to the sdist they can be built from.
+    { path = "_nastran_rs.pyi", format = "sdist" },
 ]
 
 [tool.pytest.ini_options]

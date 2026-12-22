@@ -9,8 +9,6 @@
 //!
 //! C-7b, C-14a and C-17a were classified as needing no fix. C-14a has a warning check here.
 
-#![allow(dead_code, unused_imports)]
-
 use std::f64::consts::{PI, TAU};
 use std::process::Command;
 

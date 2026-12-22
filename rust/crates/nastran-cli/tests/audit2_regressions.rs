@@ -600,3 +600,45 @@ fn audit2_c12_mat1_without_g_and_nu_is_refused() {
         solve(&bulk(ok), DEFAULT);
     }
 }
+
+/// AUDIT 2 FINDING C-15 (Medium): a bare `+` attached a continuation to the wrong card.
+///
+/// - Location: `nastran-bdf/src/lexer.rs:319-372` (`pending_tags`).
+/// - Defect: a `+` in field 10 of a card without a continuation stayed open and captured the
+///   next `+` line in the deck, however far away.
+/// - Consequence: here the CONM2 lost its inertia, and with it the 2.25 Hz rotation mode.
+/// - Expected: a continuation belongs to the card directly above it (Altair, Guidelines for
+///   Bulk Data Entries), giving sqrt(1000/5)/2pi and sqrt(1000/1)/2pi. Named tags still match
+///   by name, also when the lines are apart.
+#[test]
+fn audit2_c15_bare_plus_continues_the_card_above() {
+    let run = |stray: &str, conm2: &str| {
+        solve(
+            &deck(
+                "METHOD = 1\n",
+                &format!(
+                    "EIGRL,1,,,5\nGRID,1,,0.,0.,0.,,2356\nGRID,2,,9.,0.,0.,,123456,,{stray}\n\
+                     CELAS2,1,1000.,1,4\nCELAS2,3,1000.,1,1\n{conm2}"
+                ),
+            ),
+            DEFAULT,
+        )
+        .frequencies_hz
+    };
+    let data = "5.,0.,5.,0.,0.,5.";
+    let bare = format!("CONM2,2,1,,1.,0.,0.,0.\n+,{data}\n");
+    let tagged = format!("CONM2,2,1,,1.,0.,0.,0.,,+C1\nGRID,3,,1.,0.,0.,,123456\n+C1,{data}\n");
+    let star = format!("CONM2,2,1,,1.,0.,0.,0.,,+\n+,{data}\n");
+    for (what, stray, conm2) in [
+        ("no stray tag", "", &bare),
+        ("stray +", "+", &bare),
+        ("stray *", "*", &bare),
+        ("stray + and a used +", "+", &star),
+        ("named tag, apart", "+", &tagged),
+    ] {
+        let f = run(stray, conm2);
+        assert_eq!(f.len(), 2, "{what}: {f:?}");
+        assert_close(f[0], (1000.0f64 / 5.0).sqrt() / TAU, 1e-6, what);
+        assert_close(f[1], spring_hz(1000.0), 1e-6, what);
+    }
+}

@@ -341,10 +341,12 @@ fn assemble_bulk_cards(bulk_slice: &[(usize, String)]) -> Result<Vec<RawCard>, N
         }
 
         // Determine if this line is a continuation line:
+        // A bare `+` or `*` names nothing, so it continues the card directly above.
         // 1. Explicit match in `pending_tags` (ignoring leading '+'/'*' difference if normalized, or exact match)
         // 2. Blank field 0, or field 0 starting with '+' or '*'
         let is_cont_marker = f0.is_empty() || f0.starts_with('+') || f0.starts_with('*');
-        let matched_idx = if !f0.is_empty() {
+        let is_bare = |t: &str| t.is_empty() || t == "+" || t == "*";
+        let matched_idx = if !is_bare(&f0) {
             pending_tags.remove(&f0).or_else(|| {
                 // NASTRAN allows +TAG on parent and *TAG on continuation (or vice versa)
                 if f0.starts_with('+') || f0.starts_with('*') {
@@ -364,14 +366,14 @@ fn assemble_bulk_cards(bulk_slice: &[(usize, String)]) -> Result<Vec<RawCard>, N
 
         if let Some(target_idx) = matched_idx {
             cards[target_idx].fields.extend(mid);
-            if !cont_tag.is_empty() {
+            if !is_bare(&cont_tag) {
                 pending_tags.insert(cont_tag, target_idx);
             }
             last_card_idx = Some(target_idx);
         } else if is_cont_marker {
             if let Some(target_idx) = last_card_idx {
                 cards[target_idx].fields.extend(mid);
-                if !cont_tag.is_empty() {
+                if !is_bare(&cont_tag) {
                     pending_tags.insert(cont_tag, target_idx);
                 }
             } else {
@@ -389,7 +391,7 @@ fn assemble_bulk_cards(bulk_slice: &[(usize, String)]) -> Result<Vec<RawCard>, N
                 fields: mid,
                 line_no: *line_no,
             });
-            if !cont_tag.is_empty() {
+            if !is_bare(&cont_tag) {
                 pending_tags.insert(cont_tag, card_idx);
             }
             last_card_idx = Some(card_idx);

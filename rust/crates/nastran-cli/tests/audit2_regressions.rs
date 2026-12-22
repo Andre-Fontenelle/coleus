@@ -172,3 +172,25 @@ fn audit2_c14_missing_method_is_reported() {
     assert_close(r.frequencies_hz[0], spring_hz(1000.0), 1e-6, "mode 1");
     assert!(r.warnings.iter().any(|w| w.contains("METHOD")), "no warning: {:?}", r.warnings);
 }
+
+/// AUDIT 2 FINDING C-13 (Medium): a blank EIGRL gave a mode count that depended on model size.
+///
+/// - Location: `nastran-linalg/src/multi_shift.rs:976-986`; the dense path has no cap.
+/// - Defect: with V1, V2 and ND blank, the dense path returned every mode, the sparse path at
+///   most 100, and the sparse path stopped with a fatal error for coupled mass.
+/// - Consequence: a deck changed behavior on crossing 500 DOF, and a valid card was refused.
+/// - Expected: the lowest root only (Autodesk Nastran Reference, EIGRL, remark 6 table), on
+///   both paths and for both mass types. First mode of the springs: sqrt(10)/2pi.
+#[test]
+fn audit2_c13_blank_eigrl_returns_the_lowest_mode() {
+    for path in [DENSE, SPARSE] {
+        let r = solve(&deck("METHOD = 1\n", &format!("EIGRL,1\n{SPRINGS}")), path);
+        assert_eq!(r.n_modes, 1, "springs: {:?}", r.frequencies_hz);
+        assert_close(r.frequencies_hz[0], spring_hz(10.0), 1e-6, "springs");
+        for coupmass in [-1, 1] {
+            let mesh = shell_mesh("CQUAD4", 6, 6, 1.0, 1.0, "", |i, _| if i == 0 { "123456" } else { "" });
+            let bulk = format!("EIGRL,1\nPARAM,COUPMASS,{coupmass}\nMAT1,1,2.+11,,.3,7800.\nPSHELL,1,1,.01,1,,1\n{mesh}");
+            assert_eq!(solve(&deck("METHOD = 1\n", &bulk), path).n_modes, 1, "plate, COUPMASS {coupmass}");
+        }
+    }
+}

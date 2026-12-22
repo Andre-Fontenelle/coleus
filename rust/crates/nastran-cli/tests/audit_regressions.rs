@@ -136,7 +136,12 @@ fn differs(a: &[f64], b: &[f64]) -> bool {
 fn audit_01_verified_list_has_no_missing_modes() {
     let p = plate(12, 12, 1.3, 1.0, 0.01, "", 0..5);
     let case = "SPC = 1\nMETHOD = 1\n";
-    let r = solve(&deck(case, &format!("EIGRL,1\n{p}")));
+    // A blank EIGRL card now asks for one mode (audit 2, C-13), so the open-ended request that
+    // this finding is about is made through the API.
+    let mut d = nastran_bdf::parse_bdf_str(&deck(case, &format!("EIGRL,1\n{p}")), None).unwrap();
+    d.subcases[0].eigrl.nd = None;
+    let r = run_sol103_deck(&d, &SolveConfig::default(), &CancellationToken::new()).unwrap().remove(0).result;
+    assert!(r.n_modes > 90, "{} modes", r.n_modes);
     assert_eq!(r.sturm_status, SturmStatus::Verified, "{}", r.sturm_detail);
     let last = *r.frequencies_hz.last().unwrap();
     let band = solve(&deck(case, &format!("EIGRL,1,,{:?}\n{p}", last * (1.0 + 1e-6))));

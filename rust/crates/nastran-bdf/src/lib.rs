@@ -698,6 +698,9 @@ fn parse_bulk_card(
             } else {
                 Some(parse_nastran_u32(get(3))? as usize)
             };
+            // V1, V2 and ND all blank mean the lowest root only (Autodesk Nastran Reference,
+            // EIGRL, remark 6). `EigrlCard::default()` still means all modes for API callers.
+            let nd = if v1.is_none() && v2.is_none() { nd.or(Some(1)) } else { nd };
             let maxset = if get(5).is_empty() {
                 7
             } else {

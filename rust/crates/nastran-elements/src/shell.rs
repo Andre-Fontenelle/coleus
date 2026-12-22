@@ -152,12 +152,12 @@ fn add_scaled_q(dst: &mut Q3, src: &Q3, s: f64) {
     }
 }
 
-/// Stress-recovery layer: membrane material (element axes) at fiber `z` (from reference plane),
-/// optionally rotated into ply axes by `ply_angle`.
+/// Stress-recovery fiber: `sigma = q_m eps + q_k kappa` in element axes, from the strain and
+/// curvature of the reference plane, optionally rotated into ply axes by `ply_angle`.
 #[derive(Copy, Clone, Debug)]
 struct RecoveryPoint {
-    z: f64,
-    q_elem: Q3,
+    q_m: Q3,
+    q_k: Q3,
     ply_angle: Option<f64>,
 }
 
@@ -192,6 +192,7 @@ fn pshell_section(model: &Model, p: &PShell, th_mat: f64, zoffs: f64) -> Result<
     let mut d = [[0.0; 3]; 3];
     let mut rho = 0.0;
     let mut q1e = [[0.0; 3]; 3];
+    let mut q2e = [[0.0; 3]; 3];
     if let Some(m1) = p.mid1 {
         let sm = shell_mat(model, m1, p.pid)?;
         q1e = rotate_q(&sm.q, th_mat);
@@ -202,7 +203,8 @@ fn pshell_section(model: &Model, p: &PShell, th_mat: f64, zoffs: f64) -> Result<
     let mut has_bending = false;
     if let Some(m2) = p.mid2 {
         let sm = shell_mat(model, m2, p.pid)?;
-        add_scaled_q(&mut d, &rotate_q(&sm.q, th_mat), p.bend_ratio * t * t * t / 12.0);
+        q2e = rotate_q(&sm.q, th_mat);
+        add_scaled_q(&mut d, &q2e, p.bend_ratio * t * t * t / 12.0);
         has_bending = true;
         if p.mid1.is_none() {
             rho = sm.rho;
@@ -231,9 +233,12 @@ fn pshell_section(model: &Model, p: &PShell, th_mat: f64, zoffs: f64) -> Result<
     apply_offset(&mut sec, z0);
     let z1 = p.z1.unwrap_or(-0.5 * t);
     let z2 = p.z2.unwrap_or(0.5 * t);
-    if p.mid1.is_some() {
-        sec.recovery.push(RecoveryPoint { z: z0 + z1, q_elem: q1e, ply_angle: None });
-        sec.recovery.push(RecoveryPoint { z: z0 + z2, q_elem: q1e, ply_angle: None });
+    // MID1 carries the mid-surface strain `eps + z0 kappa`, MID2 the bending about it.
+    for z in [z1, z2] {
+        let mut q_k = [[0.0; 3]; 3];
+        add_scaled_q(&mut q_k, &q1e, z0);
+        add_scaled_q(&mut q_k, &q2e, z);
+        sec.recovery.push(RecoveryPoint { q_m: q1e, q_k, ply_angle: None });
     }
     Ok(sec)
 }
@@ -303,7 +308,9 @@ fn pcomp_section(model: &Model, p: &PComp, th_mat: f64, zoffs: f64) -> Result<Sh
         sec.mu0 += sm.rho * (zt - zb);
         sec.mu1 += sm.rho * 0.5 * (zt * zt - zb * zb);
         sec.mu2 += sm.rho * (zt * zt * zt - zb * zb * zb) / 3.0;
-        sec.recovery.push(RecoveryPoint { z: zoffs + 0.5 * (zb + zt), q_elem: qb, ply_angle: Some(th) });
+        let mut q_k = [[0.0; 3]; 3];
+        add_scaled_q(&mut q_k, &qb, zoffs + 0.5 * (zb + zt));
+        sec.recovery.push(RecoveryPoint { q_m: qb, q_k, ply_angle: Some(th) });
         z = zt;
     }
     if shear_ok {
@@ -862,11 +869,10 @@ fn recover(sl: &ShellLocal, t: &DMat, bm: &DMat, bb: &DMat, u_e: &[f64]) -> Vec<
     let kap = bb.matvec(&ul);
     let mut out = Vec::with_capacity(3 * sl.sec.recovery.len());
     for rp in &sl.sec.recovery {
-        let e = [eps[0] + rp.z * kap[0], eps[1] + rp.z * kap[1], eps[2] + rp.z * kap[2]];
         let mut sig = [0.0; 3];
         for i in 0..3 {
             for j in 0..3 {
-                sig[i] += rp.q_elem[i][j] * e[j];
+                sig[i] += rp.q_m[i][j] * eps[j] + rp.q_k[i][j] * kap[j];
             }
         }
         if let Some(th) = rp.ply_angle {

@@ -263,3 +263,47 @@ fn audit2_c08_cquad4_in_plane_bending_one_element_deep() {
         assert_close(solve(&deck("METHOD = 1\n", &bulk), DENSE).frequencies_hz[0], exact, tol, &format!("{nx} x 1 mesh"));
     }
 }
+
+/// AUDIT 2 FINDING C-11 (Medium): PSHELL bending stress used MID1 instead of MID2.
+///
+/// - Location: `nastran-elements/src/shell.rs:216-219`.
+/// - Defect: both recovery points used the MID1 matrix, and none were made if MID1 was blank.
+/// - Consequence: stress wrong by E1/E2, or missing, with frequencies unaffected.
+/// - Expected: MID2 alone carries the moment, so with MID2 fixed the outer-fiber stress
+///   `6 M / t^2` cannot depend on MID1. A plate bent in its free first mode gives the moment
+///   from the curvature: `sigma_x = E2 / (1 - nu^2) (kx + nu ky) t / 2`, here computed from the
+///   grid rotations. ZOFFS moves the grid plane but not the physical stress.
+#[test]
+fn audit2_c11_bending_stress_uses_mid2() {
+    let (e2, nu, t) = (4.0e11, 0.3, 0.01);
+    let run = |mid1: &str, zoffs: &str| {
+        let bulk = format!(
+            "MAT1,1,2.+11,,.3,7800.\nMAT1,2,4.+11,,.3,7800.\nMAT1,3,1.+11,,.3,0.\nEIGRL,1,,,1\nPARAM,COUPMASS,1\n\
+             PSHELL,1,{mid1},.01,2,,1\nGRID,1,,0.,0.,0.,,123456\nGRID,2,,1.,0.,0.,,6\nGRID,3,,1.,1.,0.,,6\n\
+             GRID,4,,0.,1.,0.,,123456\nCQUAD4,1,1,1,2,3,4,,{zoffs}\nCONM2,9,2,,50.\nCONM2,10,3,,50.\n"
+        );
+        solve(&deck("METHOD = 1\nSTRESS = ALL\n", &bulk), DENSE)
+    };
+    for mid1 in ["2", "1", ""] {
+        let r = run(mid1, "");
+        let s = r.element_stresses.get(&1).cloned().unwrap_or_default();
+        assert_eq!(s.len(), 6, "MID1 = '{mid1}': no stress returned");
+        // beta_x = theta_y, beta_y = -theta_x; bilinear at the centroid of the unit square.
+        let ry = |g| phi(&r, 0, g, 5);
+        let rx = |g| phi(&r, 0, g, 4);
+        let kx = 0.5 * (ry(2) + ry(3) - ry(1) - ry(4));
+        let ky = -0.5 * (rx(3) + rx(4) - rx(1) - rx(2));
+        let sx = e2 / (1.0 - nu * nu) * (kx + nu * ky) * t / 2.0;
+        assert_close(s[3], sx, 1e-6, &format!("MID1 = '{mid1}', sigma_x at Z2"));
+        assert_close(s[0], -sx, 1e-6, &format!("MID1 = '{mid1}', sigma_x at Z1"));
+    }
+    // With an offset, membrane strain at mid-surface is u_ref + z0 kappa; MID1 = 1, MID2 = 2.
+    let r = run("1", ".02");
+    let (u, ry, rx, v) = (|g| phi(&r, 0, g, 1), |g| phi(&r, 0, g, 5), |g| phi(&r, 0, g, 4), |g| phi(&r, 0, g, 2));
+    let kx = 0.5 * (ry(2) + ry(3) - ry(1) - ry(4));
+    let ky = -0.5 * (rx(3) + rx(4) - rx(1) - rx(2));
+    let ex = 0.5 * (u(2) + u(3) - u(1) - u(4)) + 0.02 * kx;
+    let ey = 0.5 * (v(3) + v(4) - v(1) - v(2)) + 0.02 * ky;
+    let sx = (2.0e11 * (ex + nu * ey) + e2 * (kx + nu * ky) * t / 2.0) / (1.0 - nu * nu);
+    assert_close(r.element_stresses[&1][3], sx, 1e-6, "offset plate, sigma_x at Z2");
+}

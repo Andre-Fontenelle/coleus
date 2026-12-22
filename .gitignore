@@ -14,3 +14,6 @@
 
 # OS / editor noise
 .DS_Store
+
+# Local, untracked sample models (generated decks for the viewer)
+/local_models/

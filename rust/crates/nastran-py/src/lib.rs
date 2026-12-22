@@ -216,6 +216,13 @@ impl PySol103Result {
         &self.inner.solver_used
     }
 
+    /// `PARAM,WTMASS` of this subcase.
+    #[getter]
+    fn wtmass(&self) -> PyResult<f64> {
+        let handle = self.inner.viewer.as_ref();
+        handle.map(|h| h.params().wtmass).ok_or_else(|| PyRuntimeError::new_err("the result does not keep its model"))
+    }
+
     #[getter]
     fn total_mass_input_units(&self) -> f64 {
         self.inner.total_mass_input_units

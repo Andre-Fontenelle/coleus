@@ -88,6 +88,9 @@ class RustSol103Result:
     @property
     def solver_used(self) -> str: ...
     @property
+    def wtmass(self) -> float:
+        """`PARAM,WTMASS`, the factor from input units to mass units."""
+    @property
     def total_mass_input_units(self) -> float: ...
     @property
     def gpwg_cg(self) -> NDArray[np.float64]: ...

@@ -288,6 +288,9 @@ export class SceneView {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(w, h);
     this.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
+    // The field of view is vertical: in a view narrower than high, step back to keep the width in view.
+    const back = Math.min(1, this.camera.aspect) / Math.min(1, w / h);
+    if (this.mesh) this.camera.position.sub(this.controls.target).multiplyScalar(back).add(this.controls.target);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
   }

@@ -253,6 +253,28 @@ def test_existing_mesh_format_is_unchanged(solved) -> None:
 
 # --- server ------------------------------------------------------------------------------------
 
+def test_mass_percent_does_not_depend_on_wtmass() -> None:
+    from nastran_viewer._server import _mass_percent
+
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    assert "WTMASS" not in deck
+    scaled = deck.replace("BEGIN BULK", "BEGIN BULK\nPARAM,WTMASS,.00259", 1)
+    plain, other = (_nastran_rs.run_bdf_str(d)[0].result for d in (deck, scaled))
+    assert (plain.wtmass, other.wtmass) == (1.0, 0.00259)
+    assert np.allclose(_mass_percent(plain), _mass_percent(other), atol=1e-5)
+    assert np.max(_mass_percent(plain)) > 1
+
+
+def test_mass_percent_without_inertia() -> None:
+    from types import SimpleNamespace
+
+    from nastran_viewer._server import _mass_percent
+
+    m0 = np.diag([2.0, 2.0, 2.0, 1e-17, 8.0, 8.0])
+    row = _mass_percent(SimpleNamespace(wtmass=0.5, gpwg_m0=m0, effective_mass=np.array([[1, 0.5, 0, 0, 1, 4.0]])))
+    assert row == [[100, 50, 0, None, 25, 100]]
+
+
 def get(url: str):
     with urllib.request.urlopen(url, timeout=30) as r:
         return r.status, r.headers, r.read()
@@ -271,6 +293,8 @@ def test_server_routes() -> None:
         assert [s["id"] for s in info] == [1, 2, 3] and [s["mesh"] for s in info] == [0, 0, 0]
         assert [len(s["frequencies"]) for s in info] == [4, 6, 10]
         assert sum(info[2]["rigid"]) == 6
+        # All ten modes of the free model carry its whole mass, in every direction.
+        assert np.allclose(np.sum(info[2]["mass_percent"], axis=0), 100, atol=1e-6)
         res = subcases[1].result
         assert get(base + "api/1/mesh")[2] == res.viewer_mesh_bytes()
         assert get(base + "api/1/mode/5")[2] == res.mode_bytes(5)

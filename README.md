@@ -239,6 +239,7 @@ Every `RustSubcaseResult` exposes:
 | **Mass & Participation** | `participation` | `ndarray[(n_modes, 6), float64]` | Modal participation factors (`T1, T2, T3, R1, R2, R3`) |
 | | `effective_mass` | `ndarray[(n_modes, 6), float64]` | Modal effective masses (`MEFFMASS`, `WTMASS`-scaled) |
 | | `total_mass_input_units` | `float` | GPWG total mass/weight in input units (`WTMASS` divided out) |
+| | `wtmass` | `float` | `PARAM,WTMASS`: multiply `total_mass_input_units` or `gpwg_m0` by it to compare with `effective_mass` |
 | | `gpwg_cg` | `ndarray[(3,), float64]` | Center of gravity in Basic coordinates |
 | | `gpwg_m0` | `ndarray[(6, 6), float64]` | 6x6 GPWG rigid-body mass matrix at reference point |
 | | `gpwg_principal_inertias` | `ndarray[(3,), float64]` | Principal mass moments of inertia |
@@ -493,6 +494,7 @@ viewer.close()
 `show` takes one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
 
 - **Mode**: pick it from the list, or step with the arrow buttons or Ctrl+Left / Ctrl+Right (Cmd on a Mac).
+- **Mode overview**: all modes in one table, with their frequency and effective mass as a percentage of the model's, per mode or as a running total. Rotations are about the `GRDPNT` reference point. Click a row to show that mode.
 - **Shape**: undeformed, deformed or animated; the amplitude is the peak displacement as a percentage of the model's bounding-box diagonal.
 - **Color**: by group, by displacement X/Y/Z (basic system) or magnitude, or by strain energy as a percentage of the mode's total. While animated, displacement and strain energy colors follow the motion on a scale fixed at its peak. "Find element" in the strain energy legend selects the element with the highest value and zooms in on it.
 - **Groups**: color, opacity and visibility per element type or per property ID. Click a group to hide or show it, drag across it to set its opacity, and click its color to change it.

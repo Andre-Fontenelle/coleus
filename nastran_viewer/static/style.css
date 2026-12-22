@@ -83,6 +83,25 @@ input { accent-color: var(--accent); }
 #groups .off input::-webkit-color-swatch { visibility: hidden; }
 #groups .off input::-moz-color-swatch { visibility: hidden; }
 
+#overview { flex: none; width: 420px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); padding: 10px 12px; }
+#overview header, #info header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+#overview p { margin: 0; color: var(--muted); }
+#overview .segmented { flex: none; }
+#overview .scroll { min-height: 0; overflow-y: auto; }
+#overview table { width: 100%; table-layout: fixed; border-collapse: separate; border-spacing: 0; font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+#overview th:first-child { width: 44px; }
+#overview th:nth-child(2) { width: 68px; }
+#overview th, #overview td { padding: 3px 5px; font-weight: 400; }
+#overview thead th, #overview tfoot td { position: sticky; background: var(--panel); color: var(--muted); }
+#overview thead th { top: 0; border-bottom: 1px solid var(--line); }
+#overview tfoot td { bottom: 0; border-top: 1px solid var(--line); }
+#overview tbody tr { cursor: pointer; }
+#overview tbody tr:hover { background-color: #252d37; }
+/* The bar behind a number is as long as its share of the cell. */
+#overview .mass { background: linear-gradient(#5aa9e652 0 0) left center / calc(1% * var(--share, 0)) 80% no-repeat; }
+#overview .small { color: #6b7682; }
+#overview tbody button { width: 100%; padding: 0; border: 0; background: none; color: inherit; font: inherit; text-align: right; }
+#overview tr[aria-current] td { background-color: #2c4a63; }
 #view { position: relative; flex: 1; min-width: 0; overflow: hidden; }
 #view > canvas { position: absolute; inset: 0; display: block; touch-action: none; }
 #labels { pointer-events: none; }
@@ -98,7 +117,8 @@ input { accent-color: var(--accent); }
 #legend .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 #legend .with-action { gap: 10px; }
 #legend p { margin: 3px 0 0; color: var(--muted); }
-#actions { position: absolute; top: 12px; left: 12px; display: flex; gap: 6px; }
+#actions { position: absolute; top: 12px; left: 12px; max-width: calc(100% - 150px); display: flex; flex-wrap: wrap; gap: 6px; }
+.action[aria-expanded="true"] { background: var(--accent); border-color: var(--accent); color: #0b1622; }
 .action { display: flex; align-items: center; gap: 6px; }
 .action svg { width: 16px; height: 16px; }
 /* Fixed, so that the buttons do not move while they show progress. */
@@ -110,7 +130,6 @@ input { accent-color: var(--accent); }
 @keyframes spin { to { transform: rotate(360deg); } }
 #error { top: 52px; left: 12px; right: 140px; border-color: #d6604d; }
 #info { top: 150px; right: 12px; width: 290px; max-height: calc(100% - 162px); overflow-y: auto; }
-#info header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
 #info strong { font-size: 14px; }
 #info h2 { margin: 10px 0 2px; }
 #info dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 12px; margin: 0; }

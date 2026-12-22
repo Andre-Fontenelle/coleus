@@ -107,6 +107,7 @@ function showModes() {
   state.mode = Math.min(state.mode, Math.max(0, frequencies.length - 1));
   $("title").textContent = current().title || "SOL 103 viewer";
   $("subcase-text").textContent = $("subcase").selectedOptions[0].textContent;
+  showOverview();
   showMode();
 }
 
@@ -118,12 +119,56 @@ function showMode() {
   $("mode-text").textContent = !count ? "none" : rigid[mode] ? "Rigid body" : `${short(frequencies[mode])} Hz`;
   $("previous-mode").disabled = mode === 0;
   $("next-mode").disabled = mode >= count - 1;
+  markMode();
 }
 
 function setMode(mode) {
   state.mode = mode;
   showMode();
   refresh();
+}
+
+// ---- mode overview ---------------------------------------------------------------------------
+
+/** One cell with a share of the model's mass in percent; null if the model has none in that direction. */
+function massCell(percent) {
+  if (percent === null) return el("td", { className: "small", textContent: "–", title: "The model has no mass in this direction" });
+  const small = percent < 0.05;
+  const cell = el("td", { className: small ? "mass small" : "mass", textContent: small ? "0" : percent.toFixed(1) });
+  cell.style.setProperty("--share", Math.min(100, percent));
+  return cell;
+}
+
+/** Fills the table with the modes of the current subcase. */
+function showOverview() {
+  if ($("overview").hidden) return;
+  const { frequencies, rigid, mass_percent: mass } = current();
+  const sums = [0, 1, 2, 3, 4, 5].map((k) => {
+    let sum = 0;
+    return mass.map((row) => (row[k] === null ? null : (sum += row[k])));
+  });
+  const running = checked("mass") === "total";
+  $("overview-modes").replaceChildren(...frequencies.map((f, i) => el("tr", { onclick: () => setMode(i) },
+    el("td", {}, el("button", { type: "button", textContent: i + 1, ariaLabel: `Show mode ${i + 1}` })),
+    el("td", { textContent: rigid[i] ? "Rigid" : short(f) }),
+    ...sums.map((s, k) => massCell(running ? s[i] : mass[i][k])))));
+  $("overview-sum").replaceChildren(el("td", { colSpan: 2, textContent: "All modes" }),
+    ...sums.map((s) => el("td", { textContent: (s.at(-1) ?? null) === null ? "–" : s.at(-1).toFixed(1) })));
+}
+
+/** Highlights the current mode in the table, and scrolls to it. */
+function markMode() {
+  if ($("overview").hidden) return;
+  const { rows } = $("overview-modes");
+  for (const row of rows) row.removeAttribute("aria-current");
+  rows[state.mode]?.setAttribute("aria-current", "true");
+  rows[state.mode]?.scrollIntoView({ block: "nearest" });
+}
+
+function toggleOverview(open) {
+  $("overview").hidden = !open;
+  $("show-overview").setAttribute("aria-expanded", open);
+  if (state.info) { showOverview(); markMode(); }
 }
 
 // ---- groups -------------------------------------------------------------------------------
@@ -755,6 +800,8 @@ function captureCycle() {
 
 $("subcase").onchange = (e) => { state.subcase = Number(e.target.value); showModes(); refresh(); };
 $("mode").onchange = (e) => setMode(Number(e.target.value));
+$("show-overview").onclick = () => toggleOverview($("overview").hidden);
+$("close-overview").onclick = () => { toggleOverview(false); $("show-overview").focus(); };
 $("previous-mode").onclick = () => setMode(state.mode - 1);
 $("next-mode").onclick = () => setMode(state.mode + 1);
 {
@@ -788,7 +835,7 @@ $("grid-labels").onchange = $("element-labels").onchange = relabel;
 $("toggle-all").onclick = () => { if (state.mesh) toggleAll(); };
 $("copy-image").onclick = () => { if (state.mesh) copyImage(); };
 $("save-gif").onclick = () => { if (state.shape) saveGif(); };
-for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups]]) {
+for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups], ["mass", () => { showOverview(); markMode(); }]]) {
   for (const input of document.querySelectorAll(`input[name="${name}"]`)) input.onchange = handler;
 }
 view.controls.addEventListener("change", relabel);

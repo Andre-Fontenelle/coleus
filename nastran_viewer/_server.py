@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any, NamedTuple
 from urllib.parse import parse_qs, urlsplit
 
+import numpy as np
+
 STATIC = Path(__file__).parent / "static"
 # The wheel carries its own copy; a source checkout uses the one in the repository.
 VENDOR = next(
@@ -44,6 +46,17 @@ class ViewerServer(ThreadingHTTPServer):
         self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
 
 
+def _mass_percent(r: Any) -> list[list[float | None]]:
+    """Effective mass of each mode in T1..R3, in percent of the model's; None where the model has none."""
+    m0 = np.asarray(r.gpwg_m0)
+    total = r.wtmass * np.diag(m0)
+    # A line of masses has no inertia about itself, apart from round-off.
+    scale = np.repeat([total[:3].max(), total[3:].max()], 3)
+    has_mass = total > 1e-9 * scale
+    percent = 100 * np.asarray(r.effective_mass) / np.where(has_mass, total, 1)
+    return [[float(v) if ok else None for v, ok in zip(row, has_mass)] for row in percent]
+
+
 def _info(subcases: list[Subcase]) -> dict[str, Any]:
     """Subcases, their modes, and which of them share a mesh (`mesh` is a subcase index)."""
     first: dict[int, int] = {}
@@ -58,6 +71,7 @@ def _info(subcases: list[Subcase]) -> dict[str, Any]:
                 "mesh": first.setdefault(r.viewer_info()["model_key"], i),
                 "frequencies": r.frequencies_hz.tolist(),
                 "rigid": r.is_rigid_body.tolist(),
+                "mass_percent": _mass_percent(r),
             }
         )
     return {"subcases": out}

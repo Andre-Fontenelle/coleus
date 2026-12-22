@@ -492,6 +492,7 @@ viewer.close()
 
 `show` takes one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
 
+- **Mode**: pick it from the list, or step with the arrow buttons or Ctrl+Left / Ctrl+Right (Cmd on a Mac).
 - **Shape**: undeformed, deformed or animated; the amplitude is the peak displacement as a percentage of the model's bounding-box diagonal.
 - **Color**: by group, by displacement X/Y/Z (basic system) or magnitude, or by strain energy as a percentage of the mode's total. While animated, displacement and strain energy colors follow the motion on a scale fixed at its peak.
 - **Groups**: color, opacity and visibility per element type or per property ID. Click a group to hide or show it, drag across it to set its opacity, and click its color to change it.

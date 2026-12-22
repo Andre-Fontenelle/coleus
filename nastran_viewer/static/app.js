@@ -104,8 +104,25 @@ function showModes() {
   $("mode").replaceChildren(...frequencies.map((f, i) =>
     el("option", { value: i, textContent: `${i + 1}: ${short(f)} Hz${rigid[i] ? " (rigid body)" : ""}` })));
   state.mode = Math.min(state.mode, Math.max(0, frequencies.length - 1));
-  $("mode").value = state.mode;
   $("title").textContent = current().title || "SOL 103 viewer";
+  $("subcase-text").textContent = $("subcase").selectedOptions[0].textContent;
+  showMode();
+}
+
+function showMode() {
+  const { frequencies, rigid } = current();
+  const { mode } = state, count = frequencies.length;
+  $("mode").value = mode;
+  $("mode-count").textContent = count ? `Mode ${mode + 1} of ${count}` : "Mode";
+  $("mode-text").textContent = !count ? "none" : rigid[mode] ? "Rigid body" : `${short(frequencies[mode])} Hz`;
+  $("previous-mode").disabled = mode === 0;
+  $("next-mode").disabled = mode >= count - 1;
+}
+
+function setMode(mode) {
+  state.mode = mode;
+  showMode();
+  refresh();
 }
 
 // ---- groups -------------------------------------------------------------------------------
@@ -665,7 +682,24 @@ function captureCycle() {
 // ---- events --------------------------------------------------------------------------------
 
 $("subcase").onchange = (e) => { state.subcase = Number(e.target.value); showModes(); refresh(); };
-$("mode").onchange = (e) => { state.mode = Number(e.target.value); refresh(); };
+$("mode").onchange = (e) => setMode(Number(e.target.value));
+$("previous-mode").onclick = () => setMode(state.mode - 1);
+$("next-mode").onclick = () => setMode(state.mode + 1);
+{
+  // On a Mac, Ctrl with an arrow switches desktops.
+  const mac = /^(Mac|iP)/.test(navigator.platform);
+  const keys = { ArrowLeft: $("previous-mode"), ArrowRight: $("next-mode") };
+  $("previous-mode").title += mac ? " (⌘←)" : " (Ctrl+←)";
+  $("next-mode").title += mac ? " (⌘→)" : " (Ctrl+→)";
+  // Before anything else sees the key: sliders use the arrows, and browsers go back or forward.
+  window.addEventListener("keydown", (e) => {
+    const [wanted, other] = mac ? [e.metaKey, e.ctrlKey] : [e.ctrlKey, e.metaKey];
+    if (!keys[e.key] || !wanted || other || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    e.stopPropagation();
+    keys[e.key].click(); // does nothing at the first or last mode, where the button is disabled
+  }, true);
+}
 $("color").onchange = () => {
   if ($("color").value === "energy" && !state.energy && state.shape) refresh();
   else applyColor();
@@ -705,6 +739,7 @@ await load("Loading…", async () => {
   state.info = await getJson("/api/info");
   $("subcase").replaceChildren(...state.info.subcases.map((s, i) =>
     el("option", { value: i, textContent: s.label ? `${s.id}: ${s.label}` : s.id })));
+  $("subcase-row").hidden = state.info.subcases.length < 2;
   showModes();
 });
 if (state.info) refresh();

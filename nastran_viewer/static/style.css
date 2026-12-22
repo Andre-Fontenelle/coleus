@@ -10,10 +10,21 @@ h1 { font-size: 15px; margin: 0 0 12px; overflow-wrap: anywhere; }
 h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; }
 section { padding-bottom: 14px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
 section:last-child { border: 0; margin: 0; }
-.field { display: block; margin-top: 6px; color: var(--muted); }
-.field select, #color { display: block; width: 100%; margin: 0; }
-.field select { margin-top: 3px; }
 select, button { font: inherit; color: var(--text); background: #252d37; border: 1px solid var(--line); border-radius: 5px; padding: 4px 8px; }
+select { display: block; width: 100%; height: 26px; margin: 0; padding: 0 24px 0 8px; appearance: none; cursor: pointer; background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='10' fill='none' stroke='%239aa5b1' stroke-width='1.5'%3E%3Cpath d='M1.5 3.5 5 7l3.5-3.5'/%3E%3C/svg%3E") right 8px center no-repeat #252d37; }
+select:hover { border-color: #465260; }
+option { color: var(--text); background: #252d37; }
+/* A menu with its name on the left and a text of our own, not that of the option, on the right. */
+.menu-row { position: relative; display: flex; flex: 1; min-width: 0; justify-content: space-between; align-items: center; gap: 10px; height: 26px; padding: 0 24px 0 8px; }
+.menu-row select { position: absolute; inset: 0; color: transparent; }
+.menu-row span, .menu-row output { position: relative; pointer-events: none; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.menu-row span { color: #a9b3be; }
+.menu-row output { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#subcase-row { margin-bottom: 6px; }
+.stepper { display: flex; gap: 4px; }
+.stepper button { flex: none; width: 26px; padding: 0; }
+.stepper svg { display: block; width: 10px; height: 10px; margin: auto; fill: none; stroke: currentColor; stroke-width: 1.5; }
+.stepper button:disabled { opacity: .4; cursor: default; border-color: var(--line); }
 button { cursor: pointer; }
 button:hover { border-color: var(--accent); }
 input { accent-color: var(--accent); }

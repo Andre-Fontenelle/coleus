@@ -15,8 +15,12 @@
   <aside id="controls">
     <h1 id="title">SOL 103 viewer</h1>
     <section>
-      <label class="field">Subcase <select id="subcase"></select></label>
-      <label class="field">Mode <select id="mode"></select></label>
+      <label class="menu-row" id="subcase-row" hidden><select id="subcase"></select><span>Subcase</span><output id="subcase-text"></output></label>
+      <div class="stepper">
+        <button type="button" id="previous-mode" title="Previous mode" aria-label="Previous mode" disabled><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M6.5 1.5 3 5l3.5 3.5"/></svg></button>
+        <label class="menu-row"><select id="mode" aria-label="Mode"></select><span id="mode-count">Mode</span><output id="mode-text"></output></label>
+        <button type="button" id="next-mode" title="Next mode" aria-label="Next mode" disabled><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 1.5 7 5 3.5 8.5"/></svg></button>
+      </div>
     </section>
     <section>
       <h2>Shape</h2>

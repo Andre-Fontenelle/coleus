@@ -28,7 +28,7 @@ use crate::faer_spd::{FaerSpdCholesky, FaerSymbolic};
 use crate::lanczos::{
     DetRng, Stage2Diagnosis, analyze_mass_structure, apply_mass, build_equilibration_vec,
     deflate_and_orthonormalize, dgks_m_orthogonalize, eval_mechanism_ratios, format_dominant_dofs, hstack,
-    stage2_lobpcg_diagnose, sym_row_max,
+    mean_diag_ratio, stage2_lobpcg_diagnose, sym_row_max,
 };
 use crate::multifrontal_ldlt::{MultifrontalLdlt, MultifrontalSymbolic};
 use crate::ordering::OrderingKind;
@@ -995,13 +995,14 @@ pub fn sparse_step8_multi_shift_lanczos(
         lam_diag_min = if tr_k > 0.0 { tr_k / tr_m } else { 1.0 };
         lam_diag_max = lam_diag_min;
     }
+    let lam_mean = mean_diag_ratio(k_diag.iter().copied().zip(m_diag.iter().copied())).unwrap_or(lam_diag_max);
     let ne_est = mass_info.rank_bound.max(1);
     let mesh_factor = ((ne_est as f64) / 6.0).max(1.0).powi(2);
     let sigma_base_neg = -(1e-4 * lam_diag_min / mesh_factor)
         // Round-off of `K` relative to `M`. Not multiplied by the model size: on fine beam
         // meshes that put the shift far below the first elastic mode, where Lanczos cannot
         // tell the lowest modes apart. If this is too small, the x10 ladder below fixes it.
-        .max(1e-15 * lam_diag_max)
+        .max(1e-15 * lam_mean)
         .max(1e-300 * lam_diag_min.max(1.0));
 
     let ordering = symbolic.stats.ordering;

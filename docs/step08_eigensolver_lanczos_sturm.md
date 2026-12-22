@@ -80,6 +80,7 @@ if has_massless:
 - **Why (Round 3 H2 & Round 5 H1):**
   - Using `tr(K)/tr(M)` overestimates $\lambda_1$ by $10^5\times$ on lumped-mass beams, ruining ARPACK spectral separation. Instead, per-DOF diagonal Rayleigh quotients $\tilde{K}_{ii} / \tilde{M}_{ii}$ have exact units of $(\text{rad/s})^2$ regardless of units or DOF type!
   - Conversely, on models with extreme inertias (`I = 1e-12` or `I = 6000`), $|\sigma|$ can drop *inside* the floating-point round-off noise band of zero rigid-body eigenvalues ($\pm O(\epsilon_{\text{mach}} \hat{\lambda}_{\max} n_e)$), making $K_\sigma$ indefinite (`sturm_low > 0`)!
+  - The base shift therefore has a floor at the round-off level: `1e-15 * n_e * lam`. It must not use the largest $\tilde{K}_{ii} / \tilde{M}_{ii}$ as it is, because a mass left over from rounding (`1e-27`) makes that huge, and the shift then hides the lowest modes. With `mean = sum(K_ii) / sum(M_ii)` over the DOFs with mass, Rust uses `lam = mean` (the multi-shift solver also leaves out `n_e`). Python uses the largest ratio, capped at `1000 * mean`, because ARPACK needs the larger shift on fine free beams.
   - **Adaptive SPD verification:** After computing the base shift $\sigma$, check `sturm_low = sturm_count_ldl(K_eff, M_eff, sigma)`. If `sturm_low > 0`, grow $|\sigma|$ by `10×` until `sturm_low == 0` (leaving truly indefinite $E < 0$ models intact):
 
 ```python

@@ -1161,11 +1161,15 @@ def step8_read_eigensolver(
         diag_lams = k_eff_diag[pos_km] / m_eff_diag[pos_km]
         lam_diag_min = float(np.min(diag_lams))
         lam_diag_max = float(np.max(diag_lams))
+        lam_mean = float(np.sum(k_eff_diag[pos_km]) / np.sum(m_eff_diag[pos_km]))
     else:
         lam_diag_min = tr_k / tr_m if tr_k > 0.0 else 1.0
-        lam_diag_max = lam_diag_min
+        lam_diag_max = lam_mean = lam_diag_min
     mesh_factor = max(ne / 6.0, 1.0) ** 2
-    sigma = -max(1e-4 * lam_diag_min / mesh_factor, 1e-15 * lam_diag_max * max(ne, 1), 1e-300 * max(lam_diag_min, 1.0))
+    # Round-off floor. The cap matters only when a mass left over from rounding makes lam_diag_max
+    # huge (it is about 30 * lam_mean on a fine beam): the shift would then hide the lowest modes.
+    lam_floor = 1e-15 * min(lam_diag_max, 1e3 * lam_mean) * max(ne, 1)
+    sigma = -max(1e-4 * lam_diag_min / mesh_factor, lam_floor, 1e-300 * max(lam_diag_min, 1.0))
 
     # Verify K_eff - sigma M_eff is SPD; if sigma sat inside rigid-body roundoff noise (e.g. tiny or huge
     # end inertias), grow |sigma| by 10x until sturm_low == 0 (distinguishing RB noise from true E < 0).
@@ -1220,6 +1224,17 @@ def step8_read_eigensolver(
             Q_D = u_d[:, s_d > 1e-12 * s_d_max]
 
     def _solve_dense() -> Tuple[np.ndarray, np.ndarray, str]:
+        if sturm_low == 0 and lam_diag_max > 1e12 * lam_mean:
+            # A mass left over from rounding: eigh(K, M) divides by it and loses the low modes.
+            # Solving for 1 / (lambda - sigma) puts them at the top of the spectrum instead.
+            K_shift = symmetrize(K_eff - sigma * M_eff)
+            scale = 1.0 / np.sqrt(np.diag(K_shift))
+            outer = np.outer(scale, scale)
+            thetas, vecs_eq = la.eigh(M_eff * outer, K_shift * outer)
+            keep = np.where(thetas != 0.0)[0]
+            vals = sigma + 1.0 / thetas[keep]
+            vecs = _expand_eff_vecs(scale[:, np.newaxis] * vecs_eq[:, keep])
+            return vals, vecs, "scipy.linalg.eigh (Shift-Invert Pencil)"
         if m_eff_is_pd:
             vals, vecs_eff = la.eigh(K_eff, M_eff)
             label = (

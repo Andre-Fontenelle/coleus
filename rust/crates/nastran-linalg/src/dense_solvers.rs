@@ -281,10 +281,12 @@ pub fn dense_generalized_eigh_shift_invert(
     }
     // Refine M-orthogonality to full machine precision (< 1e-15) across huge spectral
     // ratios (e.g. RB theta ~ 1e4 vs axial theta ~ 1e-8) by one pass of M-Gram-Schmidt
-    // sorted from largest |theta| (lowest eigenvalue) upward.
+    // from the largest |theta| (lowest mode) down. Not by eigenvalue: a DOF with a mass left over
+    // from rounding has theta = 0 to machine precision, and when that comes out negative the
+    // eigenvalue is hugely negative. Taken first, it would spoil every real mode.
     let m_sym = symmetrize_dense(m);
     let mut order_desc: Vec<usize> = (0..evals.len()).collect();
-    order_desc.sort_by(|&a, &b| evals[a].total_cmp(&evals[b]));
+    order_desc.sort_by(|&a, &b| (evals[a] - sigma).abs().total_cmp(&(evals[b] - sigma).abs()));
     let mut sorted_evals = Vec::with_capacity(evals.len());
     let mut q_m = Mat::<f64>::zeros(n, evals.len());
     let mut mq_m = Mat::<f64>::zeros(n, evals.len());
@@ -955,9 +957,10 @@ pub fn dense_step8_solve(
         lam_diag_min = if tr_k > 0.0 { tr_k / tr_m } else { 1.0 };
         lam_diag_max = lam_diag_min;
     }
+    let lam_mean = crate::lanczos::mean_diag_ratio((0..ne).map(|i| (k_eff[(i, i)], m_eff[(i, i)]))).unwrap_or(lam_diag_max);
     let mesh_factor = ((ne as f64) / 6.0).max(1.0).powi(2);
     let mut sigma = -(1e-4 * lam_diag_min / mesh_factor)
-        .max(1e-15 * lam_diag_max * (ne.max(1) as f64))
+        .max(1e-15 * lam_mean * (ne.max(1) as f64))
         .max(1e-300 * lam_diag_min.max(1.0));
 
     let mut sturm_low = dense_sturm_count_lblt(k_eff.as_ref(), m_eff.as_ref(), sigma);

@@ -167,6 +167,19 @@ pub(crate) fn sym_row_max(a: &SymCsc<u32>) -> Vec<f64> {
     rmax
 }
 
+/// Size of the round-off of `K` in the eigenvalue of a rigid-body mode, over machine epsilon:
+/// total stiffness over total mass, summed over the DOFs that carry mass.
+///
+/// The starting shift must stay above this level. It is not the largest `K_ii / M_ii`: a mass
+/// left over from rounding (say 1e-27) makes that ratio huge, and a shift that far below the
+/// spectrum hides the lowest modes. Here such a mass has no weight.
+pub(crate) fn mean_diag_ratio(diag: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
+    let (k, m) = diag
+        .filter(|&(k, m)| k > 0.0 && m > 0.0)
+        .fold((0.0, 0.0), |(sk, sm), (k, m)| (sk + k, sm + m));
+    (m > 0.0).then(|| k / m)
+}
+
 /// Build diagonal congruence equilibration vector `s_i = 1 / sqrt(d_i)` using exact fallback
 /// `|K_ii| + |sigma| |M_ii| -> row_max(K_sigma) -> 1.0`.
 pub(crate) fn build_equilibration_vec(
@@ -861,10 +874,11 @@ pub fn sparse_step8_lanczos(
         lam_diag_min = if tr_k > 0.0 { tr_k / tr_m } else { 1.0 };
         lam_diag_max = lam_diag_min;
     }
+    let lam_mean = mean_diag_ratio(k_diag.iter().copied().zip(m_diag.iter().copied())).unwrap_or(lam_diag_max);
     let ne_est = mass_info.rank_bound.max(1);
     let mesh_factor = ((ne_est as f64) / 6.0).max(1.0).powi(2);
     let mut sigma = -(1e-4 * lam_diag_min / mesh_factor)
-        .max(1e-15 * lam_diag_max * (ne_est as f64))
+        .max(1e-15 * lam_mean * (ne_est as f64))
         .max(1e-300 * lam_diag_min.max(1.0));
 
     // 2. Stage 1 (Base-shift SPD Cholesky) + Stage 2 (9137 LOBPCG) + Indefinite-K ladder

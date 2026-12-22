@@ -826,3 +826,52 @@ fn audit2_c19_f06_reports_missing_tables_spoints_and_small_masses() {
     let line = f06.lines().find(|l| l.contains("Principal Inertias")).unwrap();
     assert!(!line.contains("0.000004"), "inertia printed with one digit: {line}");
 }
+
+/// MSC COMPARISON FINDING 1 (Critical): a mass left over from rounding stopped valid models.
+///
+/// - Source: `docs/msc_sol103_comparison.md`, finding 1 (two MSC rod decks). Not an audit finding.
+/// - Location: starting shift in `nastran-linalg/src/{multi_shift,lanczos,dense_solvers}.rs`;
+///   clean-up order in `dense_generalized_eigh_shift_invert`.
+/// - Defect: (a) the shift had a floor of 1e-15 times the largest `K_ii / M_ii`, so a rotational
+///   mass of 1e-27 put it 1e14 below the spectrum; (b) the dense solver orthogonalized the modes
+///   in an order that could start with the meaningless mode of that mass.
+/// - Consequence: (a) "No eigenvalues found" on large models; (b) wrong frequencies marked
+///   `VERIFIED` on small ones, for example 12.4 Hz instead of 8.6 Hz.
+/// - Expected: the frequencies of the same plate without the extra mass, which is far too small
+///   to matter, in both solvers. The first one also agrees with cantilever plate theory,
+///   `f = 3.47 / (2 pi a^2) sqrt(D / rho t)` (Leissa, nu = 0.3), within the mesh error.
+#[test]
+fn msc_c1_rounding_level_mass_does_not_hide_the_modes() {
+    let n = 8;
+    let plate = |clamped: bool, inertia: &str| {
+        let ps = move |i: usize, _: usize| if clamped && i == 0 { "123456" } else { "" };
+        let mesh = shell_mesh("CQUAD4", n, n, 1.0, 1.0, "", ps);
+        let extra = if inertia.is_empty() {
+            String::new()
+        } else {
+            format!("CONM2,9001,{},,0.\n,{inertia},,{inertia},,,{inertia}\n", (n / 2) * (n + 1) + n / 2 + 1)
+        };
+        deck("METHOD = 1\n", &format!("EIGRL,1,,,9\nMAT1,1,2.1+11,,.3,7850.\nPSHELL,1,1,.01,1,,1\n{mesh}{extra}"))
+    };
+    let theory = 3.47 / (2.0 * PI) * (2.1e11f64 * 0.01f64.powi(3) / 12.0 / 0.91 / 78.5).sqrt();
+    for solver in [SPARSE, DENSE] {
+        for clamped in [true, false] {
+            let want = solve(&plate(clamped, ""), solver).frequencies_hz;
+            if clamped {
+                assert_close(want[0], theory, 0.02, "plate without the mass");
+            }
+            for inertia in ["1.-20", "1.64-27", "1.-32"] {
+                let what = format!("threshold {solver}, clamped {clamped}, inertia {inertia}");
+                let got = match try_solve(&plate(clamped, inertia), solver) {
+                    Ok(r) => r[0].result.frequencies_hz.clone(),
+                    Err(e) => panic!("{what}: {e}"),
+                };
+                assert_eq!(got.len(), 9, "{what}");
+                for (m, (g, w)) in got.iter().zip(&want).enumerate() {
+                    // Rigid-body modes are zero within round-off.
+                    assert!((g - w).abs() < 1e-6 * w + 1e-2 * f64::from(u8::from(!clamped && m < 6)), "{what}, mode {}: {g}, expected {w}", m + 1);
+                }
+            }
+        }
+    }
+}

@@ -353,8 +353,16 @@ fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, Nastran
                     format!("SUBCASE {} references undefined METHOD (EIGRL) set {mid}.", sc.id),
                 )
             })?
-        } else if eigrl_sets.len() == 1 {
-            *eigrl_sets.values().next().unwrap()
+        } else if let (1, Some((sid, only))) = (eigrl_sets.len(), eigrl_sets.iter().next()) {
+            warnings.push(format!("SUBCASE {}: no METHOD command; using the only EIGRL card, SID {sid}.", sc.id));
+            *only
+        } else if !eigrl_sets.is_empty() {
+            let mut sids: Vec<u32> = eigrl_sets.keys().copied().collect();
+            sids.sort_unstable();
+            return Err(NastranError::fatal_2101(
+                "IFP",
+                format!("SUBCASE {} has no METHOD command to select one of the EIGRL sets {sids:?}.", sc.id),
+            ));
         } else {
             EigrlCard::default()
         };

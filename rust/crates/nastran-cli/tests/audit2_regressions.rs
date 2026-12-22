@@ -154,3 +154,21 @@ fn audit2_c03_case_control_commands_are_not_dropped() {
     let r = solve(&deck(quiet, &bulk), DEFAULT);
     assert!(r.warnings.is_empty(), "{:?}", r.warnings);
 }
+
+/// AUDIT 2 FINDING C-14b (Low): with several EIGRL cards and no METHOD, all were ignored.
+///
+/// - Location: `nastran-bdf/src/lib.rs:348-359`.
+/// - Defect: a built-in "all modes" request replaced the cards without a message.
+/// - Consequence: neither the range nor the number of modes was the one in the deck.
+/// - Expected: the run stops and names METHOD, because EIGRL sets "must be selected with the
+///   Case Control command METHOD" (Autodesk Nastran Reference, EIGRL, remark 1). With one
+///   card there is only one candidate, so it is used, with a warning (C-14a).
+#[test]
+fn audit2_c14_missing_method_is_reported() {
+    let e = refusal(&deck("TITLE = X\n", &format!("EIGRL,1,,,1\nEIGRL,2,1.,,2\n{SPRINGS}")), "two EIGRL, no METHOD");
+    assert!(e.contains("METHOD"), "{e}");
+    let r = solve(&deck("TITLE = X\n", &format!("EIGRL,2,1.,,2\n{SPRINGS}")), DEFAULT);
+    assert_eq!(r.n_modes, 2);
+    assert_close(r.frequencies_hz[0], spring_hz(1000.0), 1e-6, "mode 1");
+    assert!(r.warnings.iter().any(|w| w.contains("METHOD")), "no warning: {:?}", r.warnings);
+}

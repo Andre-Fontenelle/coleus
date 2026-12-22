@@ -336,11 +336,20 @@ function card(title, rows, heading = withHash(title)) {
   return [el("h2", { textContent: heading }), list(rows.map(format))];
 }
 
-/** Names the material of each ply like the heading of its card: "MID 3, …" as "MAT8 #3, …". */
-function namePlies(rows, materials) {
-  const titles = new Map(materials.map(({ title }) => [title.split(" ")[1], withHash(title)]));
-  return rows.map(([name, v]) => [name, name.startsWith("Ply ")
-    ? v.replace(/^MID (\d+)/, (text, mid) => titles.get(mid) ?? text) : v]);
+/** The rows of a property card, with the plies of a laminate as a table so that they line up. */
+function propertyCard({ title, values }, materials) {
+  const names = new Map(materials.map((m) => [m.title.split(" ")[1], withHash(m.title)]));
+  const rows = [], plies = [];
+  for (const [name, v] of values) {
+    const ply = name.startsWith("Ply ") && /^MID (\d+), T (.+), (.+°)$/.exec(v);
+    if (ply) plies.push([name.slice(4), names.get(ply[1]) ?? `MID ${ply[1]}`, num(Number(ply[2])), ply[3]]);
+    else rows.push([name, v]);
+  }
+  if (!plies.length) return card(title, rows);
+  const line = (tag, cells) => el("tr", {}, ...cells.map((textContent) => el(tag, { textContent })));
+  return [...card(title, rows), el("table", {},
+    el("thead", {}, line("th", ["Ply", "Material", "T", "Angle"])),
+    el("tbody", {}, ...plies.map((cells) => line("td", cells))))];
 }
 
 function showInfo() {
@@ -369,7 +378,7 @@ function showInfo() {
   const grids = Array.from(m.conn_ids.subarray(m.conn_offset[e], m.conn_offset[e + 1])).join(", ");
   const cards = d ? [
     ...(d.values.length ? card(d.type, d.values, "Element") : []),
-    ...(d.property ? card(d.property.title, namePlies(d.property.values, d.materials)) : []),
+    ...(d.property ? propertyCard(d.property, d.materials) : []),
     ...d.materials.flatMap((c) => card(c.title, c.values)),
   ] : [];
   box.replaceChildren(

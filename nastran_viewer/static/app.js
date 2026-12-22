@@ -410,17 +410,14 @@ function locateElement(e, visible) {
 function chooseLabels(count, locate, keep) {
   const { clientWidth: w, clientHeight: h } = $("view");
   const cells = new Map();
-  let candidates = 0;
   for (let i = 0; i < count; i++) {
     if (!locate(i)) continue;
-    candidates++;
     if (keep.has(i)) point.z -= 2;
     const cell = Math.floor(((point.x + 1) / 2) * w / LABEL_CELL[0]) + 1000 * Math.floor(((1 - point.y) / 2) * h / LABEL_CELL[1]);
     const old = cells.get(cell);
     if (!old || point.z < old.z) cells.set(cell, { i, z: point.z });
   }
-  const chosen = [...cells.values()].sort((a, b) => a.z - b.z).slice(0, MAX_LABELS).map((c) => c.i);
-  return { chosen, candidates };
+  return [...cells.values()].sort((a, b) => a.z - b.z).slice(0, MAX_LABELS).map((c) => c.i);
 }
 
 function drawLabels(now, animated) {
@@ -434,14 +431,9 @@ function drawLabels(now, animated) {
     const keep = (items) => new Set(moving ? items : []);
     labelsStale = false;
     labels.time = now;
-    const none = { chosen: [], candidates: 0 };
     const visible = show.grids || show.elements ? view.visibility({ grid: show.grids, element: show.elements }) : null;
-    const g = show.grids ? chooseLabels(m.nGrids, (i) => view.gridShown(i) && inWindow(view.gridPosition(i, point)) && visible.grid(i, point), keep(labels.grids)) : none;
-    const e = show.elements ? chooseLabels(m.nElems, (i) => view.elementShown(i) && locateElement(i, visible.element), keep(labels.elements)) : none;
-    [labels.grids, labels.elements] = [g.chosen, e.chosen];
-    const hidden = g.candidates + e.candidates - g.chosen.length - e.chosen.length;
-    $("label-note").hidden = hidden === 0;
-    $("label-note").textContent = `${hidden} labels hidden for lack of space. Zoom in to see more.`;
+    labels.grids = show.grids ? chooseLabels(m.nGrids, (i) => view.gridShown(i) && inWindow(view.gridPosition(i, point)) && visible.grid(i, point), keep(labels.grids)) : [];
+    labels.elements = show.elements ? chooseLabels(m.nElems, (i) => view.elementShown(i) && locateElement(i, visible.element), keep(labels.elements)) : [];
   }
   const { width, height } = ctx.canvas;
   const ratio = window.devicePixelRatio;

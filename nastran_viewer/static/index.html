@@ -48,11 +48,16 @@
     </section>
     <section>
       <h2>Show</h2>
-      <label class="check"><input type="checkbox" id="edges" checked> Element edges</label>
-      <label class="check"><input type="checkbox" id="grids"> Grid points</label>
-      <label class="check"><input type="checkbox" id="grid-labels"> Grid IDs</label>
-      <label class="check"><input type="checkbox" id="element-labels"> Element IDs</label>
-      <p id="label-note" class="note" hidden></p>
+      <div class="toggles">
+        <label title="Show element edges"><input type="checkbox" id="edges" checked><span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h14v14H3zM10 3v14M3 10h14"/></svg>Edges</span></label>
+        <label title="Show grid points"><input type="checkbox" id="grids"><span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 4h12v12H4z" opacity=".35"/><g class="solid"><circle cx="4" cy="4" r="2.2"/><circle cx="16" cy="4" r="2.2"/><circle cx="4" cy="16" r="2.2"/><circle cx="16" cy="16" r="2.2"/></g></svg>Grids</span></label>
+        <label title="Show grid ID labels"><input type="checkbox" id="grid-labels"><span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><circle class="solid" cx="4" cy="16" r="2.5"/><text x="12" y="11">12</text></svg>Grid IDs</span></label>
+        <label title="Show element ID labels"><input type="checkbox" id="element-labels"><span>
+          <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 3h16v14H2z"/><text x="10" y="13.6">12</text></svg>Elem IDs</span></label>
+      </div>
     </section>
     <section>
       <h2 class="with-action">Groups <button type="button" id="toggle-all">Hide all</button></h2>

@@ -1,0 +1,19 @@
+[package]
+name = "material-sweep"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Prototype: SOL 103 sweep over E and G of one MAT1 with a reduced basis."
+
+[features]
+default = ["metis"]
+metis = ["nastran-sol103/metis"]
+
+[dependencies]
+nastran-core.workspace = true
+nastran-bdf.workspace = true
+nastran-sol103.workspace = true
+faer.workspace = true
+rayon.workspace = true

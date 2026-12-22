@@ -129,7 +129,8 @@ Remaining hotspots recorded as follow-ups:
    "mass" on R1–R3, which defeats exact massless-DOF detection. The dense path returned 0 Hz
    modes (Sturm MISMATCH). The sparse path returned 0 modes as `VERIFIED`, hung (144-DOF
    cylinder), or failed in Step 8. Fix: lumped mass is transformed without the offset link, as
-   the plan already specified ("translational only and ignores the offset"). Regression tests:
+   the plan specified at the time ("translational only and ignores the offset"; since audit 2,
+   finding C-10, lumped mass does follow `ZOFFS`/`Z0`, with round-off filtered). Regression tests:
    `lumped_mass_rotational_rows_exactly_zero_out_of_xy_plane` and
    `nastran-cli/tests/phase5_regressions.rs` (frequencies invariant under rotation, dense + sparse).
 2. **Short ND results certified `VERIFIED`** (`nastran-linalg/src/multi_shift.rs`, Phase 2/4).

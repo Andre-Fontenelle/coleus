@@ -307,3 +307,66 @@ fn audit2_c11_bending_stress_uses_mid2() {
     let sx = (2.0e11 * (ex + nu * ey) + e2 * (kx + nu * ky) * t / 2.0) / (1.0 - nu * nu);
     assert_close(r.element_stresses[&1][3], sx, 1e-6, "offset plate, sigma_x at Z2");
 }
+
+/// AUDIT 2 FINDING C-10 (Medium): shell offsets were ignored in the default lumped mass.
+///
+/// - Location: `nastran-elements/src/shell.rs:425-438` (`shell_transform_lumped`).
+/// - Defect: ZOFFS and PCOMP Z0 moved the stiffness off the grid plane but left the mass on it.
+/// - Consequence: CG wrong by the full offset; frequencies up to 28 % low at large offsets.
+/// - Expected: offsetting every element of a free plate by the same amount only renames the
+///   reference plane, so elastic frequencies stay the same and the CG moves by the offset.
+///   The tolerance covers the small drilling penalty, which is evaluated on the grid plane.
+#[test]
+fn audit2_c10_lumped_shell_mass_includes_the_offset() {
+    let run = |prop: &str, zoffs: &str, path: usize| {
+        let mesh = shell_mesh("CQUAD4", 6, 6, 1.0, 1.0, zoffs, |_, _| "");
+        let r = solve(&deck("METHOD = 1\n", &format!("EIGRL,1,,,12\nMAT1,1,2.+11,,.3,7800.\n{prop}{mesh}")), path);
+        assert_eq!(r.is_rigid_body.iter().filter(|&&b| b).count(), 6, "{:?}", r.frequencies_hz);
+        r
+    };
+    let pshell = "PSHELL,1,1,.05,1,,1\n";
+    for path in [DENSE, SPARSE] {
+        let base = run(pshell, "", path);
+        // (property, element tail, mid-surface position)
+        for (prop, tail, z) in [(pshell, ",,.05", 0.05), (pshell, ",,-.025", -0.025), ("PCOMP,1,0.\n,1,.05,0.\n", "", 0.025)] {
+            let r = run(prop, tail, path);
+            assert!((r.gpwg_cg[2] - z).abs() < 1e-9, "CG z = {}, expected {z}", r.gpwg_cg[2]);
+            let tol = if prop == pshell { 1e-4 } else { 0.02 }; // PCOMP has no shear flexibility
+            for m in 6..12 {
+                assert_close(r.frequencies_hz[m], base.frequencies_hz[m], tol, &format!("offset {z}, mode {}", m + 1));
+            }
+        }
+    }
+}
+
+/// Companion to C-10: the offset mass must not put round-off in rotations that have no
+/// physical inertia. The largest `K_ii / M_ii` sets the starting shift, so a mass of 1e-30
+/// ruins the search. The plate is tilted, where direction cosines carry round-off, and
+/// PCOMP has a blank Z0, where the ply sum leaves an offset near 1e-19.
+#[test]
+fn audit2_c10_offset_mass_leaves_no_round_off() {
+    use nastran_core::{CQuad4, Mat1, Model, PComp, PShell, Ply, ShellOrient, build_geometry_and_uset};
+    for deg in [0.0f64, 30.0, 90.0, 180.0, 37.3] {
+        let (s, c) = deg.to_radians().sin_cos();
+        let mut m = Model::default();
+        for (i, p) in [[0.0, 0.0], [0.1, 0.0], [0.11, 0.09], [-0.01, 0.1]].iter().enumerate() {
+            m.grids.push(i as u32 + 1, [p[0], p[1] * c, p[1] * s], 0, 0, &[]);
+        }
+        m.materials.insert(1, Mat1 { mid: 1, e: 7.0e10, nu: 0.3, rho: 2700.0, ..Default::default() });
+        m.pshells.insert(1, PShell::isotropic(1, 1, 0.001));
+        let plies = (0..7).map(|k| Ply { mid: 1, t: 1.1e-4, theta_deg: 13.0 * k as f64 }).collect();
+        m.pcomps.insert(2, PComp { pid: 2, z0: None, nsm: 0.0, plies });
+        let (geom, uset) = build_geometry_and_uset(&m, false).unwrap();
+        for (pid, zoffs) in [(1u32, 0.0), (1, 0.0005), (2, 0.0), (2, 0.0005)] {
+            let q = CQuad4 { eid: 1, pid, g: [1, 2, 3, 4], orient: ShellOrient::Theta(0.0), zoffs, ..Default::default() };
+            let mass = nastran_elements::shell::cquad4_matrices(&q, &m, &geom, &uset).unwrap().m.unwrap();
+            let trans = mass.at(0, 0);
+            for i in (0..24).filter(|i| i % 6 >= 3) {
+                let d = mass.at(i, i);
+                let floor = 1e-12 * trans * 0.0005 * 0.0005;
+                assert!(d == 0.0 || d > floor, "{deg} deg, PID {pid}, ZOFFS {zoffs}: M[{i},{i}] = {d:e} is round-off");
+                assert!(zoffs != 0.0 || d == 0.0, "{deg} deg, PID {pid}: M[{i},{i}] = {d:e} without an offset");
+            }
+        }
+    }
+}

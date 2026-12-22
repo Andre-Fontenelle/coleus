@@ -25,8 +25,9 @@
 //! too stiff in that case.
 //!
 //! # Mass policy
-//! Lumped (`COUPMASS <= 0`): translational mass `(rho t + NSM) * int N_i dA` per grid, no
-//! rotary inertia, offsets ignored. Consistent (`COUPMASS > 0`): `int N_i N_j` with the
+//! Lumped (`COUPMASS <= 0`): translational mass `(rho t + NSM) * int N_i dA` per grid,
+//! placed at the mass centroid of the section (`ZOFFS`, or `PCOMP` `Z0`), without the rotary
+//! inertia of the section itself. Consistent (`COUPMASS > 0`): `int N_i N_j` with the
 //! through-thickness moments `mu0, mu1, mu2` about the reference plane, so `ZOFFS` and
 //! unsymmetric laminates couple translations and rotations exactly.
 //!
@@ -447,20 +448,33 @@ fn shell_transform(sg: &ShellGeom) -> DMat {
     build_transform(&blocks)
 }
 
-/// Transform for **lumped** (translational-only) shell mass: rotation to the grid `CD`
-/// frame without the warping rigid offset. Lumped mass ignores the offset by definition;
-/// routing it through the offset link would also leak `m * h^2` round-off (`h ~ 1e-17`
-/// for any flat element outside the Basic XY plane) into the rotational rows, which
-/// breaks exact massless-DOF detection downstream.
-fn shell_transform_lumped(sg: &ShellGeom) -> DMat {
-    let blocks: Vec<NodeBlock> =
-        (0..sg.xy.len()).map(|i| NodeBlock::Grid6 { r: sg.r, w: [0.0; 3], t_cd: sg.t_cd[i] }).collect();
-    build_transform(&blocks)
+/// Global **lumped** mass: each grid carries its share of the translational mass at the mass
+/// centroid of the section, `z = mu1 / mu0` along the element normal from the grid. The rigid
+/// link to that point adds the coupling `m z` and the inertia `m z^2`; the section's own rotary
+/// inertia and the warping heights are left out.
+///
+/// Round-off must not leak into rotations, because an inertia of `1e-30` would pass as real
+/// and spoil the massless-DOF detection and the starting shift of the eigensolver. So an
+/// offset below `1e-9 t` counts as zero, and offset components below `1e-4` of its length are
+/// dropped: this moves the mass by at most `1e-4 z` and leaves an exact rigid-link mass.
+fn shell_lumped_mass(sl: &ShellLocal) -> DMat {
+    let (mu0, mu1) = (sl.sec.mu0, sl.sec.mu1);
+    let z = if mu1.abs() > 1e-9 * sl.sec.t * mu0.abs() { mu1 / mu0 } else { 0.0 };
+    const I3: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let blocks: Vec<NodeBlock> = (sl.sg.t_cd.iter())
+        .map(|t| {
+            let n = sl.sg.normal;
+            // Normal in the grid's displacement frame (columns of `t`).
+            let c = [0, 1, 2].map(|j| t[0][j] * n[0] + t[1][j] * n[1] + t[2][j] * n[2]);
+            NodeBlock::Grid6 { r: I3, w: c.map(|v| if v.abs() < 1e-4 { 0.0 } else { z * v }), t_cd: I3 }
+        })
+        .collect();
+    sl.m.congruence(&build_transform(&blocks))
 }
 
 fn shell_global(sl: ShellLocal, coupmass: i32) -> ElemMatrices {
     let t = shell_transform(&sl.sg);
-    let m = if coupmass > 0 { sl.m.congruence(&t) } else { sl.m.congruence(&shell_transform_lumped(&sl.sg)) };
+    let m = if coupmass > 0 { sl.m.congruence(&t) } else { shell_lumped_mass(&sl) };
     ElemMatrices { k: Some(sl.k.congruence(&t)), m: Some(m), dofs: sl.sg.dofs }
 }
 
@@ -1052,7 +1066,7 @@ mod tests {
         assert!((coupling - 2700.0 * 0.01 * 0.02 * 2.0).abs() < 1e-9);
     }
 
-    /// Lumped shell mass is translational only: a flat element outside the Basic XY plane
+    /// Without an offset, lumped shell mass is translational only: a flat element outside the Basic XY plane
     /// (round-off warping height `h ~ 1e-17`) must keep its rotational mass rows exactly zero.
     #[test]
     fn lumped_mass_rotational_rows_exactly_zero_out_of_xy_plane() {

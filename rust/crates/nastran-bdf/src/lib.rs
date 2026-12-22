@@ -702,7 +702,20 @@ fn parse_bulk_card(
                     if !gs.is_empty() {
                         let gid = parse_nastran_u32(gs)?;
                         // 0 = blank, checked once it is known whether `gid` is a scalar point.
-                        let comp = parse_dof_comps(get(i_c))?.first().copied().unwrap_or(0);
+                        let comp = match parse_dof_comps(get(i_c))?[..] {
+                            [] => 0,
+                            [c] => c,
+                            _ => {
+                                return Err(NastranError::fatal_2101(
+                                    "IFP",
+                                    format!(
+                                        "MPC {sid} (line {}): component '{}' of grid {gid} must be a single digit; write one term per component.",
+                                        card.line_no,
+                                        get(i_c)
+                                    ),
+                                ));
+                            }
+                        };
                         let coeff = parse_nastran_f64(get(i_a))?;
                         terms.push(MpcTerm { gid, comp, coeff });
                     }

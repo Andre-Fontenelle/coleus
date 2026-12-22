@@ -642,3 +642,21 @@ fn audit2_c15_bare_plus_continues_the_card_above() {
         assert_close(f[1], spring_hz(1000.0), 1e-6, what);
     }
 }
+
+/// AUDIT 2 FINDING C-20 (Low): an MPC component of `23` was read as `2`.
+///
+/// - Location: `nastran-bdf/src/lib.rs:619`.
+/// - Defect: only the first digit was kept.
+/// - Consequence: a constraint the user believed to be active was missing, silently.
+/// - Expected: a fatal error. The field takes one digit, 0 to 6 (Autodesk and Altair, MPC).
+#[test]
+fn audit2_c20_mpc_component_with_several_digits_is_fatal() {
+    let bulk = |c1: &str, c2: &str| {
+        deck("METHOD = 1\nMPC = 1\n", &format!("EIGRL,1,,,1\n{}MPC,1,1,{c1},1.,2,{c2},-1.\n", SPRINGS.replace("23456", "3456").replace("CONM2,13", "CELAS2,21,1.,1,2\nCELAS2,22,1.,2,2\nCELAS2,23,1.,3,2\nCONM2,13")))
+    };
+    solve(&bulk("2", "2"), DEFAULT);
+    for (c1, c2) in [("12", "1"), ("2", "12"), ("21", "2")] {
+        let e = refusal(&bulk(c1, c2), &format!("MPC components {c1} and {c2}"));
+        assert!(e.contains("MPC") && e.contains("component"), "{e}");
+    }
+}

@@ -697,3 +697,72 @@ fn audit2_c02_neutral_axis_offset_does_not_twist_the_beam() {
     let own = |n2: &str| solve(&bulk(10, "0.", n2, "7800.", "", "EIGRL,1,,,1\n".into()), DENSE).frequencies_hz[0];
     assert!(own(".05") < 0.999 * own("0."), "centroid mass does not couple bending and twist: {} and {}", own(".05"), own("0."));
 }
+
+/// The MacNeal-Harder solid patch: a unit cube of seven distorted hexahedra (MacNeal and
+/// Harder, "A proposed standard set of problems to test finite element accuracy", 1985).
+const PATCH_GRIDS: [(u32, [f64; 3]); 16] = [
+    (1, [0.249, 0.342, 0.192]), (2, [0.826, 0.288, 0.288]), (3, [0.850, 0.649, 0.263]), (4, [0.273, 0.750, 0.230]),
+    (5, [0.320, 0.186, 0.643]), (6, [0.677, 0.305, 0.683]), (7, [0.788, 0.693, 0.644]), (8, [0.165, 0.745, 0.702]),
+    (11, [0.0, 0.0, 0.0]), (12, [1.0, 0.0, 0.0]), (13, [1.0, 1.0, 0.0]), (14, [0.0, 1.0, 0.0]),
+    (15, [0.0, 0.0, 1.0]), (16, [1.0, 0.0, 1.0]), (17, [1.0, 1.0, 1.0]), (18, [0.0, 1.0, 1.0]),
+];
+const PATCH_HEXAS: [[u32; 8]; 7] = [
+    [1, 2, 3, 4, 5, 6, 7, 8], [5, 6, 7, 8, 15, 16, 17, 18], [11, 12, 2, 1, 15, 16, 6, 5], [12, 13, 3, 2, 16, 17, 7, 6],
+    [13, 14, 4, 3, 17, 18, 8, 7], [14, 11, 1, 4, 18, 15, 5, 8], [11, 12, 13, 14, 1, 2, 3, 4],
+];
+
+/// AUDIT 2 FINDING C-16 (Medium): a published benchmark mesh was refused.
+///
+/// - Location: `nastran-elements/src/solid.rs:313-326` (`check_jacobians`).
+/// - Defect: the Jacobian had to be positive at the corners as well as at the integration
+///   points. Element 3 of this mesh has -1.58e-3 at a corner but at least +6.34e-3 at every
+///   integration point, which is all the stiffness uses.
+/// - Consequence: distorted but computable meshes did not run.
+/// - Expected: the mesh is accepted with a warning and passes the patch test: a linear
+///   displacement field leaves no force on the interior grids. An element that is inside out
+///   stays fatal.
+#[test]
+fn audit2_c16_negative_corner_jacobian_is_a_warning() {
+    use nastran_core::{CSolid, Mat1, Model, SolidKind, build_geometry_and_uset};
+    let mut m = Model::default();
+    for (id, x) in PATCH_GRIDS {
+        m.grids.push(id, x, 0, 0, &[]);
+    }
+    let mat = Mat1 { mid: 1, e: 1.0e6, nu: 0.25, rho: 1.0, ..Default::default() };
+    let (geom, uset) = build_geometry_and_uset(&m, false).unwrap();
+    let u = |g: usize| {
+        let (id, c, _) = uset.index_dof[g];
+        let x = PATCH_GRIDS.iter().find(|p| p.0 == id).unwrap().1;
+        1e-3 * match c {
+            1 => 2.0 * x[0] + x[1] + x[2],
+            2 => x[0] + 2.0 * x[1] + x[2],
+            3 => x[0] + x[1] + 2.0 * x[2],
+            _ => 0.0,
+        }
+    };
+    let mut force = vec![0.0f64; uset.ng];
+    for (i, h) in PATCH_HEXAS.iter().enumerate() {
+        let el = CSolid { eid: i as u32 + 1, pid: 1, kind: SolidKind::Hexa8, nodes: h.to_vec() };
+        let em = nastran_elements::solid::csolid_matrices(&el, &mat, &geom, &uset, -1).unwrap_or_else(|e| panic!("{e}"));
+        let ue: Vec<f64> = em.dofs.iter().map(|d| u(d.as_usize())).collect();
+        for (d, f) in em.dofs.iter().zip(em.k.unwrap().matvec(&ue)) {
+            force[d.as_usize()] += f;
+        }
+    }
+    let scale = force.iter().fold(0.0f64, |a, f| a.max(f.abs()));
+    for (g, f) in force.iter().enumerate() {
+        let (id, c, _) = uset.index_dof[g];
+        assert!(id > 8 || f.abs() < 1e-10 * scale, "interior grid {id}, component {c}: residual force {f:e} of {scale:e}");
+    }
+
+    let hexa = |i: usize, h: &[u32; 8]| format!("CHEXA,{},1,{},{},{},{},{},{},+\n+,{},{}\n", i + 1, h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+    let mut bulk = String::from("EIGRL,1,,,1\nMAT1,1,1.+6,,.25,1.\nPSOLID,1,1\nSPC1,1,123,11,THRU,14\n");
+    bulk.extend(PATCH_GRIDS.iter().map(|(id, x)| format!("GRID,{id},,{:?},{:?},{:?}\n", x[0], x[1], x[2])));
+    let good: String = PATCH_HEXAS.iter().enumerate().map(|(i, h)| hexa(i, h)).collect();
+    let r = solve(&deck("METHOD = 1\nSPC = 1\n", &format!("{bulk}{good}")), DEFAULT);
+    assert!(r.warnings.iter().any(|w| w.contains("CHEXA 3") && w.contains("Jacobian")), "{:?}", r.warnings);
+    let mut flipped = PATCH_HEXAS;
+    flipped[0] = [5, 6, 7, 8, 1, 2, 3, 4];
+    let bad: String = flipped.iter().enumerate().map(|(i, h)| hexa(i, h)).collect();
+    assert!(refusal(&deck("METHOD = 1\nSPC = 1\n", &format!("{bulk}{bad}")), "inverted element").contains("Jacobian"));
+}

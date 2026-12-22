@@ -3,7 +3,7 @@
 **NASTRAN DMAP Modules:** `RBMG1`, `RBMG2`, `RBMG3`, `RBMG4` (Rigid-Body Mode Generators 1–4)  
 **DOF Partition:** `a`-set $= l \cup r$ (`r` = `SUPORT` reference DOFs, `l` = leftover supported elastic DOFs)  
 **Matrices Produced:** `KLL` ($K_{ll}$), `KLR` ($K_{lr}$), `KRR` ($K_{rr}$), `DM` ($D$), `MR` ($M_r$), `X_error` ($X$)  
-**Implementation:** [`step7_rigid_body_support`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step7_rigid_body_support`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -89,4 +89,4 @@ else:
 
 ---
 
-**Navigation:** [← Step 6: Guyan Reduction](./step06_guyan_reduction.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 8 — Real Eigenvalue Extraction →](./step08_eigensolver_lanczos_sturm.md)
+**Navigation:** [← Step 6: Guyan Reduction](./step06_guyan_reduction.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 8 — Real Eigenvalue Extraction →](./step08_eigensolver_lanczos_sturm.md)

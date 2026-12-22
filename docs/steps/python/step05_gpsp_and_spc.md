@@ -3,7 +3,7 @@
 **NASTRAN DMAP Modules:** `GPSP` (Grid Point Singularity Processor), `SCE1` (Single-Point Constraint Eliminator)  
 **DOF Transformation:** `n`-set $\rightarrow$ `f`-set (`n = s ∪ f`, where `s = s_user ∪ s_autospc`)  
 **Matrices Produced:** `GPST` (Grid Point Singularity Table), `KFF` ($K_{ff}$), `MFF` ($M_{ff}$), `KSF` ($K_{sf}$), `MSF` ($M_{sf}$)  
-**Implementation:** [`step5_gpsp_and_eliminate_spcs`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step5_gpsp_and_eliminate_spcs`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -90,4 +90,4 @@ skew_note = (
 
 ---
 
-**Navigation:** [← Step 4: MPC Elimination](./step04_mpc_elimination.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 6 — Guyan Reduction →](./step06_guyan_reduction.md)
+**Navigation:** [← Step 4: MPC Elimination](./step04_mpc_elimination.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 6 — Guyan Reduction →](./step06_guyan_reduction.md)

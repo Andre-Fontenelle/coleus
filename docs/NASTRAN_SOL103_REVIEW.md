@@ -2,25 +2,25 @@
 
 This document provides a comprehensive technical review of how **NASTRAN** (MSC Nastran / Simcenter Nastran) executes **SOL 103 (Real Eigenvalue / Normal Modes Analysis)**. It details the governing mathematics, the complete degree-of-freedom (DOF) set reduction pipeline, every intermediate matrix and DMAP module involved, and the numerical algorithms employed from raw bulk data input to final `.f06` output.
 
-Each section is numbered (**Step 1** through **Step 12**) to correspond directly to the step annotations in the accompanying Python reference implementation [`sol103_beam.py`](sol103_beam.py).
+Each section is numbered (**Step 1** through **Step 12**) to correspond directly to the production Rust solver in [`rust/`](../rust/) and the accompanying Python reference implementation [`sol103_beam.py`](../sol103_beam.py).
 
-### Step-by-Step Deep-Dive Guides (Checks, Edge Cases & Python Excerpts)
-For an in-depth walkthrough of every numerical check, failure mode, edge case, and verbatim code excerpt from `sol103_beam.py`, see the per-step guides in [`docs/`](docs/):
+### Step-by-Step Deep-Dive Guides (Checks, Edge Cases & Code Excerpts)
+For an in-depth walkthrough of every numerical check, failure mode, edge case, and verbatim code excerpt, see the per-step guides for the **production Rust solver** in [`steps/rust/`](steps/rust/) (and the legacy educational Python reference guides in [`steps/python/`](steps/python/)):
 
-| Step | Deep-Dive Guide | DMAP Modules |
-|---:|---|---|
-| 1 | [Step 1 — Input Processing, Geometry & USET Classification](docs/step01_input_and_uset.md) | `IFP`, `GP1`–`GP4`, `TA1` |
-| 2 | [Step 2 — Element Stiffness & Mass Matrix Generation](docs/step02_element_matrices.md) | `EMG` |
-| 3 | [Step 3 — Global Matrix Assembly & Grid Point Weight Generator](docs/step03_assembly_and_gpwg.md) | `EMA`, `GPWG` |
-| 4 | [Step 4 — Multi-Point Constraint (MPC) Elimination](docs/step04_mpc_elimination.md) | `MCE1`, `MCE2` |
-| 5 | [Step 5 — Grid Point Singularity Check (GPSP / AUTOSPC) & SPC Elimination](docs/step05_gpsp_and_spc.md) | `GPSP`, `SCE1` |
-| 6 | [Step 6 — Static Condensation / Guyan Reduction (OMIT)](docs/step06_guyan_reduction.md) | `SMP1`, `SMP2` |
-| 7 | [Step 7 — Rigid-Body / Support Processing (SUPORT)](docs/step07_suport_rbmg.md) | `RBMG1`–`RBMG4` |
-| 8 | [Step 8 — Real Eigenvalue Extraction (Lanczos, Massless Condensation & Sturm Check)](docs/step08_eigensolver_lanczos_sturm.md) | `READ`, `REIGL`, `DCMP`, `FBS` |
-| 9 | [Step 9 — Eigenvector Normalization & Generalized Modal Properties](docs/step09_normalization_modal_props.md) | `READ`, `MODERS` |
-| 10 | [Step 10 — Primary Data Recovery: Eigenvector Back-Expansion](docs/step10_sdr1_back_expansion.md) | `SDR1` |
-| 11 | [Step 11 — Secondary Data Recovery: SPC Forces, Element Nodal Forces & Effective Mass](docs/step11_sdr2_forces_and_meffmass.md) | `SDR2`, `GPF`, `MEFFMASS` |
-| 12 | [Step 12 — Output File Processing (.f06 & Interactive Reporting)](docs/step12_ofp_output.md) | `OFP` |
+| Step | Production Rust Guide | Python Reference Guide | DMAP Modules |
+|---:|---|---|---|
+| 1 | [Step 1 — Input Processing, Geometry, Rigid Expansion & USET](steps/rust/step01_input_and_uset.md) | [Python](steps/python/step01_input_and_uset.md) | `IFP`, `GP1`–`GP4`, `TA1` |
+| 2 | [Step 2 — Element Stiffness & Mass Matrix Generation](steps/rust/step02_element_matrices.md) | [Python](steps/python/step02_element_matrices.md) | `EMG` |
+| 3 | [Step 3 — Global Sparse Assembly & Grid Point Weight Generator](steps/rust/step03_assembly_and_gpwg.md) | [Python](steps/python/step03_assembly_and_gpwg.md) | `EMA`, `GPWG` |
+| 4 | [Step 4 — Multi-Point Constraint (MPC) Elimination](steps/rust/step04_mpc_elimination.md) | [Python](steps/python/step04_mpc_elimination.md) | `MCE1`, `MCE2` |
+| 5 | [Step 5 — Grid Point Singularity Check (GPSP / AUTOSPC) & SPC Elimination](steps/rust/step05_gpsp_and_spc.md) | [Python](steps/python/step05_gpsp_and_spc.md) | `GPSP`, `SCE1` |
+| 6 | [Step 6 — Static Condensation / Guyan Reduction (OMIT)](steps/rust/step06_guyan_reduction.md) | [Python](steps/python/step06_guyan_reduction.md) | `SMP1`, `SMP2` |
+| 7 | [Step 7 — Rigid-Body / Support Processing (SUPORT)](steps/rust/step07_suport_rbmg.md) | [Python](steps/python/step07_suport_rbmg.md) | `RBMG1`–`RBMG4` |
+| 8 | [Step 8 — Real Eigenvalue Extraction (Multi-Shift Block Lanczos & Sturm)](steps/rust/step08_eigensolver_lanczos_sturm.md) | [Python](steps/python/step08_eigensolver_lanczos_sturm.md) | `READ`, `REIGL`, `DCMP`, `FBS` |
+| 9 | [Step 9 — Eigenvector Normalization & Generalized Modal Properties](steps/rust/step09_normalization_modal_props.md) | [Python](steps/python/step09_normalization_modal_props.md) | `READ`, `MODERS` |
+| 10 | [Step 10 — Primary Data Recovery: Eigenvector Back-Expansion](steps/rust/step10_sdr1_back_expansion.md) | [Python](steps/python/step10_sdr1_back_expansion.md) | `SDR1` |
+| 11 | [Step 11 — Secondary Data Recovery: SPC Forces, Element Forces/Stresses & Effective Mass](steps/rust/step11_sdr2_forces_and_meffmass.md) | [Python](steps/python/step11_sdr2_forces_and_meffmass.md) | `SDR2`, `GPF`, `MEFFMASS` |
+| 12 | [Step 12 — Output File Processing (OFP, Multi-Format Exporters & 3D Streams)](steps/rust/step12_ofp_output.md) | [Python](steps/python/step12_ofp_output.md) | `OFP` |
 
 ---
 
@@ -429,7 +429,7 @@ Using the full $g$-set eigenvectors $\Phi_g$ and eigenvalues $\Lambda = \operato
 
 ## Reference Problem & Analytical Benchmark (`sol103_beam.py`)
 
-The accompanying Python implementation [`sol103_beam.py`](sol103_beam.py) implements the **core 12-step SOL 103 pipeline** for 3D beam (`CBAR`/`CBEAM`) and concentrated-mass (`CONM2`) models using **NumPy** (`numpy.ndarray` for all matrices, vectors, and DOF-set partitioning) and **SciPy** (`scipy.linalg.lu_factor`/`lu_solve` for `MCE1`, `scipy.linalg.eigh` for `GPWG`/`GPSP` and full-spectrum generalized solves, `scipy.linalg.solve` for `SMP1`/`RBMG`, `scipy.linalg.ldl` for Bunch–Kaufman `DCMP` and Sturm sequence band verification, and `scipy.sparse.linalg.eigsh` for ARPACK Shift-and-Invert Lanczos — noting that ARPACK uses SuperLU internally for shift-invert solves while `scipy.linalg.ldl` performs the Sturm sequence check). Advanced commercial NASTRAN features discussed in the review for completeness (`CORD2x`, `SPOINT`, Timoshenko shear, `OES1`, `QMG`/`GPF`, `NORM=POINT`, and binary `.op2`/`.h5` writers) are intentionally left out of the compact beam solver.
+The accompanying Python implementation [`sol103_beam.py`](../sol103_beam.py) implements the **core 12-step SOL 103 pipeline** for 3D beam (`CBAR`/`CBEAM`) and concentrated-mass (`CONM2`) models using **NumPy** (`numpy.ndarray` for all matrices, vectors, and DOF-set partitioning) and **SciPy** (`scipy.linalg.lu_factor`/`lu_solve` for `MCE1`, `scipy.linalg.eigh` for `GPWG`/`GPSP` and full-spectrum generalized solves, `scipy.linalg.solve` for `SMP1`/`RBMG`, `scipy.linalg.ldl` for Bunch–Kaufman `DCMP` and Sturm sequence band verification, and `scipy.sparse.linalg.eigsh` for ARPACK Shift-and-Invert Lanczos — noting that ARPACK uses SuperLU internally for shift-invert solves while `scipy.linalg.ldl` performs the Sturm sequence check). Advanced commercial NASTRAN features discussed in the review for completeness (`CORD2x`, `SPOINT`, Timoshenko shear, `OES1`, `QMG`/`GPF`, `NORM=POINT`, and binary `.op2`/`.h5` writers) are intentionally left out of the compact beam solver.
 
 It solves and validates three configurations of a **3D beam element (`CBAR`) with a concentrated mass (`CONM2`) on each end**:
 

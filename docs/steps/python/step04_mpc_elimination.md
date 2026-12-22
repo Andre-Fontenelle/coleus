@@ -3,7 +3,7 @@
 **NASTRAN DMAP Modules:** `MCE1` (MPC Equation Solver), `MCE2` (MPC Matrix Reduction)  
 **DOF Transformation:** `g`-set $\rightarrow$ `n`-set (`g = m ∪ n`)  
 **Matrices Produced:** `RG` ($R_{mg}$), `GM` ($G_m$), `KNN` ($K_{nn}$), `MNN` ($M_{nn}$)  
-**Implementation:** [`step4_eliminate_mpcs`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step4_eliminate_mpcs`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -90,4 +90,4 @@ G_m = la.lu_solve((lu_mat, piv), -R_mn)
 
 ---
 
-**Navigation:** [← Step 3: Assembly & GPWG](./step03_assembly_and_gpwg.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 5 — GPSP & SPC Elimination →](./step05_gpsp_and_spc.md)
+**Navigation:** [← Step 3: Assembly & GPWG](./step03_assembly_and_gpwg.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 5 — GPSP & SPC Elimination →](./step05_gpsp_and_spc.md)

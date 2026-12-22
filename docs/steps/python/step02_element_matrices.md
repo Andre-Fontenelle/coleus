@@ -2,7 +2,7 @@
 
 **NASTRAN DMAP Module:** `EMG` (Element Matrix Generator)  
 **Outputs:** Local & global element stiffness (`KELM`: $k_e^{\text{local}}, k_e^{\text{global}}$), mass (`MELM`: $m_e^{\text{local}}, m_e^{\text{global}}$), and coordinate transformations $T_e$  
-**Implementation:** [`step2_generate_element_matrices`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step2_generate_element_matrices`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -156,12 +156,12 @@ For a uniform cantilever beam ($L = 1.0\text{ m}$, $b = 40\text{ mm}$, $h = 20\t
 
 **`PARAM,COUPMASS,-1` (Lumped Mass):** Mode 3 drops to `95.48 Hz` (-8.8% below exact `104.72 Hz`), and `MELM` has only 6 diagonal translational entries (`nnz = 6`, all zeros on `R1–R3`):
 
-![Lumped mass Mode 3 and MELM matrix](./images/step02_coupmass_lumped.png)
+![Lumped mass Mode 3 and MELM matrix](../../images/step02_coupmass_lumped.png)
 
 **`PARAM,COUPMASS,+1` (Consistent Mass):** Mode 3 lands at `104.84 Hz` (+0.11% of exact `104.72 Hz`), and `MELM` has all 40 coupled Hermite translational/rotational and torsional inertia terms (`nnz = 40`):
 
-![Consistent mass Mode 3 and MELM matrix](./images/step02_coupmass_consistent.png)
+![Consistent mass Mode 3 and MELM matrix](../../images/step02_coupmass_consistent.png)
 
 ---
 
-**Navigation:** [← Step 1: Input & USET](./step01_input_and_uset.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 3 — Assembly & GPWG →](./step03_assembly_and_gpwg.md)
+**Navigation:** [← Step 1: Input & USET](./step01_input_and_uset.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 3 — Assembly & GPWG →](./step03_assembly_and_gpwg.md)

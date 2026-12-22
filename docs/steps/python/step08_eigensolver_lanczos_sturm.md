@@ -3,7 +3,7 @@
 **NASTRAN DMAP Modules:** `READ` (Real Eigenvalue Analysis Driver), `REIGL` (Lanczos Eigensolver), `DCMP` (Symmetric Decomposition), `FBS` (Forward-Backward Substitution)  
 **DOF Transformation:** `a`-set $\rightarrow$ `h`-set (Modal coordinates, $n_{\text{modes}}$)  
 **Matrices Produced:** `K_sigma` ($K_\sigma$), `L` & `D` (Bunch–Kaufman factors), `LAMA` ($\lambda_i$), `PHIA` (raw $\Phi_a$)  
-**Implementation:** [`step8_read_eigensolver`](../sol103_beam.py) & [`sturm_count_ldl`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step8_read_eigensolver`](../../../sol103_beam.py) & [`sturm_count_ldl`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -154,4 +154,4 @@ if Q_D is not None and phi_a.shape[1] > 0:
 
 ---
 
-**Navigation:** [← Step 7: SUPORT / RBMG](./step07_suport_rbmg.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 9 — Normalization & Modal Properties →](./step09_normalization_modal_props.md)
+**Navigation:** [← Step 7: SUPORT / RBMG](./step07_suport_rbmg.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 9 — Normalization & Modal Properties →](./step09_normalization_modal_props.md)

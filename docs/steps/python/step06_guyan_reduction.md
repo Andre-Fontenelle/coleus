@@ -3,7 +3,7 @@
 **NASTRAN DMAP Modules:** `SMP1` (Structural Matrix Partitioner 1 — Stiffness), `SMP2` (Structural Matrix Partitioner 2 — Mass)  
 **DOF Transformation:** `f`-set $\rightarrow$ `a`-set (`f = o ∪ a`)  
 **Matrices Produced:** `KOO` ($K_{oo}$), `GO` ($G_o$), `KAA` ($K_{aa}$), `MAA` ($M_{aa}$)  
-**Implementation:** [`step6_guyan_reduction`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step6_guyan_reduction`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -91,4 +91,4 @@ if np.any(sing_mask):
 
 ---
 
-**Navigation:** [← Step 5: GPSP & SPC Elimination](./step05_gpsp_and_spc.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 7 — Rigid-Body / SUPORT Processing →](./step07_suport_rbmg.md)
+**Navigation:** [← Step 5: GPSP & SPC Elimination](./step05_gpsp_and_spc.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 7 — Rigid-Body / SUPORT Processing →](./step07_suport_rbmg.md)

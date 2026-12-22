@@ -613,6 +613,7 @@ python server.py
 Detailed mathematical, algorithmic, and benchmark documentation lives in [`docs/`](docs/):
 
 - [NASTRAN SOL 103 Architectural Review](docs/NASTRAN_SOL103_REVIEW.md)
-- [Step-by-Step DMAP Walkthroughs](docs/step01_input_and_uset.md) (`step01_input_and_uset.md` through `step12_ofp_output.md`)
+- [Step-by-Step DMAP Walkthroughs (Rust Production Solver)](docs/steps/rust/step01_input_and_uset.md) (`docs/steps/rust/step01_input_and_uset.md` through `step12_ofp_output.md`)
+- [Step-by-Step DMAP Walkthroughs (Python Reference)](docs/steps/python/step01_input_and_uset.md) (`docs/steps/python/step01_input_and_uset.md` through `step12_ofp_output.md`)
 - [Rust SOL 103 Implementation Plan](docs/RUST_SOL103_IMPLEMENTATION_PLAN.md)
 - [Phase 5 Benchmark & Profiling Report](docs/phase5_benchmark_report.md)

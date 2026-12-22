@@ -3,7 +3,7 @@
 **NASTRAN DMAP Modules:** `SDR2` (Stress Data Recovery 2), `GPF` (Grid Point Forces), `MEFFMASS`  
 **Inputs:** Full `g`-set eigenvectors $\Phi_g$, eigenvalues $\Lambda$, $K_{sf}, M_{sf}$, element records, $M_{gg}$, $D_g$  
 **Outputs:** `QG` (`OQG1` modal SPC reactions), Element Local Nodal Forces ($k_e u_e$), Participation Factors $\Gamma$, Modal Effective Mass `MEFFMASS`  
-**Implementation:** [`step11_sdr2_forces_and_meffmass`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step11_sdr2_forces_and_meffmass`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -78,4 +78,4 @@ Many introductory FEA guides loosely state *"the sum of modal effective masses e
 
 ---
 
-**Navigation:** [← Step 10: SDR1 Back-Expansion](./step10_sdr1_back_expansion.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 12 — Output File Processing (OFP) →](./step12_ofp_output.md)
+**Navigation:** [← Step 10: SDR1 Back-Expansion](./step10_sdr1_back_expansion.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 12 — Output File Processing (OFP) →](./step12_ofp_output.md)

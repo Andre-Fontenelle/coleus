@@ -2,7 +2,7 @@
 
 **NASTRAN DMAP Module:** `OFP` (Output File Processor)  
 **Deliverables:** `.f06`-style engineering report (`GPST`, `GPWG`, `RBMG`, `LAMA`, `OUGV1`, `MEFFMASS`), JSON API payload & interactive WebGL 3D mode visualization  
-**Implementation:** [`step12_format_f06_output`](../sol103_beam.py) (`sol103_beam.py`) & [`assemble_educational_payload`](../server.py) (`server.py`)
+**Implementation:** [`step12_format_f06_output`](../../../sol103_beam.py) (`sol103_beam.py`) & [`assemble_educational_payload`](../../../server.py) (`server.py`)
 
 ---
 
@@ -70,4 +70,4 @@ For the web-based Step 12 interactive explorer:
 
 ---
 
-**Navigation:** [← Step 11: SDR2 Forces & MEFFMASS](./step11_sdr2_forces_and_meffmass.md) | [Back to Overview (`NASTRAN_SOL103_REVIEW.md`)](../NASTRAN_SOL103_REVIEW.md)
+**Navigation:** [← Step 11: SDR2 Forces & MEFFMASS](./step11_sdr2_forces_and_meffmass.md) | [Back to Overview (`NASTRAN_SOL103_REVIEW.md`)](../../NASTRAN_SOL103_REVIEW.md)

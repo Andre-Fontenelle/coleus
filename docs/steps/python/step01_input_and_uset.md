@@ -2,7 +2,7 @@
 
 **NASTRAN DMAP Modules:** `IFP` (Input File Processor), `GP1`–`GP4` (Geometry Processors), `TA1` (Table Assembler)  
 **DOF Sets Created:** `g`-set (all physical grid DOFs), partitioned into mutually exclusive leaf flags `m` (MPC dependent), `s` (SPC), `o` (OMIT), `r` (SUPORT), plus `n = g \ m`  
-**Implementation:** [`step1_process_input_and_uset`](../sol103_beam.py) (`sol103_beam.py`) & Pydantic validators in [`server.py`](../server.py)
+**Implementation:** [`step1_process_input_and_uset`](../../../sol103_beam.py) (`sol103_beam.py`) & Pydantic validators in [`server.py`](../../../server.py)
 
 ---
 
@@ -131,4 +131,4 @@ When invoked through the web API (`POST /api/solve`), Pydantic's `SolveRequest` 
 
 ---
 
-**Navigation:** [Overview (`NASTRAN_SOL103_REVIEW.md`)](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 2 — Element Matrix Generation →](./step02_element_matrices.md)
+**Navigation:** [Overview (`NASTRAN_SOL103_REVIEW.md`)](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 2 — Element Matrix Generation →](./step02_element_matrices.md)

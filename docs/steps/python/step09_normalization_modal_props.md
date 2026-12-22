@@ -3,7 +3,7 @@
 **NASTRAN DMAP Modules:** `READ`, `MODERS` (Modal Matrix Generator)  
 **DOF Set:** `h`-set (Modal coordinates, $n_{\text{modes}} \times n_{\text{modes}}$)  
 **Matrices Produced:** Normalized `PHIA` ($\Phi_a$), `MHH` ($M_{hh}$), `KHH` ($K_{hh}$), natural frequencies $\omega_i, f_i$  
-**Implementation:** [`step9_normalize_and_generalized_props`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step9_normalize_and_generalized_props`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -81,4 +81,4 @@ else:
 
 ---
 
-**Navigation:** [← Step 8: Real Eigenvalue Extraction](./step08_eigensolver_lanczos_sturm.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 10 — Eigenvector Back-Expansion (SDR1) →](./step10_sdr1_back_expansion.md)
+**Navigation:** [← Step 8: Real Eigenvalue Extraction](./step08_eigensolver_lanczos_sturm.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 10 — Eigenvector Back-Expansion (SDR1) →](./step10_sdr1_back_expansion.md)

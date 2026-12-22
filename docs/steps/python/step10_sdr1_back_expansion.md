@@ -3,7 +3,7 @@
 **NASTRAN DMAP Module:** `SDR1` (Stress Data Recovery 1 — Displacement Recovery)  
 **DOF Transformation:** `a`-set $\rightarrow$ `f`-set $\rightarrow$ `n`-set $\rightarrow$ `g`-set  
 **Matrices Produced:** `PHIO` ($\Phi_o$), `PHIF` ($\Phi_f$), `PHIN` ($\Phi_n$), `PHIM` ($\Phi_m$), `PHIG` ($\Phi_g$, also output as `OUGV1`)  
-**Implementation:** [`step10_sdr1_back_expand`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step10_sdr1_back_expand`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -80,4 +80,4 @@ When `MPC`, `SPC`, and `OMIT` are all active simultaneously, a properly implemen
 
 ---
 
-**Navigation:** [← Step 9: Normalization & Modal Properties](./step09_normalization_modal_props.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 11 — Forces & Effective Mass (SDR2) →](./step11_sdr2_forces_and_meffmass.md)
+**Navigation:** [← Step 9: Normalization & Modal Properties](./step09_normalization_modal_props.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 11 — Forces & Effective Mass (SDR2) →](./step11_sdr2_forces_and_meffmass.md)

@@ -3,7 +3,7 @@
 **NASTRAN DMAP Modules:** `EMA` (Element Matrix Assembler), `GPWG` (Grid Point Weight Generator)  
 **DOF Set:** `g`-set ($n_g \times n_g$)  
 **Matrices Produced:** `KGG` ($K_{gg}$), `MGG` ($M_{gg}$), `D_g` ($n_g \times 6$), `M0` ($6 \times 6$), `I_CG` ($3 \times 3$)  
-**Implementation:** [`step3_assemble_global_and_gpwg`](../sol103_beam.py) (`sol103_beam.py`)
+**Implementation:** [`step3_assemble_global_and_gpwg`](../../../sol103_beam.py) (`sol103_beam.py`)
 
 ---
 
@@ -102,4 +102,4 @@ else:
 
 ---
 
-**Navigation:** [← Step 2: Element Matrices](./step02_element_matrices.md) | [Overview](../NASTRAN_SOL103_REVIEW.md) | [Next: Step 4 — MPC Elimination →](./step04_mpc_elimination.md)
+**Navigation:** [← Step 2: Element Matrices](./step02_element_matrices.md) | [Overview](../../NASTRAN_SOL103_REVIEW.md) | [Next: Step 4 — MPC Elimination →](./step04_mpc_elimination.md)

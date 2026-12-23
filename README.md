@@ -496,11 +496,11 @@ viewer.close()
 
 Given a `.bdf` file, the viewer shows the model without anything that needs modes. The deck can be for any solution and does not have to be ready to run. The model checks list undefined grids, properties and materials, unconnected grids, and the cards that are not shown, along with the mass properties. For a model in memory, pass `_nastran_rs.read_bdf_str(text)`.
 
-These commands (Cmd+K) solve it:
+These commands (Cmd+K) solve it. For results passed in from Python, they solve the same subcases again with the same solver options, and the results in Python stay as they are:
 
 - **Solve for modes (SOL 103)** solves the deck with its constraints and `EIGRL`, and shows the modes. Without an `EIGRL` card it finds the 10 lowest.
 - **Solution settings** lists the number of modes, frequency range, title and the `PARAM`s `WTMASS`, `COUPMASS`, `AUTOSPC`, `K6ROT` and `GRDPNT`. Changes apply to all subcases from the next solve on. They last while the viewer runs, and the file is never changed.
-- **Reload file** reads the file again after you edit it, and drops the results and changed settings.
+- **Reload file** reads the file again after you edit it, and drops the results and changed settings. It is only there for a model opened from a file.
 
 From Python, `_nastran_rs.read_bdf_file("wing.bdf").solve({"modes": 20})` does the same.
 

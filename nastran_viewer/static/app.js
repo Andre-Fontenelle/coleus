@@ -265,12 +265,12 @@ function settingOptions() {
 }
 
 /** Whether there is a model that was not solved yet with the current settings. */
-const canSolve = () => state.info !== null && state.info.model !== null && !isSolving() && (!isSolved() || state.info.model.stale);
+const canSolve = () => state.info !== null && !isSolving() && (!isSolved() || state.info.model.stale);
 
 /** Title of the page, and whether the results are out of date. */
 function showTitle() {
   $("title").textContent = current().title || "NASTRAN viewer";
-  $("stale").hidden = !state.info.model?.stale;
+  $("stale").hidden = !state.info.model.stale;
 }
 
 function showSubcases() {
@@ -1327,13 +1327,13 @@ const COMMANDS = [
   },
   {
     title: "Solution settings", words: "parameters param eigrl modes frequency wtmass coupmass autospc k6rot grdpnt title",
-    available: () => hasMesh() && Boolean(state.info.model?.deck), options: settingOptions,
+    available: () => hasMesh() && Boolean(state.info?.model.deck), options: settingOptions,
   },
   {
-    title: "Solution settings", words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info.model?.error),
-    run: () => showError(new Error(`This deck cannot be solved: ${state.info.model.error}`)),
+    title: "Solution settings", words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info?.model.error),
+    run: () => showError(new Error(`This cannot be solved: ${state.info.model.error}`)),
   },
-  { title: "Reload file", words: "read again open bdf refresh", available: () => hasMesh() && !isSolving() && Boolean(state.info.model?.can_reload), run: reloadFile },
+  { title: "Reload file", words: "read again open bdf refresh", available: () => hasMesh() && !isSolving() && Boolean(state.info?.model.can_reload), run: reloadFile },
   { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved(), run: () => togglePanel("overview") },
   { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: hasMesh, run: () => togglePanel("checks") },
   { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && !isRigid(), run: findHighestEnergy },
@@ -1395,5 +1395,5 @@ await load("Loading…", async () => {
 });
 if (state.info) {
   refresh();
-  if (state.info.model) solve(false); // the page may have been reloaded meanwhile
+  solve(false); // the page may have been reloaded meanwhile
 }

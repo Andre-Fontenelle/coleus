@@ -515,6 +515,68 @@ def test_settings_and_solving_again(tmp_path) -> None:
         assert status == 200 and not answer["subcases"][0]["solved"] and answer["model"]["settings"] == {}
 
 
+def test_results_can_be_solved_again() -> None:
+    results = _nastran_rs.run_bdf_file(str(DECKS / "viewer_shells.bdf"), dense_threshold=0)
+    some = [r.result for r in results[1:]]
+    model = _nastran_rs.model_of_results(some)
+    everything = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf").settings
+    assert model.settings == {k: v[1:] for k, v in everything.items()}
+    again = model.solve()
+    assert [r.subcase_id for r in again] == [r.subcase_id for r in results[1:]]
+    for a, b in zip(again, some, strict=True):
+        assert np.allclose(a.result.frequencies_hz, b.frequencies_hz, rtol=1e-6, atol=1e-2)
+        # The option is kept: a deck this small is otherwise solved with the dense solver.
+        assert a.result.solver_used == b.solver_used
+    assert again[0].result.solver_used != solve("shells")[1].result.solver_used
+    other = solve("shells")[0].result
+    with pytest.raises(ValueError, match="different runs"):
+        _nastran_rs.model_of_results([some[0], other])
+
+
+def test_results_of_a_python_model_can_be_solved_again() -> None:
+    import sol103_beam as s
+    from tests._helpers import make_beam
+
+    beam = make_beam(
+        n_elem=6, L=1.2, b=0.04, h=0.02, coupmass=-1,
+        conm2s=[s.Conm2(201, 4, 3.0, offset=(0.04, 0.02, 0.01), Ixx=0.01, Iyy=0.02, Izz=0.03)],
+        spcs=[(1, (1, 2, 3, 4, 5, 6))], mpcs=[s.MPCEquation(terms=[(7, 2, 1.0), (6, 2, -1.0)])],
+        eigrl=s.EigrlCard(nd=6),
+    )
+    result = _nastran_rs.run_sol103(beam)
+    again = _nastran_rs.model_of_results([result]).solve()
+    assert len(again) == 1 and again[0].result.title == result.title
+    assert np.allclose(again[0].result.frequencies_hz, result.frequencies_hz, rtol=1e-9)
+
+
+def test_settings_for_results_from_python() -> None:
+    results = solve("solids")
+    before = results[0].result.frequencies_hz.copy()
+    with nastran_viewer.show(results, block=False, open_browser=False) as viewer:
+        def info() -> dict:
+            return json.loads(get(viewer.url + "api/info")[2])
+
+        model = info()["model"]
+        assert model["deck"] and not (model["stale"] or model["can_reload"] or model["error"])
+        assert post(viewer.url + "api/solve")[1] == {"state": "idle"}  # they are up to date
+        assert post(viewer.url + "api/settings", {"modes": 3})[1]["model"]["stale"]
+        post(viewer.url + "api/solve")
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        assert len(info()["subcases"][0]["frequencies"]) == 3 and not info()["model"]["stale"]
+        assert post(viewer.url + "api/settings", {})[1]["model"]["stale"]
+        post(viewer.url + "api/solve")
+        wait_for_solve(viewer.url)
+        assert np.allclose(info()["subcases"][0]["frequencies"], before, rtol=1e-9, atol=1e-3)
+    assert np.array_equal(results[0].result.frequencies_hz, before)
+
+    mixed = [results[0], solve("shells")[0]]
+    with nastran_viewer.show(mixed, block=False, open_browser=False) as viewer:
+        model = json.loads(get(viewer.url + "api/info")[2])["model"]
+        assert "different runs" in model["error"] and not model["deck"]
+        assert post(viewer.url + "api/settings", {"modes": 3})[0] == 400
+        assert post(viewer.url + "api/solve")[1] == {"state": "idle"}
+
+
 def test_settings_change_the_mass_checks() -> None:
     model = _nastran_rs.read_bdf_file(DECKS / "viewer_solids.bdf")
     before, after = model.checks(), model.checks({"wtmass": 7.0, "grdpnt": 1})

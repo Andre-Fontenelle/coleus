@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nastran_core::{
     CoordKind, DeckRequest, Mat8, Model, ModelParams, NastranError, Orient, ResolvedGeometry,
-    ShellOrient, SolveConfig, USetTable, build_geometry_and_uset,
+    ShellOrient, SolveConfig, SubcaseSpec, USetTable, build_geometry_and_uset,
 };
 use nastran_elements::{ElemRef, collect_elements, element_dofs, element_quality_warnings, eval_element_with};
 use nastran_linalg::{ElemEval, assemble_batched_ema};
@@ -59,7 +59,7 @@ impl Deref for RetainedModel {
 #[derive(Debug)]
 pub struct ViewerSource {
     model: RetainedModel,
-    num_threads: Option<usize>,
+    config: SolveConfig,
     data: OnceLock<Arc<ViewerData>>,
     build: Mutex<()>,
 }
@@ -68,7 +68,7 @@ impl ViewerSource {
     pub fn new(model: RetainedModel, config: &SolveConfig) -> Arc<Self> {
         Arc::new(Self {
             model,
-            num_threads: config.num_threads,
+            config: config.clone(),
             data: OnceLock::new(),
             build: Mutex::new(()),
         })
@@ -80,6 +80,11 @@ impl ViewerSource {
         &self.model
     }
 
+    /// Options of the solve.
+    pub fn config(&self) -> &SolveConfig {
+        &self.config
+    }
+
     fn data(&self) -> Result<Arc<ViewerData>, NastranError> {
         once(&self.data, &self.build, || ViewerData::build(&self.model))
     }
@@ -87,7 +92,7 @@ impl ViewerSource {
     fn pool(&self) -> Result<rayon::ThreadPool, NastranError> {
         // 0 lets rayon pick one thread per core, like the solver does.
         rayon::ThreadPoolBuilder::new()
-            .num_threads(self.num_threads.unwrap_or(0))
+            .num_threads(self.config.num_threads.unwrap_or(0))
             .build()
             .map_err(|e| NastranError::fatal_module("VIEWER", format!("rayon pool init failed: {e}")))
     }
@@ -97,6 +102,8 @@ impl ViewerSource {
 #[derive(Clone, Debug)]
 pub struct ViewerHandle {
     source: Arc<ViewerSource>,
+    /// Position of the subcase in the deck.
+    subcase: usize,
     params: ModelParams,
     energy: Arc<(OnceLock<Arc<StrainEnergy>>, Mutex<()>)>,
 }
@@ -120,7 +127,50 @@ fn once<T>(
 
 impl ViewerHandle {
     pub fn new(source: Arc<ViewerSource>, params: ModelParams) -> Self {
-        Self { source, params, energy: Arc::default() }
+        Self { source, subcase: 0, params, energy: Arc::default() }
+    }
+
+    pub fn with_subcase(self, subcase: usize) -> Self {
+        Self { subcase, ..self }
+    }
+
+    /// The deck that `handles` were solved from, with only their subcases. `None` if they are from
+    /// different runs.
+    pub fn deck_of(handles: &[&Self]) -> Option<DeckRequest> {
+        let source = &handles.first()?.source;
+        if handles.iter().any(|h| !Arc::ptr_eq(&h.source, source)) {
+            return None;
+        }
+        Some(match &source.model {
+            RetainedModel::Deck(d) => DeckRequest {
+                title: d.title.clone(),
+                sol: d.sol,
+                base_model: d.base_model.clone(),
+                subcases: handles.iter().map(|h| d.subcases.get(h.subcase).cloned()).collect::<Option<_>>()?,
+                parse_warnings: d.parse_warnings.clone(),
+            },
+            RetainedModel::Model(m) => DeckRequest {
+                title: m.title.clone(),
+                sol: 103,
+                base_model: m.clone(),
+                subcases: vec![SubcaseSpec {
+                    id: 1,
+                    label: String::new(),
+                    mpc_sid: None,
+                    spc_sid: None,
+                    method_sid: None,
+                    suport1_sid: None,
+                    // These are added to those of the model, and the other fields replace them.
+                    spcs: Vec::new(),
+                    suports: Vec::new(),
+                    mpcs: m.mpcs.clone(),
+                    eigrl: m.eigrl,
+                    params: m.params,
+                    output_requests: m.output_requests.clone(),
+                }],
+                parse_warnings: Vec::new(),
+            },
+        })
     }
 
     pub fn source(&self) -> &Arc<ViewerSource> {

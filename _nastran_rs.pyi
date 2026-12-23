@@ -263,6 +263,10 @@ def read_bdf_file(path: _StrPath) -> RustModel:
 def read_bdf_str(content: str, *, base_dir: _StrPath | None = None) -> RustModel:
     """Read the model of an in-memory `.bdf` string (`base_dir` resolves relative `INCLUDE`)."""
 
+def model_of_results(results: Sequence[RustSol103Result]) -> RustModel:
+    """Model that `results` were solved from, with only their subcases, to solve it again with other
+    settings and the same solver options. `ValueError` if they are from different runs."""
+
 def write_op2_subcases(path: _StrPath, subcases: Sequence[RustSubcaseResult]) -> None:
     """Write several solved subcases into one `.op2` file."""
 

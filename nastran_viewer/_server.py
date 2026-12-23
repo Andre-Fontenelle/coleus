@@ -38,8 +38,8 @@ def solved_subcases(results: Any) -> list[Subcase]:
 class Solver:
     """Solves the model being shown, in the background, at the request of the page.
 
-    Only for a `RustModel`. It holds the settings that the user changed from those of the deck, and
-    those that the results being shown were solved with.
+    It holds the settings that the user changed from those of the deck, and those that the results
+    being shown were solved with.
     """
 
     def __init__(self, server: ViewerServer) -> None:
@@ -47,21 +47,27 @@ class Solver:
         self._lock = threading.Lock()
         self._token: Any = None
         self.status: dict[str, Any] = {"state": "idle"}
-        first = server.subcases[0].result
-        self.model: Any = None if _is_solved(first) else first
         self.settings: dict[str, Any] = {}
         self.solved_with: dict[str, Any] | None = None
+        # None if the results being shown are from different runs.
+        self.model: Any = server.subcases[0].result
+        if _is_solved(self.model):
+            import _nastran_rs
 
-    def info(self) -> dict[str, Any] | None:
-        if self.model is None:
-            return None
-        error = self.model.setup_error
+            self.solved_with = {}
+            try:
+                self.model = _nastran_rs.model_of_results([s.result for s in server.subcases])
+            except ValueError:
+                self.model = None
+
+    def info(self) -> dict[str, Any]:
+        error = self.model.setup_error if self.model else "the results are from different runs."
         return {
             "settings": self.settings,
             "deck": None if error else self.model.settings,
             "error": _plain(error) if error else None,
             "stale": self.solved_with not in (None, self.settings),
-            "can_reload": self.model.path is not None,
+            "can_reload": self.model is not None and self.model.path is not None,
         }
 
     def start(self) -> None:
@@ -86,7 +92,7 @@ class Solver:
         """Replace the settings that differ from the deck. They count from the next solve on."""
         with self._lock:
             if self.model is None:
-                raise ValueError("these results were not solved here")
+                raise ValueError("the results are from different runs")
             self.model.validate(settings)
             deck = self.model.settings
             self.settings = {k: v for k, v in settings.items() if any(v != d for d in deck[k])}

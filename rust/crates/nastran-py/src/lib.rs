@@ -487,7 +487,7 @@ fn element_info_to_py<'py>(py: Python<'py>, handle: &ViewerHandle, eid: u32) -> 
     Ok(d)
 }
 
-/// Model of a `.bdf` file that was read but not solved, for `nastran_viewer.show`.
+/// Model that can be solved, from a `.bdf` file or from results, for `nastran_viewer.show`.
 #[pyclass(name = "RustModel", module = "_nastran_rs", frozen)]
 pub struct PyModel {
     title: String,
@@ -694,7 +694,8 @@ impl PyModel {
         self.deck_with(&self.settings_from(Some(settings))?).map(|_| ())
     }
 
-    /// Solve the deck as it was read for its modes, with the default options. `settings` replaces
+    /// Solve the deck as it was read for its modes, with the default options or, for a model from
+    /// `model_of_results`, those of that solve. `settings` replaces
     /// values of the deck in all subcases. Without an `EIGRL` card this finds the 10 lowest modes.
     #[pyo3(signature = (settings = None, *, progress = None, cancel_token = None))]
     fn solve(
@@ -705,8 +706,9 @@ impl PyModel {
         cancel_token: Option<PyRef<'_, PyCancellationToken>>,
     ) -> PyResult<Vec<PySubcaseResult>> {
         let deck = Arc::new(self.deck_with(&self.settings_from(settings)?)?);
+        let config = self.handle.source().config().clone();
         let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
-            nastran_sol103::run_sol103_deck_shared(deck, &SolveConfig::default(), tok, sink)
+            nastran_sol103::run_sol103_deck_shared(deck, &config, tok, sink)
         })?;
         wrap_subcases(py, solved)
     }
@@ -871,6 +873,24 @@ fn wrap_subcases(py: Python<'_>, solved: Vec<SubcaseResult>) -> PyResult<Vec<PyS
 
 fn token_of(t: Option<PyRef<'_, PyCancellationToken>>) -> CancellationToken {
     t.map(|t| t.inner.clone()).unwrap_or_default()
+}
+
+/// Model that `results` were solved from, with only their subcases, to solve it again with other
+/// settings. They must be from the same run.
+#[pyfunction]
+fn model_of_results(results: Vec<PyRef<'_, PySol103Result>>) -> PyResult<PyModel> {
+    let handles: Vec<&ViewerHandle> = results.iter().filter_map(|r| r.inner.viewer.as_ref()).collect();
+    let deck = if handles.len() == results.len() { ViewerHandle::deck_of(&handles) } else { None };
+    let deck = deck.ok_or_else(|| PyValueError::new_err("the results are from different runs"))?;
+    Ok(PyModel {
+        title: deck.title.clone(),
+        warnings: deck.parse_warnings.clone(),
+        skipped: Vec::new(),
+        handle: handles[0].clone(),
+        deck: Ok(deck),
+        default_modes: false,
+        path: None,
+    })
 }
 
 /// Write several solved subcases (`RustSubcaseResult` list) into one `.op2` file.
@@ -1330,6 +1350,7 @@ fn _nastran_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_bdf_file, m)?)?;
     m.add_function(wrap_pyfunction!(run_bdf_str, m)?)?;
     m.add_function(wrap_pyfunction!(read_bdf_file, m)?)?;
+    m.add_function(wrap_pyfunction!(model_of_results, m)?)?;
     m.add_function(wrap_pyfunction!(read_bdf_str, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(verify_numpy_abi3, m)?)?;

@@ -331,8 +331,8 @@ pub fn run_sol103_deck_shared(
     let mut out = run_sol103_deck_with_progress(&deck, config, token, progress)?;
     let source = ViewerSource::new(RetainedModel::Deck(deck.clone()), config);
     // Results come back in deck order.
-    for (sc, spec) in out.iter_mut().zip(&deck.subcases) {
-        sc.result.viewer = Some(ViewerHandle::new(source.clone(), spec.params));
+    for (i, (sc, spec)) in out.iter_mut().zip(&deck.subcases).enumerate() {
+        sc.result.viewer = Some(ViewerHandle::new(source.clone(), spec.params).with_subcase(i));
     }
     Ok(out)
 }

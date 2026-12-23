@@ -233,9 +233,12 @@ class RustModel:
         """Packed element table, grids and display topology."""
     def element_info(self, eid: int, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         """Element, property and material values of element `eid`; `KeyError` if there is none."""
-    @property
-    def materials(self) -> list[str]:
+    def materials(self, settings: dict[str, Any] | None = None) -> list[str]:
         """Titles of all materials, such as `"MAT1 3"`."""
+    def properties(self, settings: dict[str, Any] | None = None) -> list[str]:
+        """Titles of all properties, such as `"PSHELL 11"`, also of those without elements."""
+    def incomplete(self, settings: dict[str, Any]) -> dict[str, list[str]]:
+        """The cards added by `settings` that are not complete, and the values that each lacks."""
     def cards_of(self, title: str, settings: dict[str, Any] | None = None) -> list[str]:
         """Titles of a card, such as `"PSHELL 11"`, and of the materials it refers to."""
     def users_of(self, mid: int, settings: dict[str, Any] | None = None) -> list[str]:
@@ -244,8 +247,10 @@ class RustModel:
         self, title: str, settings: dict[str, Any] | None = None
     ) -> list[tuple[str, float | None, float | None, bool, str]]:
         """The values on an element, property or material card as `(name, value, implied, can be blank,
-        kind)`. The value is `None` if it is blank, and `implied` is what the solver then uses. The kind
-        is `"number"`, `"digits"` for components, or `"MAT1"` or `"MAT1 or MAT8"` for material IDs."""
+        kind)`. The value is `None` if it is blank or not set yet, and `implied` is what the solver then uses. The kind
+        is `"number"`, `"digits"` for components, or the cards an ID can refer to, such as `"MAT1 or MAT8"`."""
+    def values_of(self, titles: list[str], settings: dict[str, Any] | None = None) -> dict[str, dict[str, float | None]]:
+        """The values on many cards as `{title: {name: value}}`."""
     def checks(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         """Warnings, mass properties in input units (`None` if unknown) and unconnected grids."""
     @property
@@ -269,7 +274,9 @@ class RustModel:
     ) -> list[RustSubcaseResult]:
         """Solve the deck as it was read for its modes; the 10 lowest if it has no `EIGRL`.
         `settings` replaces values of the deck in all subcases. Its `cards` replaces values on
-        element, property and material cards, as in `{"MAT1 1": {"E": 7e10}}`; `None` makes one blank."""
+        element, property and material cards, as in `{"MAT1 1": {"E": 7e10}}`; `None` makes one blank.
+        Its `added` holds the titles of new property and material cards, each with the number of plies
+        for a `PCOMP` and 0 for others, as in `{"MAT1 5": 0}`. Their values go in `cards`."""
 
 def read_bdf_file(path: _StrPath) -> RustModel:
     """Read the model of a `.bdf` file for any solution. It does not have to be ready to solve."""

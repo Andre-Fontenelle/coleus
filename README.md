@@ -500,7 +500,9 @@ These commands (Cmd+K) solve it. For results passed in from Python, they solve t
 
 - **Solve for modes (SOL 103)** solves the deck with its constraints and `EIGRL`, and shows the modes. Without an `EIGRL` card it finds the 10 lowest.
 - **Solution settings** lists the number of modes, frequency range, title and the `PARAM`s `WTMASS`, `COUPMASS`, `AUTOSPC`, `K6ROT` and `GRDPNT`. Changes apply to all subcases from the next solve on. They last while the viewer runs, and the file is never changed.
-- **Edit property**, **Edit material** and **Edit element** find a card by its ID and list its values, such as `T`, `E`, `RHO` or `ZOFFS`. Properties and `CONROD`s list those of their materials too, and can refer to another material of the file. Changed values count from the next solve on, like the settings, and show the original next to them. A change to a material applies to everything that uses it. The grids, property and coordinate systems of an element cannot be changed.
+- **Edit property**, **Edit material** and **Edit element** find a card by its ID and list its values, such as `T`, `E`, `RHO` or `ZOFFS`. Properties and `CONROD`s list those of their materials too, and can refer to another material of the file. Changed values count from the next solve on, like the settings, and show the original next to them. A change to a material applies to everything that uses it. The grids and coordinate systems of an element cannot be changed.
+- **Add property** and **Add material** create a card, blank or as a copy of another one, and go on to its values. A new material can be chosen as the `MID` of a property. New cards exist only in the viewer and are not written to the file.
+- **Assign property** gives a property to all elements of another one, or to those with the IDs you type, such as `1-50, 77`. For a single element, choose it as the `PID` in **Edit element**.
 - **Reload file** reads the file again after you edit it, and drops the results and changed settings. It is only there for a model opened from a file.
 
 From Python, `_nastran_rs.read_bdf_file("wing.bdf").solve({"modes": 20, "cards": {"MAT1 1": {"E": 7e10}}})` does the same.

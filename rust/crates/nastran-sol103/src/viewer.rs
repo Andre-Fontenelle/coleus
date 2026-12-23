@@ -17,7 +17,7 @@ use nastran_linalg::{ElemEval, assemble_batched_ema};
 use rayon::prelude::*;
 
 use crate::Sol103Result;
-use crate::edit::{CardEdit, edited};
+use crate::edit::{Changes, edited};
 use crate::gpwg::{GpwgResult, compute_gpwg};
 use crate::viz::solid_faces;
 
@@ -82,10 +82,10 @@ impl ViewerSource {
     }
 
     /// The same source with other values on the cards of its model, sharing the display data.
-    pub fn with_values(&self, edits: &[CardEdit]) -> Result<Arc<Self>, String> {
+    pub fn with_values(&self, changes: &Changes) -> Result<Arc<Self>, String> {
         let data = self.data().map_err(|e| e.to_string())?;
         Ok(Arc::new(Self {
-            model: RetainedModel::Model(Arc::new(edited(&self.model, edits)?)),
+            model: RetainedModel::Model(Arc::new(edited(&self.model, changes)?)),
             config: self.config.clone(),
             data: OnceLock::from(data),
             build: Mutex::new(()),

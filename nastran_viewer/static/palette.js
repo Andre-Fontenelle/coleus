@@ -12,6 +12,7 @@
 //   prompt     what to type while the options are listed, if it is not the title
 //   input      asks for a text: `{ value, hint, save }`, with functions for the text to start from and
 //              for what to do with the new one. If `save` throws, its message is shown instead of closing.
+//              It can return the commands that lead to another list to show next.
 //   stay       true to keep the list open after `run`, for example to change more
 //   back       true to return to the list before this one after `run`, for options that set a value
 //   keys       shortcut such as "Mod+Shift+O"; "Mod" is Cmd on a Mac and Ctrl elsewhere. The last
@@ -108,8 +109,8 @@ export function createPalette(dialog, commands, search, openKeys) {
     if (busy) return;
     busy = true;
     try {
-      await step();
-      if (dialog.open) show(to, selected);
+      const next = await step();
+      if (dialog.open) show(Array.isArray(next) ? next : to, selected);
     } catch (e) {
       say(e.message, true);
     } finally {

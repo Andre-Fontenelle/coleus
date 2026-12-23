@@ -5,6 +5,7 @@ import http.client
 import json
 import math
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -631,10 +632,10 @@ def test_every_value_of_every_card_can_be_set() -> None:
         model = _nastran_rs.read_bdf_file(DECKS / f"viewer_{name}.bdf")
         info, elements = model.viewer_info(), mesh_of(model)
         titles = [f"{info['types'][t]} {i}" for t, i in zip(elements["elem_type"], elements["elem_ids"], strict=True)]
-        titles += [f"{card} {pid}" for card, pid in info["properties"]] + model.materials
+        titles += [f"{card} {pid}" for card, pid in info["properties"]] + model.materials()
         for title in titles:
-            for field, value, _, can_be_blank, kind in model.card_values(title):
-                new = {"MAT1": 1, "MAT1 or MAT8": 1, "digits": 5, "number": 0.25}[kind]
+            for field, old, _, can_be_blank, kind in model.card_values(title):
+                new = {"MAT1": 1, "MAT1 or MAT8": 1, "digits": 5, "number": 0.25}.get(kind, old)
                 changed = {v[0]: v[1] for v in model.card_values(title, {"cards": {title: {field: new}}})}
                 assert changed == {v[0]: v[1] for v in model.card_values(title)} | {field: new}, (title, field)
                 if can_be_blank and field != "MID1":
@@ -645,7 +646,8 @@ def test_card_values() -> None:
     model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
     assert model.cards_of("PCOMP 12") == ["PCOMP 12", "MAT8 2"]
     assert model.users_of(1) == ["PSHELL 11"]
-    assert model.materials == ["MAT1 1", "MAT8 2"]
+    assert model.properties() == ["PSHELL 11", "PCOMP 12"]
+    assert model.materials() == ["MAT1 1", "MAT8 2"]
     assert _nastran_rs.read_bdf_file(DECKS / "viewer_lines.bdf").users_of(1) == ["CONROD 6", "PBAR 1"]
     g = 7e10 / 2.66
     assert model.card_values("MAT1 1")[1] == ("G", None, pytest.approx(g), True, "number")
@@ -666,6 +668,125 @@ def test_card_values() -> None:
             model.validate({"cards": cards})
     with pytest.raises(KeyError):
         model.cards_of("PSHELL 99")
+
+
+@pytest.mark.parametrize(
+    ("name", "element", "old", "new", "added", "cards"),
+    [
+        ("lines", "CBAR 1", "CBAR,1,1,", "PBAR,50,60,2.-3,3.-7,2.-7,4.-7\nMAT1,60,1.+11,,.25,5000.\nCBAR,1,50,",
+         {"MAT1 60": 0, "PBAR 50": 0},
+         {"MAT1 60": {"E": 1e11, "NU": 0.25, "RHO": 5000}, "PBAR 50": {"MID": 60, "A": 2e-3, "I1": 3e-7, "I2": 2e-7, "J": 4e-7}}),
+        ("lines", "CBEAM 3", "CBEAM,3,2,", "PBEAM,50,1,2.-3,3.-7,2.-7,0.,4.-7\nCBEAM,3,50,",
+         {"PBEAM 50": 0}, {"PBEAM 50": {"MID": 1, "A": 2e-3, "I1": 3e-7, "I2": 2e-7, "J": 4e-7}}),
+        ("lines", "CROD 5", "CROD,5,3,", "PROD,50,1,9.-4\nCROD,5,50,", {"PROD 50": 0}, {"PROD 50": {"MID": 1, "A": 9e-4}}),
+        ("lines", "CELAS1 7", "CELAS1,7,4,", "PELAS,50,9.+5\nCELAS1,7,50,", {"PELAS 50": 0}, {"PELAS 50": {"K": 9e5}}),
+        ("lines", "CBUSH 9", "CBUSH,9,5,", "PBUSH,50,K,1.+5,,2.+5\nCBUSH,9,50,", {"PBUSH 50": 0}, {"PBUSH 50": {"K1": 1e5, "K3": 2e5}}),
+        ("shells", "CQUAD4 103", "CQUAD4,103,12,", "PSHELL,50,1,.03,1,,1\nCQUAD4,103,50,",
+         {"PSHELL 50": 0}, {"PSHELL 50": {"MID1": 1, "MID2": 1, "MID3": 1, "T": 0.03}}),
+        ("shells", "CQUAD4 101", "CQUAD4,101,11,",
+         "PCOMP,50\n,3,.01,0.,,2,.02,90.\nMAT8,3,9.+10,8.+9,.25,4.+9\nCQUAD4,101,50,",
+         {"MAT8 3": 0, "PCOMP 50": 2},
+         {"MAT8 3": {"E1": 9e10, "E2": 8e9, "NU12": 0.25, "G12": 4e9},
+          "PCOMP 50": {"Ply 1 MID": 3, "Ply 1 T": 0.01, "Ply 2 MID": 2, "Ply 2 T": 0.02, "Ply 2 THETA": 90}}),
+        ("solids", None, "CHEXA,", "PSOLID,50,2\nCHEXA,", {"PSOLID 50": 0}, {"PSOLID 50": {"MID": 2}}),
+    ],
+)
+def test_new_cards_are_like_those_in_a_file(name, element, old, new, added, cards) -> None:
+    deck = (DECKS / f"viewer_{name}.bdf").read_text()
+    model = _nastran_rs.read_bdf_str(deck)
+    if element is None:  # the first solid
+        eid, pid = re.search(r"^CHEXA,(\d+),(\d+),", deck, re.MULTILINE).groups()
+        assert pid != "50"
+        element, old, new = f"CHEXA {eid}", f"CHEXA,{eid},{pid},", f"PSOLID,50,2\nCHEXA,{eid},50,"
+    assert deck.count(old) == 1
+    file = _nastran_rs.read_bdf_str(deck.replace(old, new))
+    changes = {"added": added, "cards": cards | {element: {"PID": 50}}}
+    assert model.incomplete(changes) == {}
+    for title in added:
+        assert model.card_values(title, changes) == file.card_values(title)
+    assert model.element_info(int(element.split()[1]), changes) == file.element_info(int(element.split()[1]))
+    result, expected = model.solve(changes)[0].result, file.solve()[0].result
+    assert np.allclose(result.frequencies_hz, expected.frequencies_hz, rtol=1e-9, atol=1e-3)
+    assert not np.allclose(result.frequencies_hz, model.solve()[0].result.frequencies_hz, rtol=1e-7, atol=1e-3)
+    assert result.viewer_info()["properties"] == file.viewer_info()["properties"]
+    # Not used yet, it changes nothing.
+    unused = model.solve({"added": added, "cards": cards})[0].result
+    assert np.array_equal(unused.frequencies_hz, model.solve()[0].result.frequencies_hz)
+
+
+def test_new_cards_must_be_complete_and_have_a_free_id() -> None:
+    model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
+    kinds = ["PBAR", "PBEAM", "PROD", "PELAS", "PBUSH", "PSHELL", "PCOMP", "PSOLID"]
+    added = {f"{card} {50 + i}": 2 for i, card in enumerate(kinds)} | {"MAT1 50": 0, "MAT8 51": 0}
+    assert model.incomplete({"added": added}) == {
+        "PBAR 50": ["MID", "A", "I1", "I2", "J"], "PBEAM 51": ["MID", "A", "I1", "I2", "J"], "PROD 52": ["MID", "A"],
+        "PELAS 53": ["K"], "PSHELL 55": ["MID1 or MID2", "T"], "PCOMP 56": ["Ply 1 MID", "Ply 1 T", "Ply 2 MID", "Ply 2 T"],
+        "PSOLID 57": ["MID"], "MAT1 50": ["E", "NU"], "MAT8 51": ["E1", "E2", "NU12", "G12"],
+    }
+    assert model.materials({"added": added}) == ["MAT1 1", "MAT8 2", "MAT1 50", "MAT8 51"]
+    json.dumps([model.card_values(t, {"added": added}) for t in added], allow_nan=False)
+    with pytest.raises(ValueError, match="MAT1 50 has no E, NU yet"):
+        model.solve({"added": {"MAT1 50": 0}})
+    for changes, message in [
+        ({"added": {"MAT8 1": 0}}, "taken by MAT1 1"),
+        ({"added": {"PSHELL 12": 0}}, "taken by PCOMP 12"),
+        ({"added": {"PSHELL 0": 0}}, "from 1 to"),
+        ({"added": {"PCOMP 50": 0}}, "number of plies"),
+        ({"added": {"CQUAD4 50": 0}}, "Cannot add"),
+        ({"added": {"MAT1 50": 0}, "cards": {"PSHELL 11": {"MID1": 50}}}, "MID1 of PSHELL 11 cannot be 50: MAT1 50 has no E, NU yet"),
+        ({"added": {"PSHELL 50": 0}, "cards": {"CQUAD4 101": {"PID": 50}}}, "PSHELL 50 has no MID1 or MID2, T yet"),
+        ({"added": {"PBAR 50": 0}, "cards": {"CQUAD4 101": {"PID": 50}}}, "PID of CQUAD4 101 must be the ID of a PSHELL or PCOMP"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            model.validate(changes)
+
+
+def test_add_property_from_the_page() -> None:
+    with nastran_viewer.show(solve("shells"), block=False, open_browser=False) as viewer:
+        def change(settings: dict) -> dict:
+            status, answer = post(viewer.url + "api/settings", settings)
+            assert status == 200, answer
+            return answer["model"]
+
+        model = change({"added": {"PSHELL 50": 0}, "cards": {"PSHELL 50": {}}})
+        assert model["settings"] == {"added": {"PSHELL 50": 0}} and model["stale"]
+        assert model["incomplete"] == {"PSHELL 50": ["MID1 or MID2", "T"]}
+        assert model["properties"] == ["PSHELL 11", "PCOMP 12", "PSHELL 50"]
+        card = json.loads(get(viewer.url + "api/card/PSHELL/50")[2])[0]
+        assert card["added"] and all(v["value"] == v["deck"] for v in card["values"])
+        post(viewer.url + "api/solve")
+        assert wait_for_solve(viewer.url) == {"state": "failed", "error": "PSHELL 50 has no MID1 or MID2, T yet."}
+        values = {"MID1": 1, "MID2": 1, "MID3": 1, "T": 0.02}
+        model = change({"added": {"PSHELL 50": 0}, "cards": {"PSHELL 50": values, "CQUAD4 101": {"PID": 50}}})
+        assert model["incomplete"] == {} and model["edited"] == ["CQUAD4 101", "PSHELL 50"]
+        assert model["regrouped"] == [[101, "PSHELL 50"]]
+        post(viewer.url + "api/solve")
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        assert ["PSHELL", 50] in json.loads(get(viewer.url + "api/0/tables")[2])["properties"]
+        assert json.loads(get(viewer.url + "api/info")[2])["model"]["regrouped"] == []  # the mesh has it now
+        model = change({})
+        assert model["properties"] == ["PSHELL 11", "PCOMP 12"] and model["regrouped"] == [[101, "PSHELL 11"]]
+        assert change({"cards": {"CQUAD4 101": {"PID": 12}}})["regrouped"] == [[101, "PCOMP 12"]]
+
+
+def test_assign_property_to_all_elements_of_another() -> None:
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    model = _nastran_rs.read_bdf_str(deck)
+    replaced = re.findall(r"^(CQUAD4|CTRIA3),(\d+),12,", deck, re.MULTILINE)
+    cards = {f"{card} {eid}": {"PID": 11} for card, eid in replaced}
+    assert len(cards) > 8 and {card for card, _ in replaced} == {"CQUAD4", "CTRIA3"}
+    file = _nastran_rs.read_bdf_str(re.sub(r"^(CQUAD4|CTRIA3),(\d+),12,", r"\1,\2,11,", deck, flags=re.MULTILINE))
+    result, expected = model.solve({"cards": cards})[0].result, file.solve()[0].result
+    assert np.allclose(result.frequencies_hz, expected.frequencies_hz, rtol=1e-9, atol=1e-3)
+    assert {v["PID"] for v in model.values_of(list(cards)).values()} == {12}
+    assert {v["PID"] for v in model.values_of(list(cards), {"cards": cards}).values()} == {11}
+    with pytest.raises(KeyError):
+        model.values_of(["CQUAD4 999"])
+    with nastran_viewer.show(model, block=False, open_browser=False) as viewer:
+        shown = post(viewer.url + "api/settings", {"cards": cards})[1]["model"]
+        assert sorted(shown["regrouped"]) == sorted([int(eid), "PSHELL 11"] for _, eid in replaced)
+        back = {title: {"PID": 12} for title in cards}
+        assert post(viewer.url + "api/settings", {"cards": back})[1]["model"]["settings"] == {}
 
 
 def test_edit_property_from_the_page() -> None:

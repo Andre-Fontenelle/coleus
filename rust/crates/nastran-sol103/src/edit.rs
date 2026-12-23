@@ -1,10 +1,12 @@
 //! Reading and changing the values on element, property and material cards, for solving a model
-//! again. Grids, properties and coordinate systems of elements cannot be changed, so what is drawn
-//! stays the same.
+//! again, and adding property and material cards. Grids and coordinate systems of elements cannot be
+//! changed, so the shape of the model stays the same.
+
+use std::collections::HashMap;
 
 use nastran_core::{
-    CBar, CBeam, CBush, CElas, CQuad4, CRod, CTria3, Conm2, CornerThickness, Mat1, Mat8, Model, Orient, PBar, PBeam,
-    PBush, PComp, PElas, PRod, PShell, PSolid, Rbe2, Rbe3, ShellOrient,
+    CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CornerThickness, Mat1, Mat8, Model, Orient, PBar, PBeam,
+    PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbe2, Rbe3, ShellOrient,
 };
 
 /// A card, copied out of the model. Elements come with their position in the model.
@@ -29,8 +31,7 @@ enum AnyCard {
     Conm2(usize, Conm2),
     Rbe2(usize, Rbe2),
     Rbe3(usize, Rbe3),
-    /// A solid element, which has no values of its own.
-    CSolid,
+    CSolid(usize, CSolid),
 }
 
 #[derive(Copy, Clone)]
@@ -40,36 +41,38 @@ enum Rule {
     NotNegative,
     /// Poisson's ratio of an isotropic material.
     Nu,
-    /// ID of a `MAT1`.
-    Mat1,
-    /// ID of a `MAT1` or `MAT8`.
-    ShellMat,
+    /// ID of one of these cards.
+    Card(&'static str),
     /// Components as digits, such as 123.
     Digits,
 }
 
 impl Rule {
-    fn check(self, v: f64, model: &Model) -> Result<(), &'static str> {
-        let id = v as u32;
-        let mat1 = f64::from(id) == v && model.materials.contains_key(&id);
+    fn check(self, v: f64, model: &Model) -> Result<(), String> {
         let (ok, what) = match self {
             Self::Any => (true, "a number"),
             Self::Positive => (v > 0.0, "above 0"),
             Self::NotNegative => (v >= 0.0, "0 or above"),
             Self::Nu => (v > -1.0 && v <= 0.5, "above -1 and at most 0.5"),
-            Self::Mat1 => (mat1, "the ID of a MAT1"),
-            Self::ShellMat => {
-                (mat1 || (f64::from(id) == v && model.mat8s.contains_key(&id)), "the ID of a MAT1 or MAT8")
-            }
             Self::Digits => (digits(v).is_some(), "different digits from 1 to 6, such as 123"),
+            Self::Card(cards) => {
+                let id = v as u32;
+                let mut found = cards.split(" or ").filter(|_| f64::from(id) == v);
+                let found = found.find_map(|card| Some((card, AnyCard::get(model, card, id)?)));
+                let (card, mut found) = found.ok_or_else(|| format!("must be the ID of a {cards} of the model"))?;
+                let missing = found.missing();
+                if missing.is_empty() {
+                    return Ok(());
+                }
+                return Err(format!("cannot be {id}: {card} {id} has no {} yet", missing.join(", ")));
+            }
         };
-        if ok && v.is_finite() { Ok(()) } else { Err(what) }
+        if ok && v.is_finite() { Ok(()) } else { Err(format!("must be {what}")) }
     }
 
     fn kind(self) -> &'static str {
         match self {
-            Self::Mat1 => "MAT1",
-            Self::ShellMat => "MAT1 or MAT8",
+            Self::Card(cards) => cards,
             Self::Digits => "digits",
             _ => "number",
         }
@@ -94,6 +97,7 @@ fn from_digits(comps: impl IntoIterator<Item = u8>) -> Option<f64> {
 }
 
 enum Slot<'a> {
+    /// `NaN` while it is not set on a new card, and 0 for an ID.
     Real(&'a mut f64),
     /// Can be blank, for which the solver uses the second value, if there is one.
     Blank(&'a mut Option<f64>, Option<f64>),
@@ -107,9 +111,9 @@ enum Slot<'a> {
 impl Slot<'_> {
     fn get(&self) -> Option<f64> {
         match self {
-            Self::Real(v) => Some(**v),
+            Self::Real(v) => Some(**v).filter(|v| !v.is_nan()),
             Self::Blank(v, _) => **v,
-            Self::Id(v) => Some(f64::from(**v)),
+            Self::Id(v) => Some(f64::from(**v)).filter(|v| *v > 0.0),
             Self::BlankId(v) => v.map(f64::from),
             Self::Comps(v) => from_digits(v.iter().copied()),
             Self::Pins(v) => from_digits((1..=6u8).filter(|c| **v & (1 << (c - 1)) != 0)),
@@ -145,7 +149,7 @@ struct Field<'a> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldValue {
     pub name: String,
-    /// `None` if it is blank.
+    /// `None` if it is blank, or not set yet.
     pub value: Option<f64>,
     /// What the solver uses for a blank, if that is a number.
     pub implied: Option<f64>,
@@ -162,11 +166,110 @@ pub struct CardEdit {
     pub values: Vec<(String, Option<f64>)>,
 }
 
+/// A new property or material card.
+#[derive(Clone, Debug)]
+pub struct NewCard {
+    pub card: String,
+    pub id: u32,
+    /// Number of plies of a `PCOMP`.
+    pub plies: usize,
+}
+
+/// What to change in a model.
+#[derive(Clone, Debug, Default)]
+pub struct Changes {
+    pub added: Vec<NewCard>,
+    pub cards: Vec<CardEdit>,
+}
+
+impl Changes {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.cards.is_empty()
+    }
+}
+
+/// Where to look for an element first.
+struct Find(Option<usize>);
+
+impl Find {
+    fn element<T: Clone>(&self, all: &[T], ok: impl Fn(&T) -> bool) -> Option<(usize, T)> {
+        let i = self.0.filter(|&i| all.get(i).is_some_and(&ok)).or_else(|| all.iter().position(&ok))?;
+        Some((i, all[i].clone()))
+    }
+}
+
+/// Position of each element among those of its type, for finding many of them.
+fn positions(model: &Model) -> HashMap<u32, usize> {
+    let mut out = HashMap::new();
+    out.extend(model.cbars.iter().enumerate().map(|(i, e)| (e.eid, i)));
+    out.extend(model.cbeams.iter().enumerate().map(|(i, e)| (e.eid, i)));
+    out.extend(model.crods.iter().enumerate().map(|(i, e)| (e.eid, i)));
+    out.extend(model.celas.iter().enumerate().map(|(i, e)| (e.eid, i)));
+    out.extend(model.cbushes.iter().enumerate().map(|(i, e)| (e.eid, i)));
+    out.extend(model.cquad4s.iter().enumerate().map(|(i, e)| (e.eid, i)));
+    out.extend(model.ctria3s.iter().enumerate().map(|(i, e)| (e.eid, i)));
+    out.extend(model.csolids.iter().enumerate().map(|(i, e)| (e.eid, i)));
+    out
+}
+
+/// Materials come first, then properties, then elements, as each can refer to those before it.
+fn order(card: &str) -> usize {
+    ["MAT", "P"].iter().position(|start| card.starts_with(start)).unwrap_or(2)
+}
+
+const PROPERTIES: [&str; 8] = ["PBAR", "PBEAM", "PROD", "PELAS", "PBUSH", "PSHELL", "PCOMP", "PSOLID"];
+const MATERIALS: [&str; 2] = ["MAT1", "MAT8"];
+
 impl AnyCard {
+    /// A card with the defaults of NASTRAN, on which the fields without a default are not set.
+    fn new(NewCard { card, id, plies }: &NewCard) -> Option<Self> {
+        const NO: f64 = f64::NAN;
+        let id = *id;
+        Some(match card.as_str() {
+            "MAT1" => Self::Mat1(Mat1 { mid: id, e: NO, g: None, nu: NO, rho: 0.0 }),
+            "MAT8" => {
+                Self::Mat8(Mat8 { mid: id, e1: NO, e2: NO, nu12: NO, g12: NO, g1z: None, g2z: None, rho: 0.0 })
+            }
+            "PBAR" => Self::PBar(PBar {
+                pid: id,
+                mid: 0,
+                area: NO,
+                iz: NO,
+                iy: NO,
+                j: NO,
+                k1: None,
+                k2: None,
+                nsm: 0.0,
+                i12: 0.0,
+            }),
+            "PBEAM" => Self::PBeam(PBeam { k1: 1.0, k2: 1.0, ..PBeam::simple(id, 0, NO, NO, NO, NO) }),
+            "PROD" => Self::PRod(PRod { pid: id, mid: 0, area: NO, j: 0.0, nsm: 0.0 }),
+            "PELAS" => Self::PElas(PElas { pid: id, k: NO, ge: 0.0 }),
+            "PBUSH" => Self::PBush(PBush { pid: id, k: [0.0; 6], m: 0.0 }),
+            "PSHELL" => Self::PShell(PShell { mid1: None, mid2: None, mid3: None, ..PShell::isotropic(id, 0, NO) }),
+            "PCOMP" => {
+                let ply = Ply { mid: 0, t: NO, theta_deg: 0.0 };
+                Self::PComp(PComp { pid: id, z0: None, nsm: 0.0, plies: vec![ply; *plies] })
+            }
+            "PSOLID" => Self::PSolid(PSolid { pid: id, mid: 0 }),
+            _ => return None,
+        })
+    }
+
+    /// Names of the fields that must be set but are not.
+    fn missing(&mut self) -> Vec<String> {
+        let no_material = matches!(self, Self::PShell(c) if c.mid1.is_none() && c.mid2.is_none());
+        let fields = self.fields().into_iter().filter(|f| f.slot.get().is_none() && !f.slot.can_be_blank());
+        no_material.then(|| "MID1 or MID2".to_string()).into_iter().chain(fields.map(|f| f.name)).collect()
+    }
+
     fn get(model: &Model, card: &str, id: u32) -> Option<Self> {
-        fn find<T: Clone>(all: &[T], ok: impl Fn(&T) -> bool) -> Option<(usize, T)> {
-            all.iter().position(ok).map(|i| (i, all[i].clone()))
-        }
+        Self::get_at(model, card, id, None)
+    }
+
+    /// `at` is where an element probably is, which saves a search.
+    fn get_at(model: &Model, card: &str, id: u32, at: Option<usize>) -> Option<Self> {
+        let find = Find(at);
         Some(match card {
             "MAT1" => Self::Mat1(*model.materials.get(&id)?),
             "MAT8" => Self::Mat8(*model.mat8s.get(&id)?),
@@ -178,22 +281,20 @@ impl AnyCard {
             "PSHELL" => Self::PShell(*model.pshells.get(&id)?),
             "PCOMP" => Self::PComp(model.pcomps.get(&id)?.clone()),
             "PSOLID" => Self::PSolid(*model.psolids.get(&id)?),
-            "CBAR" => find(&model.cbars, |e| e.eid == id).map(|(i, e)| Self::CBar(i, e))?,
-            "CBEAM" => find(&model.cbeams, |e| e.eid == id).map(|(i, e)| Self::CBeam(i, e))?,
-            "CROD" => find(&model.crods, |e| e.eid == id && e.pid.is_some()).map(|(i, e)| Self::CRod(i, e))?,
-            "CONROD" => find(&model.crods, |e| e.eid == id && e.pid.is_none()).map(|(i, e)| Self::CRod(i, e))?,
-            "CELAS1" => find(&model.celas, |e| e.eid == id && e.pid.is_some()).map(|(i, e)| Self::CElas(i, e))?,
-            "CELAS2" => find(&model.celas, |e| e.eid == id && e.pid.is_none()).map(|(i, e)| Self::CElas(i, e))?,
-            "CBUSH" => find(&model.cbushes, |e| e.eid == id).map(|(i, e)| Self::CBush(i, e))?,
-            "CQUAD4" => find(&model.cquad4s, |e| e.eid == id).map(|(i, e)| Self::CQuad4(i, e))?,
-            "CTRIA3" => find(&model.ctria3s, |e| e.eid == id).map(|(i, e)| Self::CTria3(i, e))?,
-            "CONM2" => find(&model.conm2s, |e| e.eid == id).map(|(i, e)| Self::Conm2(i, e))?,
-            "RBE2" => find(&model.rbe2s, |e| e.eid == id).map(|(i, e)| Self::Rbe2(i, e))?,
-            "RBE3" => find(&model.rbe3s, |e| e.eid == id).map(|(i, e)| Self::Rbe3(i, e))?,
-            _ => {
-                let mut solids = model.csolids.iter();
-                solids.find(|e| e.eid == id && e.kind.card_name() == card).map(|_| Self::CSolid)?
-            }
+            "CBAR" => find.element(&model.cbars, |e| e.eid == id).map(|(i, e)| Self::CBar(i, e))?,
+            "CBEAM" => find.element(&model.cbeams, |e| e.eid == id).map(|(i, e)| Self::CBeam(i, e))?,
+            "CROD" => find.element(&model.crods, |e| e.eid == id && e.pid.is_some()).map(|(i, e)| Self::CRod(i, e))?,
+            "CONROD" => find.element(&model.crods, |e| e.eid == id && e.pid.is_none()).map(|(i, e)| Self::CRod(i, e))?,
+            "CELAS1" => find.element(&model.celas, |e| e.eid == id && e.pid.is_some()).map(|(i, e)| Self::CElas(i, e))?,
+            "CELAS2" => find.element(&model.celas, |e| e.eid == id && e.pid.is_none()).map(|(i, e)| Self::CElas(i, e))?,
+            "CBUSH" => find.element(&model.cbushes, |e| e.eid == id).map(|(i, e)| Self::CBush(i, e))?,
+            "CQUAD4" => find.element(&model.cquad4s, |e| e.eid == id).map(|(i, e)| Self::CQuad4(i, e))?,
+            "CTRIA3" => find.element(&model.ctria3s, |e| e.eid == id).map(|(i, e)| Self::CTria3(i, e))?,
+            "CONM2" => find.element(&model.conm2s, |e| e.eid == id).map(|(i, e)| Self::Conm2(i, e))?,
+            "RBE2" => find.element(&model.rbe2s, |e| e.eid == id).map(|(i, e)| Self::Rbe2(i, e))?,
+            "RBE3" => find.element(&model.rbe3s, |e| e.eid == id).map(|(i, e)| Self::Rbe3(i, e))?,
+            _ => find.element(&model.csolids, |e| e.eid == id && e.kind.card_name() == card)
+                .map(|(i, e)| Self::CSolid(i, e))?,
         })
     }
 
@@ -219,31 +320,17 @@ impl AnyCard {
             Self::Conm2(i, e) => model.conm2s[i] = e,
             Self::Rbe2(i, e) => model.rbe2s[i] = e,
             Self::Rbe3(i, e) => model.rbe3s[i] = e,
-            Self::CSolid => {}
+            Self::CSolid(i, e) => model.csolids[i] = e,
         }
     }
 
     /// Materials the card refers to, each once.
     fn materials(&mut self) -> Vec<u32> {
-        let ids = self.fields().into_iter().filter_map(|f| match f.slot {
-            Slot::Id(v) => Some(*v),
-            Slot::BlankId(v) => *v,
-            _ => None,
-        });
-        let mut mids: Vec<u32> = ids.collect();
+        let ids = self.fields().into_iter().filter(|f| f.rule.kind().starts_with("MAT")).filter_map(|f| f.slot.get());
+        let mut mids: Vec<u32> = ids.map(|v| v as u32).collect();
         mids.sort_unstable();
         mids.dedup();
         mids
-    }
-
-    /// Whether the values make sense together.
-    fn check(&self) -> Result<(), String> {
-        match self {
-            Self::PShell(c) if c.mid1.is_none() && c.mid2.is_none() => {
-                Err("MID1 and MID2 cannot both be blank.".into())
-            }
-            _ => Ok(()),
-        }
     }
 
     /// The values on the card, named and ordered as in the viewer's list of values.
@@ -256,10 +343,13 @@ impl AnyCard {
             Field { name: name.into(), slot: Slot::Blank(v, implied), rule }
         }
         fn mid(v: &mut u32) -> Field<'_> {
-            Field { name: "MID".into(), slot: Slot::Id(v), rule: Rule::Mat1 }
+            Field { name: "MID".into(), slot: Slot::Id(v), rule: Rule::Card("MAT1") }
+        }
+        fn pid<'a>(v: &'a mut u32, cards: &'static str) -> Field<'a> {
+            Field { name: "PID".into(), slot: Slot::Id(v), rule: Rule::Card(cards) }
         }
         fn shell_mid<'a>(name: &str, v: &'a mut Option<u32>) -> Field<'a> {
-            Field { name: name.into(), slot: Slot::BlankId(v), rule: Rule::ShellMat }
+            Field { name: name.into(), slot: Slot::BlankId(v), rule: Rule::Card("MAT1 or MAT8") }
         }
         fn comps(name: impl Into<String>, v: &mut Vec<u8>) -> Field<'_> {
             Field { name: name.into(), slot: Slot::Comps(v), rule: Digits }
@@ -274,12 +364,13 @@ impl AnyCard {
         const WA: [&str; 3] = ["W1A", "W2A", "W3A"];
         const WB: [&str; 3] = ["W1B", "W2B", "W3B"];
         fn shell<'a>(
+            id: &'a mut u32,
             orient: &'a mut ShellOrient,
             zoffs: &'a mut f64,
             t: &'a mut CornerThickness,
             corners: usize,
         ) -> Vec<Field<'a>> {
-            let mut out = Vec::new();
+            let mut out = vec![pid(id, "PSHELL or PCOMP")];
             if let ShellOrient::Theta(theta) = orient {
                 out.push(real("THETA", theta, Any));
             }
@@ -289,6 +380,7 @@ impl AnyCard {
             out.extend(t.map(|(k, t)| blank(&format!("T{}{unit}", k + 1), t, None, Positive)));
             out
         }
+        let is_bar = matches!(self, Self::CBar(..));
         match self {
             Self::Mat1(c) => {
                 let g = Mat1 { g: None, ..*c }.shear_modulus().ok();
@@ -364,7 +456,7 @@ impl AnyCard {
                 let t: f64 = c.plies.iter().map(|p| p.t).sum();
                 let mut out = vec![blank("Z0", &mut c.z0, Some(-0.5 * t), Any), real("NSM", &mut c.nsm, Any)];
                 for (i, ply) in c.plies.iter_mut().enumerate() {
-                    let (slot, rule) = (Slot::Id(&mut ply.mid), Rule::ShellMat);
+                    let (slot, rule) = (Slot::Id(&mut ply.mid), Rule::Card("MAT1 or MAT8"));
                     out.push(Field { name: format!("Ply {} MID", i + 1), slot, rule });
                     out.push(real(format!("Ply {} T", i + 1), &mut ply.t, Positive));
                     out.push(real(format!("Ply {} THETA", i + 1), &mut ply.theta_deg, Any));
@@ -372,21 +464,28 @@ impl AnyCard {
                 out
             }
             Self::PSolid(c) => vec![mid(&mut c.mid)],
-            Self::CBar(_, CBar { v, pa, pb, wa, wb, .. }) | Self::CBeam(_, CBeam { v, pa, pb, wa, wb, .. }) => {
+            Self::CBar(_, CBar { pid: id, v, pa, pb, wa, wb, .. })
+            | Self::CBeam(_, CBeam { pid: id, v, pa, pb, wa, wb, .. }) => {
+                let pid = pid(id, if is_bar { "PBAR" } else { "PBEAM" });
                 let pins = [pins("PA", pa), pins("PB", pb)];
-                vector(X, v).chain(pins).chain(vector(WA, wa)).chain(vector(WB, wb)).collect()
+                std::iter::once(pid).chain(vector(X, v)).chain(pins).chain(vector(WA, wa)).chain(vector(WB, wb)).collect()
             }
-            Self::CRod(_, e) => e.inline.as_mut().filter(|_| e.pid.is_none()).map_or_else(Vec::new, |c| {
-                vec![
+            Self::CRod(_, e) => match (&mut e.pid, &mut e.inline) {
+                (Some(id), _) => vec![pid(id, "PROD")],
+                (None, Some(c)) => vec![
                     mid(&mut c.mid),
                     real("A", &mut c.area, NotNegative),
                     real("J", &mut c.j, NotNegative),
                     real("NSM", &mut c.nsm, Any),
-                ]
-            }),
-            Self::CElas(_, e) if e.pid.is_none() => vec![real("K", &mut e.k, Any)],
+                ],
+                (None, None) => Vec::new(),
+            },
+            Self::CElas(_, e) => match &mut e.pid {
+                Some(id) => vec![pid(id, "PELAS")],
+                None => vec![real("K", &mut e.k, Any)],
+            },
             Self::CBush(_, e) => {
-                let mut out = Vec::new();
+                let mut out = vec![pid(&mut e.pid, "PBUSH")];
                 if let Orient::Vector(v) = &mut e.orient {
                     out.extend(vector(X, v));
                 }
@@ -396,8 +495,8 @@ impl AnyCard {
                 }
                 out
             }
-            Self::CQuad4(_, e) => shell(&mut e.orient, &mut e.zoffs, &mut e.corner_t, 4),
-            Self::CTria3(_, e) => shell(&mut e.orient, &mut e.zoffs, &mut e.corner_t, 3),
+            Self::CQuad4(_, e) => shell(&mut e.pid, &mut e.orient, &mut e.zoffs, &mut e.corner_t, 4),
+            Self::CTria3(_, e) => shell(&mut e.pid, &mut e.orient, &mut e.zoffs, &mut e.corner_t, 3),
             Self::Conm2(_, e) => {
                 let mut out = vec![real("M", &mut e.m, Any)];
                 out.extend(vector(X, &mut e.offset));
@@ -420,20 +519,29 @@ impl AnyCard {
                 }
                 out
             }
-            Self::CElas(..) | Self::CSolid => Vec::new(),
+            Self::CSolid(_, e) => vec![pid(&mut e.pid, "PSOLID")],
         }
     }
 }
 
 /// The values on a card, or `None` if there is no such card.
 pub fn card_values(model: &Model, card: &str, id: u32) -> Option<Vec<FieldValue>> {
-    let mut c = AnyCard::get(model, card, id)?;
+    Some(values(AnyCard::get(model, card, id)?))
+}
+
+/// `card_values` of many cards.
+pub fn values_of_cards(model: &Model, cards: &[(&str, u32)]) -> Vec<Option<Vec<FieldValue>>> {
+    let at = positions(model);
+    cards.iter().map(|(card, id)| AnyCard::get_at(model, card, *id, at.get(id).copied()).map(values)).collect()
+}
+
+fn values(mut c: AnyCard) -> Vec<FieldValue> {
     let fields = c.fields().into_iter().map(|f| {
-        let implied = if let Slot::Blank(_, implied) = f.slot { implied } else { None };
+        let implied = if let Slot::Blank(_, implied) = f.slot { implied.filter(|v| v.is_finite()) } else { None };
         let (value, can_be_blank) = (f.slot.get(), f.slot.can_be_blank());
         FieldValue { name: f.name, value, implied, can_be_blank, kind: f.rule.kind() }
     });
-    Some(fields.collect())
+    fields.collect()
 }
 
 /// The material cards that a property or element refers to, or `None` if there is no such card.
@@ -459,25 +567,76 @@ pub fn users_of(model: &Model, mid: u32) -> Vec<(&'static str, u32)> {
     out
 }
 
-/// A copy of `model` with other values on its cards.
-pub fn edited(model: &Model, edits: &[CardEdit]) -> Result<Model, String> {
+/// Titles of all properties, or of all materials, by ID.
+pub fn all_cards(model: &Model, materials: bool) -> Vec<(&'static str, u32)> {
+    let mut out: Vec<(&'static str, u32)> = Vec::new();
+    if materials {
+        out.extend(model.materials.keys().map(|&id| ("MAT1", id)));
+        out.extend(model.mat8s.keys().map(|&id| ("MAT8", id)));
+    } else {
+        out.extend(model.pbars.keys().map(|&id| ("PBAR", id)));
+        out.extend(model.pbeams.keys().map(|&id| ("PBEAM", id)));
+        out.extend(model.prods.keys().map(|&id| ("PROD", id)));
+        out.extend(model.pelas.keys().map(|&id| ("PELAS", id)));
+        out.extend(model.pbushes.keys().map(|&id| ("PBUSH", id)));
+        out.extend(model.pshells.keys().map(|&id| ("PSHELL", id)));
+        out.extend(model.pcomps.keys().map(|&id| ("PCOMP", id)));
+        out.extend(model.psolids.keys().map(|&id| ("PSOLID", id)));
+    }
+    out.sort_unstable_by_key(|&(card, id)| (id, card));
+    out
+}
+
+/// A copy of `model` with more cards, and with other values on its cards.
+pub fn edited(model: &Model, changes: &Changes) -> Result<Model, String> {
     let mut out = model.clone();
-    for CardEdit { card, id, values } in edits {
-        let mut c = AnyCard::get(&out, card, *id).ok_or_else(|| format!("There is no {card} {id}."))?;
+    for new in &changes.added {
+        let NewCard { card, id, plies } = new;
+        let same_ids: &[&str] = if card.starts_with("MAT") { &MATERIALS } else { &PROPERTIES };
+        if !(1..=99_999_999).contains(id) {
+            return Err("The ID must be from 1 to 99999999.".into());
+        }
+        if let Some(other) = same_ids.iter().find(|other| AnyCard::get(&out, other, *id).is_some()) {
+            return Err(format!("The ID {id} is taken by {other} {id}."));
+        }
+        if card == "PCOMP" && !(1..=1000).contains(plies) {
+            return Err("The number of plies must be from 1 to 1000.".into());
+        }
+        AnyCard::new(new).ok_or_else(|| format!("Cannot add a {card}."))?.put(&mut out);
+    }
+    let mut cards: Vec<&CardEdit> = changes.cards.iter().collect();
+    cards.sort_by_key(|c| order(&c.card));
+    let at = if cards.len() > 8 { positions(&out) } else { HashMap::new() };
+    for CardEdit { card, id, values } in cards {
+        let c = AnyCard::get_at(&out, card, *id, at.get(id).copied());
+        let mut c = c.ok_or_else(|| format!("There is no {card} {id}."))?;
         for (name, value) in values {
             let mut fields = c.fields();
             let field = fields.iter_mut().find(|f| f.name == *name);
             let field = field.ok_or_else(|| format!("{card} {id} has no value {name} to change."))?;
             if let Some(v) = value {
-                field.rule.check(*v, model).map_err(|what| format!("{name} must be {what}."))?;
+                let of = if matches!(field.rule, Rule::Card(_)) { format!(" of {card} {id}") } else { String::new() };
+                field.rule.check(*v, &out).map_err(|e| format!("{name}{of} {e}."))?;
             }
             if value.is_none() && !field.slot.can_be_blank() {
                 return Err(format!("{name} cannot be blank."));
             }
             field.slot.set(*value);
         }
-        c.check()?;
+        let is_new = || changes.added.iter().any(|n| n.card == *card && n.id == *id);
+        if matches!(&c, AnyCard::PShell(p) if p.mid1.is_none() && p.mid2.is_none()) && !is_new() {
+            return Err("MID1 and MID2 cannot both be blank.".into());
+        }
         c.put(&mut out);
     }
     Ok(out)
+}
+
+/// The new cards that are not complete, and what each lacks.
+pub fn incomplete(model: &Model, added: &[NewCard]) -> Vec<(String, Vec<String>)> {
+    let missing = |new: &NewCard| {
+        let missing = AnyCard::get(model, &new.card, new.id)?.missing();
+        (!missing.is_empty()).then(|| (format!("{} {}", new.card, new.id), missing))
+    };
+    added.iter().filter_map(missing).collect()
 }

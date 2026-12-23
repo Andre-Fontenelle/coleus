@@ -15,7 +15,7 @@ use nastran_core::{
     SolveConfig, SolveMode,
 };
 use nastran_sol103::output::{flatbin, npy, op2};
-use nastran_sol103::edit::{CardEdit, card_values, edited, materials_of, users_of};
+use nastran_sol103::edit::{CardEdit, Changes, FieldValue, NewCard, all_cards, card_values, edited, incomplete, materials_of, users_of, values_of_cards};
 use nastran_sol103::viewer::{Card, RetainedModel, SECTION_NAMES, TYPE_NAMES, Value, ViewerData, ViewerHandle, ViewerSource};
 use nastran_sol103::{Sol103Result, SubcaseResult, viz};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
@@ -535,8 +535,8 @@ impl PyModel {
         if let Some(t) = &settings.title {
             deck.title = t.clone();
         }
-        if !settings.cards.is_empty() {
-            deck.base_model = Arc::new(edited(&deck.base_model, &settings.cards).map_err(PyValueError::new_err)?);
+        if !settings.changes.is_empty() {
+            deck.base_model = Arc::new(edited(&deck.base_model, &settings.changes).map_err(PyValueError::new_err)?);
         }
         for sc in &mut deck.subcases {
             settings.apply_params(&mut sc.params);
@@ -567,8 +567,8 @@ impl PyModel {
         let mut params = *self.handle.params();
         settings.apply_params(&mut params);
         let mut source = self.handle.source().clone();
-        if !settings.cards.is_empty() {
-            source = source.with_values(&settings.cards).map_err(PyValueError::new_err)?;
+        if !settings.changes.is_empty() {
+            source = source.with_values(&settings.changes).map_err(PyValueError::new_err)?;
         }
         Ok(ViewerHandle::new(source, params))
     }
@@ -604,7 +604,14 @@ impl PyModel {
                     let cards: BTreeMap<String, BTreeMap<String, Option<f64>>> = v.extract().map_err(|_| bad("values by card and name"))?;
                     for (title, values) in cards {
                         let (card, id) = split_title(&title)?;
-                        s.cards.push(CardEdit { card: card.into(), id, values: values.into_iter().collect() });
+                        s.changes.cards.push(CardEdit { card: card.into(), id, values: values.into_iter().collect() });
+                    }
+                }
+                "added" => {
+                    let added: BTreeMap<String, usize> = v.extract().map_err(|_| bad("numbers of plies by card"))?;
+                    for (title, plies) in added {
+                        let (card, id) = split_title(&title)?;
+                        s.changes.added.push(NewCard { card: card.into(), id, plies });
                     }
                 }
                 _ => return Err(PyValueError::new_err(format!("unknown setting: {key}"))),
@@ -636,7 +643,7 @@ struct Settings {
     autospc: Option<bool>,
     k6rot: Option<f64>,
     grdpnt: Option<i32>,
-    cards: Vec<CardEdit>,
+    changes: Changes,
 }
 
 impl Settings {
@@ -700,14 +707,23 @@ impl PyModel {
         element_info_to_py(py, &self.handle_with(settings)?, eid)
     }
 
-    /// Titles of all materials, such as "MAT1 3".
-    #[getter]
-    fn materials(&self) -> Vec<String> {
-        let model = self.handle.source().model();
-        let mut all: Vec<(&str, u32)> = model.materials.keys().map(|&mid| ("MAT1", mid)).collect();
-        all.extend(model.mat8s.keys().map(|&mid| ("MAT8", mid)));
-        all.sort_unstable_by_key(|&(card, mid)| (mid, card));
-        titles(all)
+    /// Titles of all materials, such as "MAT1 3", with `settings` as for `solve`.
+    #[pyo3(signature = (settings = None))]
+    fn materials(&self, settings: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<String>> {
+        Ok(titles(all_cards(self.handle_with(settings)?.source().model(), true)))
+    }
+
+    /// Titles of all properties, such as "PSHELL 11", with `settings` as for `solve`.
+    #[pyo3(signature = (settings = None))]
+    fn properties(&self, settings: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<String>> {
+        Ok(titles(all_cards(self.handle_with(settings)?.source().model(), false)))
+    }
+
+    /// The cards added by `settings` that are not complete, and the fields that each lacks.
+    fn incomplete(&self, settings: &Bound<'_, PyDict>) -> PyResult<BTreeMap<String, Vec<String>>> {
+        let changes = self.settings_from(Some(settings))?.changes;
+        let model = edited(self.handle.source().model(), &changes).map_err(PyValueError::new_err)?;
+        Ok(incomplete(&model, &changes.added).into_iter().collect())
     }
 
     /// Titles of the card `title`, such as "PSHELL 11", and of the materials it refers to.
@@ -738,6 +754,20 @@ impl PyModel {
         let values = card_values(self.handle_with(settings)?.source().model(), card, id);
         let values = values.ok_or_else(|| PyKeyError::new_err(format!("there is no {title}")))?;
         Ok(values.into_iter().map(|v| (v.name, v.value, v.implied, v.can_be_blank, v.kind)).collect())
+    }
+
+    /// The values on many cards as `{title: {name: value}}`, with `settings` as for `solve`.
+    #[pyo3(signature = (titles, settings = None))]
+    fn values_of(
+        &self,
+        titles: Vec<String>,
+        settings: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<HashMap<String, HashMap<String, Option<f64>>>> {
+        let cards = titles.iter().map(|t| split_title(t)).collect::<PyResult<Vec<_>>>()?;
+        let all = values_of_cards(self.handle_with(settings)?.source().model(), &cards);
+        let named = |v: Vec<FieldValue>| v.into_iter().map(|v| (v.name, v.value)).collect();
+        let missing = |t: &str| PyKeyError::new_err(format!("there is no {t}"));
+        titles.iter().zip(all).map(|(t, v)| Ok((t.clone(), named(v.ok_or_else(|| missing(t))?)))).collect()
     }
 
     /// File the model was read from, if any.
@@ -785,7 +815,11 @@ impl PyModel {
         progress: Option<Py<PyAny>>,
         cancel_token: Option<PyRef<'_, PyCancellationToken>>,
     ) -> PyResult<Vec<PySubcaseResult>> {
-        let deck = Arc::new(self.deck_with(&self.settings_from(settings)?)?);
+        let settings = self.settings_from(settings)?;
+        let deck = Arc::new(self.deck_with(&settings)?);
+        if let Some((title, missing)) = incomplete(&deck.base_model, &settings.changes.added).first() {
+            return Err(PyValueError::new_err(format!("{title} has no {} yet.", missing.join(", "))));
+        }
         let config = self.handle.source().config().clone();
         let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
             nastran_sol103::run_sol103_deck_shared(deck, &config, tok, sink)

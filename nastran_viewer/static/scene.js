@@ -327,7 +327,10 @@ export class SceneView {
     this.camera.updateProjectionMatrix();
   }
 
+  /** Keeps the camera, and returns true, if the grids and elements are those of the present mesh. */
   setMesh(mesh) {
+    const equal = (key) => this.mesh?.[key].length === mesh[key].length && mesh[key].every((v, i) => v === this.mesh[key][i]);
+    const same = equal("positions") && equal("elem_ids");
     for (const o of [...this.geometries, ...this.materials]) o.dispose();
     this.capGeometry?.dispose();
     for (const k of ["uPos", "uDisp", "uElem", "uEnergy", "uGrid"]) this.uniforms[k].value?.dispose();
@@ -416,7 +419,8 @@ export class SceneView {
     this.setCut(null);
     this.pickGrids = new THREE.Scene();
     this.pickGrids.add(object(GRID, THREE.Points, grids, PASS.PICK));
-    this.view([1, -1.4, 0.9], true);
+    if (!same) this.view([1, -1.4, 0.9], true);
+    return same;
   }
 
   /** Hides what is beyond the plane `normal · position = offset` in the undeformed shape; null shows everything. */

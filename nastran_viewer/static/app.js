@@ -86,11 +86,12 @@ const refresh = () => load("Loading…", async (stale) => {
   if (state.mesh !== state.meshes.get(key)) {
     state.mesh = state.meshes.get(key);
     flight = null;
-    view.setMesh(state.mesh);
+    const same = view.setMesh(state.mesh);
     labels.face = new Uint8Array(state.mesh.nElems);
     labels.grids = labels.elements = [];
-    state.groups = { type: makeGroups("type"), property: makeGroups("property") };
-    state.selection = null;
+    const before = same ? state.groups : null;
+    state.groups = { type: makeGroups("type", before?.type), property: makeGroups("property", before?.property) };
+    if (!same) state.selection = null;
     showGroups();
     showMarks();
     applyCut();
@@ -190,6 +191,7 @@ async function showModel(info) {
   if (!isSolved()) $("overview").hidden = true;
   showSubcases();
   await refresh();
+  regroup();
   const { element, grid } = state.selection ?? {};
   if (state.selection) select(grid === undefined ? { element } : { grid }); // its properties may have changed
 }
@@ -208,7 +210,10 @@ async function reloadFile() {
 /** Keeps `settings`, which differ from the deck, for the next solve. Throws if they are not valid. */
 async function changeSettings(settings) {
   const info = await postJson("/api/settings", settings);
+  const grouping = ({ regrouped, settings }) => JSON.stringify([regrouped, Object.keys(settings.added ?? {})]);
+  const regrouped = grouping(info.model) !== grouping(state.info.model);
   state.info.model = info.model;
+  if (regrouped) regroup();
   if (!isSolved()) {
     // The rest of `info` can be about newer results, which `solve` is about to show.
     if (!info.subcases[0].solved) state.info.subcases[0].title = info.subcases[0].title;
@@ -261,7 +266,7 @@ function settingOptions() {
     setting("Shell drilling stiffness (K6ROT)", "k6rot", "param k6rot", num, typed("PARAM,K6ROT.")),
     setting("Mass reference point (GRDPNT)", "grdpnt", "param grdpnt grid", (v) => (v > 0 ? `Grid #${v}` : "Origin"), typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT).")),
     setting("Title", "title", "name", cut, typed("Shown at the top of the page.", (text) => text.trim())),
-    { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).some((key) => key !== "cards"), run: () => changeSettings(settings.cards ? { cards: settings.cards } : {}) },
+    { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).some((key) => !["cards", "added"].includes(key)), run: () => { const { cards = {}, added = {} } = settings; return changeSettings({ cards, added }); } },
   ];
 }
 
@@ -284,34 +289,125 @@ const VALUE_HINTS = [
 function cardCommand(title) {
   let cards = null;
   const load = async () => { cards = await getJson(`/api/card/${title.replace(" ", "/")}`); };
-  const edited = () => state.info.model.edited.includes(title);
+  const status = () => {
+    const { settings, incomplete, edited } = state.info.model;
+    if (settings.added && title in settings.added) return title in incomplete ? "incomplete" : "new";
+    return edited.includes(title) ? "changed" : "";
+  };
   return {
-    title: withHash(title), words: title.split(" ")[1], changed: edited, detail: () => (edited() ? "changed" : ""),
-    load, options: () => valueOptions(cards, load),
+    title: withHash(title), words: title.split(" ")[1], changed: () => status() !== "", detail: status, load, options: () => valueOptions(cards, load),
   };
 }
 
 const resetCards = {
-  title: "Reset all properties, materials and elements", words: "undo file values", stay: true, available: () => Boolean(state.info.model.settings.cards),
-  run: () => { const { cards, ...others } = state.info.model.settings; return changeSettings(others); },
+  title: "Reset all properties, materials and elements", words: "undo file values remove new", stay: true,
+  available: () => { const { cards, added } = state.info.model.settings; return Boolean(cards ?? added); },
+  run: () => { const { cards, added, ...others } = state.info.model.settings; return changeSettings(others); },
 };
 
-const propertyOptions = () => [...state.mesh.properties.map((p) => cardCommand(p.join(" "))), resetCards];
+const propertyOptions = () => [...state.info.model.properties.map(cardCommand), resetCards];
 const materialOptions = () => [...state.info.model.materials.map(cardCommand), resetCards];
+
+/** Changed elements to list; any other can be found by its ID. */
+const MAX_LISTED = 50;
 
 /** The element with the typed ID. Without one, the selected element and those with changed values. */
 function elementOptions(typed) {
   const { mesh } = state;
-  const title = (e) => `${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`;
-  const listed = (e) => {
-    const property = mesh.elem_prop[e] === NONE ? [] : [cardCommand(mesh.properties[mesh.elem_prop[e]].join(" "))];
-    const command = cardCommand(title(e));
-    return { ...command, options: () => [...command.options(), ...property.map((p) => ({ ...p, words: "property", detail: () => p.detail() || "property" }))] };
-  };
+  const listed = (e) => cardCommand(`${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`);
   if (typed.trim()) return (matches(typed) ?? []).filter((m) => m.hit.element !== undefined).map((m) => listed(m.hit.element));
   const selected = state.selection?.element;
-  const changed = state.info.model.edited.filter((t) => /^(C|RBE)/.test(t)).map((t) => mesh.elem_ids.indexOf(Number(t.split(" ")[1])));
+  const changed = state.info.model.edited.filter((t) => /^(C|RBE)/.test(t)).slice(0, MAX_LISTED).map((t) => mesh.elem_ids.indexOf(Number(t.split(" ")[1])));
   return [...new Set([...(selected === undefined ? [] : [selected]), ...changed])].filter((e) => e >= 0).map(listed).concat(resetCards);
+}
+
+/** Types of the elements that can refer to a property. */
+const SHELLS = ["CQUAD4", "CTRIA3"];
+const ELEMENTS_OF = {
+  PSHELL: SHELLS, PCOMP: SHELLS, PSOLID: ["CHEXA", "CPENTA", "CTETRA"], PBAR: ["CBAR"], PBEAM: ["CBEAM"], PROD: ["CROD"], PELAS: ["CELAS1"], PBUSH: ["CBUSH"],
+};
+
+/** Ranges of IDs typed as "1-50, 77" or "1 thru 50", or null if it is something else. */
+function parseIds(typed) {
+  const parts = typed.trim().toLowerCase().replace(/\s*(-|–|thru|to)\s*/g, "-").split(/[\s,;]+/).filter(Boolean);
+  const ranges = parts.map((p) => /^(\d+)(?:-(\d+))?$/.exec(p)).map((m) => m && [Number(m[1]), Number(m[2] ?? m[1])]);
+  return ranges.length && ranges.every(Boolean) ? ranges : null;
+}
+
+/** What the property `title` can be assigned to: the elements with the typed IDs, or all those of another property. */
+function assignOptions(title, typed) {
+  const { mesh } = state, { groups, of } = state.groups.property;
+  const [card, pid] = title.split(" "), name = withHash(title);
+  const suits = mesh.types.map((type) => ELEMENTS_OF[card].includes(type));
+  const assign = (elements) => {
+    const settings = structuredClone(state.info.model.settings);
+    settings.cards ??= {};
+    for (const e of elements) (settings.cards[`${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`] ??= {}).PID = Number(pid);
+    return changeSettings(settings);
+  };
+  const count = (n) => `${n.toLocaleString("en-US")} element${n === 1 ? "" : "s"}`;
+  const out = [];
+  const ranges = parseIds(typed);
+  if (ranges) {
+    const found = [];
+    let others = 0;
+    mesh.elem_ids.forEach((id, e) => {
+      if (!ranges.some(([from, to]) => id >= from && id <= to)) return;
+      if (suits[mesh.elem_type[e]]) found.push(e);
+      else others++;
+    });
+    if (found.length) {
+      out.push({ title: `${count(found.length)} with ${ranges.length === 1 && ranges[0][0] === ranges[0][1] ? "this ID" : "these IDs"}`, back: true, detail: others ? `${count(others)} of other types left out` : "", run: () => assign(found) });
+    }
+  }
+  const words = typed.trim().toLowerCase();
+  const used = groups.filter((g) => g.count && g.name !== name && g.card && mesh.elem_type.some((t, e) => of[e] === g.index && suits[t]));
+  for (const g of used.sort((a, b) => a.order - b.order)) {
+    if (!g.name.toLowerCase().includes(words)) continue;
+    out.push({ title: `All elements of ${g.name}`, back: true, detail: count(g.count), run: () => assign(Array.from(of.keys()).filter((e) => of[e] === g.index)) });
+  }
+  return out;
+}
+
+/** The command that assigns the property `title` to elements. */
+const assignCommand = (title) => ({
+  title: withHash(title), words: title.split(" ")[1], prompt: "Element IDs such as 1-50, 77, or a property to replace",
+  detail: () => `${(state.groups.property.groups.find((g) => g.name === withHash(title))?.count ?? 0).toLocaleString("en-US")} elements`,
+  available: () => !(title in state.info.model.incomplete), search: (typed) => assignOptions(title, typed),
+});
+
+/** Cards that can be added, with what they are for. */
+const NEW_PROPERTIES = [
+  ["PSHELL", "Shell"], ["PCOMP", "Composite shell"], ["PSOLID", "Solid"], ["PBAR", "CBAR"], ["PBEAM", "CBEAM"], ["PROD", "Rod"], ["PELAS", "Spring"], ["PBUSH", "CBUSH"],
+];
+const NEW_MATERIALS = [["MAT1", "Isotropic"], ["MAT8", "Orthotropic shell"]];
+
+/** New cards of each kind and copies of the `existing` ones. Goes on to the values, in the list of the command `edit`. */
+function addOptions(kinds, existing, edit) {
+  const ids = existing.map((title) => Number(title.split(" ")[1]));
+  const add = (title, words, detail, card, source) => ({
+    title, words, detail,
+    input: {
+      hint: `ID of the new ${card}.`, value: () => String(ids.reduce((a, b) => Math.max(a, b), 0) + 1),
+      save: async (typed) => {
+        const id = parseNumber(typed);
+        if (!Number.isInteger(id) || id < 1) throw new Error("The ID must be a whole number above 0.");
+        const settings = structuredClone(state.info.model.settings), name = `${card} ${id}`;
+        const values = source ? (await getJson(`/api/card/${source.replace(" ", "/")}`))[0].values : [];
+        const plies = card === "PCOMP" ? Math.max(1, values.filter((v) => /^Ply \d+ T$/.test(v.name)).length) : 0;
+        (settings.added ??= {})[name] = plies;
+        (settings.cards ??= {})[name] = Object.fromEntries(values.filter((v) => v.value !== null || v.can_be_blank).map((v) => [v.name, v.value]));
+        await changeSettings(settings);
+        const command = cardCommand(name);
+        await command.load();
+        return [COMMANDS.find((c) => c.title === edit), command];
+      },
+    },
+  });
+  return [
+    ...kinds.map(([card, what]) => add(`New ${card}`, what, what, card)),
+    ...existing.map((title) => add(`Copy ${withHash(title)}`, title.split(" ")[1], "", title.split(" ")[0], title)),
+  ];
 }
 
 /** The values on `cards`, which `load` reads again. */
@@ -323,26 +419,37 @@ function valueOptions(cards, load) {
     await changeSettings(settings);
     await load();
   };
-  const row = ({ title: card, properties, elements }, own, v) => {
+  const { incomplete } = state.info.model;
+  const row = ({ title: card, properties, elements, added }, own, v) => {
     const names = SCIENTIFIC.find(([cardNames]) => cardNames.test(card))?.[1];
     const format = v.kind !== "number" ? String : names?.test(v.name) ? scientific : num;
     const show = (value, implied) => (value ?? implied) === null ? "blank" : format(value ?? implied);
     // "auto" is a blank field for which the solver works out a number.
-    const now = show(v.value, v.implied) + (v.value === null && v.implied !== null ? " auto" : "");
+    const missing = v.value === null && Boolean(incomplete[card]?.some((names) => names.split(" or ").includes(v.name)));
+    const now = missing ? "not set" : show(v.value, v.implied) + (v.value === null && v.implied !== null ? " auto" : "");
     const same = v.value === v.deck && v.implied === v.deck_implied;
-    const set = (value) => change((all) => { (all[card] ??= {})[v.name] = value; });
+    const set = (value) => change((all) => {
+      const values = all[card] ??= {};
+      values[v.name] = value;
+      // The first material of a new shell is for all it does; each can be changed after that.
+      if (added && card.startsWith("PSHELL") && /^MID/.test(v.name) && !cards[0].values.some((o) => /^MID/.test(o.name) && o.value !== null)) {
+        for (const name of ["MID1", "MID2", "MID3"]) values[name] = value;
+      }
+    });
     const command = {
       title: own ? v.name : `${v.name} (${withHash(card)})`, words: card,
-      changed: () => !same, detail: same ? now : `${now}  (file: ${show(v.deck, v.deck_implied)})`,
+      changed: () => !same || missing, detail: same ? now : `${now}  (file: ${show(v.deck, v.deck_implied)})`,
     };
-    if (v.kind.startsWith("MAT")) {
-      const materials = state.info.model.materials.filter((m) => v.kind.split(" or ").includes(m.split(" ")[0]));
-      const choice = (title, value) => ({
-        title, words: String(value ?? ""), back: true, detail: value === v.value ? "current" : value === v.deck ? "file" : "", run: () => set(value),
-      });
+    if (!["number", "digits"].includes(v.kind)) {
+      const { materials, properties: all } = state.info.model;
+      const targets = [...materials, ...all].filter((t) => v.kind.split(" or ").includes(t.split(" ")[0]));
+      const status = (t, value) => (value === v.value ? "current" : value === v.deck ? "file" : cardCommand(t).detail());
       return {
-        ...command, prompt: `Material for ${v.name}`,
-        options: [...materials.map((m) => choice(withHash(m), Number(m.split(" ")[1]))), ...(v.can_be_blank ? [choice("None (blank)", null)] : [])],
+        ...command, prompt: `${v.name === "PID" ? "Property" : "Material"} for ${v.name === "PID" ? withHash(card) : v.name}`,
+        options: [
+          ...targets.map((t) => { const id = Number(t.split(" ")[1]); return { title: withHash(t), words: String(id), back: true, detail: status(t, id), run: () => set(id) }; }),
+          ...(v.can_be_blank ? [{ title: "None (blank)", back: true, detail: v.value === null ? "current" : "", run: () => set(null) }] : []),
+        ],
       };
     }
     const count = (n, one, many) => n && `${n} ${own ? "" : "other "}${n === 1 ? one : many}`;
@@ -360,12 +467,44 @@ function valueOptions(cards, load) {
       },
     };
   };
+  const [{ title: name, added, plies, values }] = cards;
+  const pid = values.find((v) => v.name === "PID");
+  const property = pid && state.info.model.properties.find((t) => { const [card, id] = t.split(" "); return Number(id) === pid.value && pid.kind.split(" or ").includes(card); });
+  const link = property && cardCommand(property);
+  const edited = () => state.info.model.settings.cards ?? {};
+  const fromFile = cards.filter((c) => !c.added);
   return [
-    { title: "Solve now", words: "run", available: canSolve, run: () => solve() },
+    { title: "Solve now", words: "run", available: () => canSolve() && Object.keys(incomplete).length === 0, run: () => solve() },
+    ...(added && name.startsWith("PCOMP") ? [{
+      title: "Number of plies", detail: String(plies),
+      input: {
+        hint: "Plies are added or removed at the end, which is the top.", value: () => String(plies),
+        save: async (typed) => {
+          const n = parseNumber(typed);
+          if (!Number.isInteger(n) || n < 1) throw new Error("The number of plies must be a whole number above 0.");
+          const settings = structuredClone(state.info.model.settings);
+          settings.added[name] = n;
+          for (const key of Object.keys(settings.cards?.[name] ?? {})) if (Number(/^Ply (\d+) /.exec(key)?.[1]) > n) delete settings.cards[name][key];
+          await changeSettings(settings);
+          await load();
+        },
+      },
+    }] : []),
     ...cards.flatMap((card, i) => card.values.map((v) => row(card, i === 0, v))),
+    ...(/^P/.test(name) ? [{ ...assignCommand(name), title: "Assign to elements", words: "apply pid use" }] : []),
+    ...(link ? [{ ...link, words: "property", detail: () => link.detail() || "property" }] : []),
     {
-      title: "Reset to the file's values", words: "undo", stay: true, available: () => cards.some((c) => c.title in (state.info.model.settings.cards ?? {})),
-      run: () => change((all) => { for (const c of cards) delete all[c.title]; }),
+      title: "Reset to the file's values", words: "undo", stay: true, available: () => fromFile.some((c) => c.title in edited()),
+      run: () => change((all) => { for (const c of fromFile) delete all[c.title]; }),
+    },
+    {
+      title: `Remove ${withHash(name)}`, words: "delete undo", back: true, available: () => added,
+      run: () => {
+        const settings = structuredClone(state.info.model.settings);
+        delete settings.added[name];
+        delete settings.cards?.[name];
+        return changeSettings(settings).catch((e) => { throw new Error(`${withHash(name)} is still in use. ${e.message}`); });
+      },
     },
   ];
 }
@@ -584,31 +723,46 @@ const MAX_PROPERTY_ROWS = 20;
 
 /**
  * Elements without a property are grouped by type in both groupings. `rows` has what the list shows:
- * one row per group or, for many properties, per card.
+ * one row per group or, for many properties, per card. Groups that are also in `before` look the same.
  */
-function makeGroups(kind) {
+function makeGroups(kind, before) {
   const m = state.mesh;
+  const { regrouped, settings } = state.info.model;
+  // Changes since the solve count too.
+  const now = new Map(regrouped);
+  const property = (e) => (m.elem_prop[e] === NONE ? null : now.get(m.elem_ids[e]) ?? m.properties[m.elem_prop[e]].join(" "));
   const byKey = new Map();
   const of = new Uint32Array(m.nElems);
   const groups = [];
+  const add = (key, group) => {
+    byKey.set(key, groups.length);
+    groups.push({ index: groups.length, count: 0, opacity: 1, visible: true, ...group });
+  };
+  const addProperty = (title) => {
+    const [card, pid] = title.split(" ");
+    add(title, { card, name: withHash(title), order: Number(pid) });
+  };
   for (let e = 0; e < m.nElems; e++) {
-    const prop = m.elem_prop[e];
-    const useProp = kind === "property" && prop !== NONE;
-    const key = useProp ? `p${prop}` : `t${m.elem_type[e]}`;
+    const title = kind === "property" ? property(e) : null;
+    const key = title ?? m.elem_type[e];
     if (!byKey.has(key)) {
-      byKey.set(key, groups.length);
-      const [card, pid] = useProp ? m.properties[prop] : [];
-      groups.push({
-        index: groups.length, card,
-        name: useProp ? `${card} #${pid}` : m.types[m.elem_type[e]] + (kind === "property" ? " (no property)" : ""),
-        order: useProp ? prop : 1e9 + m.elem_type[e], count: 0, opacity: 1, visible: true,
-      });
+      if (title) addProperty(title);
+      else add(key, { name: m.types[key] + (kind === "property" ? " (no property)" : ""), order: 1e9 + key });
     }
     of[e] = byKey.get(key);
     groups[of[e]].count++;
   }
-  const sorted = [...groups].sort((a, b) => a.order - b.order);
-  sorted.forEach((g, i) => { g.color = PALETTE[i % PALETTE.length]; });
+  // New properties are listed before they have elements.
+  if (kind === "property") for (const title of Object.keys(settings.added ?? {})) if (title.startsWith("P") && !byKey.has(title)) addProperty(title);
+  const sorted = [...groups].sort((a, b) => a.order - b.order || (a.name < b.name ? -1 : 1));
+  const old = new Map(before?.groups.map((g) => [g.name, g]));
+  sorted.forEach((g, i) => {
+    const { color = before ? null : PALETTE[i % PALETTE.length], opacity = 1, visible = true } = old.get(g.name) ?? {};
+    Object.assign(g, { color, opacity, visible });
+  });
+  // Groups that join the others take the color that is used least.
+  const uses = (color) => groups.filter((g) => g.color === color).length;
+  for (const g of sorted) g.color ??= PALETTE.reduce((a, b) => (uses(b) < uses(a) ? b : a));
   const nested = groups.filter((g) => g.card).length > MAX_PROPERTY_ROWS;
   const rows = [], byCard = new Map();
   for (const g of sorted) {
@@ -621,7 +775,16 @@ function makeGroups(kind) {
       if (g.card) byCard.set(g.card, rows.at(-1));
     }
   }
+  const open = new Set(before?.rows.filter((r) => r.open).map((r) => r.name));
+  for (const r of rows) r.open = open.has(r.name);
   return { groups, rows, of };
+}
+
+/** Brings the groups by property in line with new properties and changed PIDs. */
+function regroup() {
+  if (!state.groups) return;
+  state.groups.property = makeGroups("property", state.groups.property);
+  if (checked("grouping") === "property") showGroups();
 }
 
 function applyGroups() {
@@ -937,7 +1100,7 @@ function showInfo() {
   box.replaceChildren(
     head(`${m.types[m.elem_type[e]]} #${m.elem_ids[e]}`),
     list([
-      ["Grids", grids], ["Property ID", prop === NONE ? "none" : String(m.properties[prop][1])],
+      ["Grids", grids], ["Property ID", prop === NONE ? "none" : String(d?.pid ?? m.properties[prop][1])],
       ...(isSolved() ? [[`Strain energy, mode ${state.mode + 1}`, energyRow(e)]] : []),
       ...(isDrawn(e) ? [] : [["Not drawn", "inside the model"]]),
     ]),
@@ -1440,7 +1603,7 @@ const COMMANDS = [
   },
   {
     title: "Edit property", words: "change values material thickness area stiffness pid mid", prompt: "ID of a property",
-    available: () => canEdit() && state.mesh.properties.length > 0, options: propertyOptions,
+    available: () => canEdit() && state.info.model.properties.length > 0, options: propertyOptions,
   },
   {
     title: "Edit material", words: "change values e g nu rho modulus density mid mat1 mat8", prompt: "ID of a material",
@@ -1450,7 +1613,19 @@ const COMMANDS = [
     title: "Edit element", words: "change values offset orientation theta mass conm2 conrod celas2 rbe eid", prompt: "ID of an element",
     available: () => canEdit(), search: elementOptions,
   },
-  ...["Solution settings", "Edit property", "Edit material", "Edit element"].map((title) => ({
+  {
+    title: "Assign property", words: "apply use replace pid many elements range", prompt: "Property to assign to elements",
+    available: () => canEdit() && state.info.model.properties.length > 0, options: () => state.info.model.properties.map(assignCommand),
+  },
+  {
+    title: "Add property", words: "new create copy pshell pcomp psolid pbar pbeam prod pelas pbush pid", prompt: "Kind of property, or one to copy",
+    available: () => canEdit(), options: () => addOptions(NEW_PROPERTIES, state.info.model.properties, "Edit property"),
+  },
+  {
+    title: "Add material", words: "new create copy mat1 mat8 mid", prompt: "Kind of material, or one to copy",
+    available: () => canEdit(), options: () => addOptions(NEW_MATERIALS, state.info.model.materials, "Edit material"),
+  },
+  ...["Solution settings", "Edit property", "Edit material", "Edit element", "Assign property", "Add property", "Add material"].map((title) => ({
     title, words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info?.model.error),
     run: () => showError(new Error(`This cannot be solved: ${state.info.model.error}`)),
   })),

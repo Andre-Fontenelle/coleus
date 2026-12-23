@@ -35,6 +35,19 @@ def solved_subcases(results: Any) -> list[Subcase]:
     return [Subcase(r.subcase_id, r.label, r.result) for r in results]
 
 
+# The property each type of element refers to; solids are not listed.
+_PROPERTY_OF = {
+    "CBAR": "PBAR",
+    "CBEAM": "PBEAM",
+    "CROD": "PROD",
+    "CELAS1": "PELAS",
+    "CBUSH": "PBUSH",
+    "CQUAD4": "PSHELL",
+    "CTRIA3": "PSHELL",
+}
+_FAMILY = {"PCOMP": "PSHELL"}
+
+
 class Solver:
     """Solves the model being shown, in the background, at the request of the page.
 
@@ -49,6 +62,7 @@ class Solver:
         self.status: dict[str, Any] = {"state": "idle"}
         self.settings: dict[str, Any] = {}
         self.edited: list[str] = []
+        self.incomplete: dict[str, list[str]] = {}
         self.solved_with: dict[str, Any] | None = None
         # None if the results being shown are from different runs.
         self.model: Any = server.subcases[0].result
@@ -60,6 +74,12 @@ class Solver:
                 self.model = _nastran_rs.model_of_results([s.result for s in server.subcases])
             except ValueError:
                 self.model = None
+        self._list_cards()
+
+    def _list_cards(self) -> None:
+        added = {"added": self.settings.get("added", {})}
+        self.materials = self.model.materials(added) if self.model else []
+        self.properties = self.model.properties(added) if self.model else []
 
     def info(self) -> dict[str, Any]:
         error = self.model.setup_error if self.model else "the results are from different runs."
@@ -68,7 +88,10 @@ class Solver:
             "deck": None if error else self.model.settings,
             "error": _plain(error) if error else None,
             "edited": self.edited,
-            "materials": self.model.materials if self.model else [],
+            "incomplete": self.incomplete,
+            "regrouped": self._regrouped(),
+            "materials": self.materials,
+            "properties": self.properties,
             "stale": self.solved_with not in (None, self.settings),
             "can_reload": self.model is not None and self.model.path is not None,
         }
@@ -83,6 +106,20 @@ class Solver:
                 out.update(self.model.users_of(int(number), self.settings))
         return sorted(out)
 
+    def _regrouped(self) -> list[tuple[int, str]]:
+        """Elements whose property is no longer the one in the results being shown, and what it is now."""
+        shown, now = ({t: v["PID"] for t, v in s.get("cards", {}).items() if "PID" in v} for s in (self.solved_with or {}, self.settings))
+        titles = sorted(t for t in shown.keys() | now.keys() if shown.get(t) != now.get(t))
+        if not titles:
+            return []
+        deck = self.model.values_of(titles)
+        properties = {(_FAMILY.get(card, card), int(pid)): f"{card} {pid}" for card, pid in map(str.split, self.properties)}
+        return [
+            (int(eid), properties[_PROPERTY_OF.get(card, "PSOLID"), int(now.get(title, deck[title]["PID"]))])
+            for title in titles
+            for card, eid in [title.split()]
+        ]
+
     def card(self, title: str) -> list[dict[str, Any]]:
         """A card and the materials it refers to, with each value as it is now and in the deck."""
         if self.model is None:
@@ -92,10 +129,14 @@ class Solver:
             users = self.model.users_of(int(card.split()[1]), self.settings) if card.startswith("MAT") else []
             others = [u for u in users if u != title]
             elements = sum(u.startswith("CONROD") for u in others)
-            now, deck = self.model.card_values(card, self.settings), self.model.card_values(card)
+            now = self.model.card_values(card, self.settings)
+            plies = self.settings.get("added", {}).get(card)
+            deck = self.model.card_values(card) if plies is None else now
             out.append(
                 {
                     "title": card,
+                    "added": plies is not None,
+                    "plies": plies,
                     "properties": len(others) - elements,
                     "elements": elements,
                     "values": [
@@ -141,15 +182,21 @@ class Solver:
                 raise ValueError("the results are from different runs")
             self.model.validate(settings)
             deck = self.model.settings
+            added = settings.get("added", {})
             cards = {}
-            for title, values in settings.get("cards", {}).items():
-                original = {name: value for name, value, *_ in self.model.card_values(title)}
-                if kept := {name: v for name, v in values.items() if v != original[name]}:
+            changed = settings.get("cards", {})
+            original = self.model.values_of(list(changed), {"added": added})
+            for title, values in changed.items():
+                if kept := {name: v for name, v in values.items() if v != original[title][name]}:
                     cards[title] = kept
-            self.settings = {k: v for k, v in settings.items() if k != "cards" and any(v != d for d in deck[k])}
+            self.settings = {k: v for k, v in settings.items() if k not in ("cards", "added") and any(v != d for d in deck[k])}
             if cards:
                 self.settings["cards"] = cards
+            if added:
+                self.settings["added"] = added
             self.edited = self._edited()
+            self.incomplete = self.model.incomplete(self.settings)
+            self._list_cards()
 
     def reload(self) -> None:
         """Read the file again, and drop the results and changed settings."""
@@ -163,7 +210,9 @@ class Solver:
             path = self.model.path
             self.model = _nastran_rs.read_bdf_file(path)
             self._server.subcases = [Subcase(1, "", self.model, path.name)]
-            self.settings, self.edited, self.solved_with, self.status = {}, [], None, {"state": "idle"}
+            self.settings, self.edited, self.incomplete, self.solved_with = {}, [], {}, None
+            self.status = {"state": "idle"}
+            self._list_cards()
 
     def _run(self, model: Any, settings: dict[str, Any], token: Any) -> None:
         import _nastran_rs

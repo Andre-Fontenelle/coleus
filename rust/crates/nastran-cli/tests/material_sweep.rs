@@ -2,9 +2,9 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use faer::Par;
+use faer::{Mat, Par};
 use nastran_core::{Model, SolveConfig};
-use nastran_sol103::sweep::{MaterialSweep, Scale};
+use nastran_sol103::sweep::{MaterialSweep, Scale, track_modes};
 
 /// L-shaped frame: bars of material 1 with shear flexibility (not linear in E and G), a plate of
 /// material 1, and bars of material 2 that stay as they are.
@@ -132,4 +132,70 @@ fn bad_input_is_refused() {
     assert!(new(&banded, 1).is_err());
     let (sweep, _) = MaterialSweep::new(&deck(true), 1, 8, 0, &config(), Par::Seq).unwrap();
     assert!(sweep.reduced(Scale { e: 0.0, g: 1.0 }).is_err());
+}
+
+/// What is saved for the viewer (basis translations and coefficients) must give the shapes of the
+/// normal pipeline, on every grid.
+#[test]
+fn saved_shapes_equal_the_normal_pipeline() {
+    for clamped in [true, false] {
+        let model = deck(clamped);
+        let (sweep, base) = MaterialSweep::new(&model, 1, 8, 4, &config(), Par::Seq).unwrap();
+        let run = nastran_sol103::run_sol103(&model, &config(), &nastran_core::CancellationToken::new()).unwrap();
+        let basis = sweep.basis_translations();
+        let n = basis.len() / sweep.basis_size();
+        // Rigid-body modes may be any combination of each other.
+        for mode in (if clamped { 0 } else { 6 })..8 {
+            let ours: Vec<f64> = (0..n)
+                .map(|i| (0..base.q.nrows()).map(|b| f64::from(basis[b * n + i]) * base.q[(b, mode)]).sum())
+                .collect();
+            let theirs: Vec<f64> =
+                nastran_sol103::viz::mode_translations_basic(&run, mode).unwrap().into_iter().flatten().collect();
+            assert_eq!(ours.len(), theirs.len());
+            let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+            let sign = dot(&ours, &theirs).signum();
+            let off: Vec<f64> = ours.iter().zip(&theirs).map(|(x, y)| sign * x - y).collect();
+            assert!(dot(&off, &off) < 1e-10 * dot(&theirs, &theirs), "mode {mode}");
+        }
+    }
+}
+
+/// Modes of two uncoupled oscillators cross: the track follows the shape, not the position.
+#[test]
+fn tracks_follow_shapes_through_a_crossing() {
+    let swap = Mat::from_fn(2, 2, |i, j| if i == j { 0.1 } else { -0.99 });
+    let same = Mat::from_fn(2, 2, |i, j| if i == j { 0.98 } else { 0.05 });
+    let t = track_modes(&[vec![1.0, 2.0], vec![1.9, 2.1], vec![2.0, 3.0]], &[(0, 1, same), (1, 2, swap)], 0.3);
+    assert_eq!(t[0], t[1]);
+    assert_eq!([t[1][0], t[1][1]], [t[2][1], t[2][0]]);
+    assert_ne!(t[0][0], t[0][1]);
+}
+
+/// Equal eigenvalues have arbitrary axes: a rotation between two points is not a change of shape.
+#[test]
+fn tracks_ignore_the_axes_of_a_repeated_mode() {
+    let (s, c) = 0.8f64.sin_cos();
+    let turned = Mat::from_fn(2, 2, |i, j| [[c, -s], [s, c]][i][j]);
+    let t = track_modes(&[vec![5.0, 5.0], vec![6.0, 6.0]], &[(0, 1, turned)], 0.9);
+    assert_eq!(t[0], t[1]);
+}
+
+/// A mode that leaves the list, and is found again on another way round, is still one track. One
+/// that is like nothing else has its own.
+#[test]
+fn tracks_go_around_a_gap_and_new_modes_start_new_ones() {
+    let one = || Mat::from_fn(1, 1, |_, _| 0.99);
+    let none = || Mat::from_fn(1, 1, |_, _| 0.1);
+    let t = track_modes(&vec![vec![1.0]; 5], &[(0, 1, none()), (0, 2, one()), (2, 3, one()), (1, 3, one()), (3, 4, none())], 0.3);
+    assert_eq!(t[0], t[1]);
+    assert_ne!(t[0], t[4]);
+}
+
+/// The strongest likeness wins, and two modes of one point never share a track.
+#[test]
+fn tracks_hold_one_mode_per_point() {
+    let o = Mat::from_fn(1, 2, |_, j| [0.6, 0.75][j]);
+    let t = track_modes(&[vec![1.0], vec![1.0, 2.0]], &[(0, 1, o)], 0.3);
+    assert_eq!(t[0][0], t[1][1]);
+    assert_ne!(t[1][0], t[1][1]);
 }

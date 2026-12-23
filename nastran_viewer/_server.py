@@ -22,7 +22,7 @@ CONTENT_TYPES = {
 
 
 class Subcase(NamedTuple):
-    id: int
+    id: int | str
     label: str
     result: Any
 
@@ -30,8 +30,9 @@ class Subcase(NamedTuple):
 class ViewerServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, subcases: list[Subcase]) -> None:
+    def __init__(self, subcases: list[Subcase], sweep: dict[str, Any] | None = None) -> None:
         self.subcases = subcases
+        self.sweep = sweep
         # Only these files can be served.
         self.files = {f"/{p.name}": p for p in STATIC.iterdir() if p.suffix in CONTENT_TYPES}
         self.files["/"] = self.files["/index.html"]
@@ -103,7 +104,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, path.read_bytes(), CONTENT_TYPES[path.suffix])
         subcases = self.server.subcases
         if url.path == "/api/info":
-            return self._send_json(_info(subcases))
+            return self._send_json({**_info(subcases), "sweep": self.server.sweep})
         m = re.fullmatch(r"/api/(\d+)/(tables|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)
         if not m or (m[3] is None) != (m[2] in ("tables", "mesh")):
             raise KeyError(f"no such page: {url.path}")

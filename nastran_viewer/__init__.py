@@ -2,15 +2,18 @@
 
     import _nastran_rs, nastran_viewer
     nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))
+
+`show_sweep` does the same for a folder saved by `material-sweep --out`.
 """
 from __future__ import annotations
 
 import threading
 import webbrowser
+from pathlib import Path
 
 from ._server import Subcase, ViewerServer
 
-__all__ = ["Viewer", "show"]
+__all__ = ["Viewer", "show", "show_sweep"]
 
 
 class Viewer:
@@ -79,7 +82,19 @@ def show(results: object, *, block: bool = True, open_browser: bool = True) -> V
     By default this blocks until Ctrl-C. With `block=False` it returns a `Viewer` with `.url`
     and `.close()`; the viewer also stops when the Python process ends.
     """
-    viewer = Viewer(ViewerServer(_subcases(results)))
+    return _run(ViewerServer(_subcases(results)), block, open_browser)
+
+
+def show_sweep(folder: str | Path, *, block: bool = True, open_browser: bool = True) -> Viewer | None:
+    """Show a sweep over E and G saved by `material-sweep --out <folder>`. Options as in `show`."""
+    from ._sweep import Sweep
+
+    sweep = Sweep(folder)
+    return _run(ViewerServer(sweep.subcases(), sweep.info()), block, open_browser)
+
+
+def _run(server: ViewerServer, block: bool, open_browser: bool) -> Viewer | None:
+    viewer = Viewer(server)
     if open_browser:
         webbrowser.open(viewer.url)
     if not block:

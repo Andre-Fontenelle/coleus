@@ -8,6 +8,13 @@ cd rust
 cargo run --release -p material-sweep -- ../local_models/wing_box_fine.bdf --mid 1 --grid 9 --check 8 --csv sweep.csv
 ```
 
+To see the result, save it with `--out <folder>` and open the folder in the viewer:
+
+```bash
+cd rust && cargo run --release -p material-sweep -- ../local_models/wing_box_fine.bdf --mid 1 --out ../local_models/wing_box_fine_sweep
+python -m nastran_viewer local_models/wing_box_fine_sweep    # from the repository root
+```
+
 Code: `rust/crates/nastran-sol103/src/sweep.rs` (method), `rust/tools/material-sweep` (command line),
 `rust/crates/nastran-cli/tests/material_sweep.rs` (tests).
 
@@ -70,6 +77,28 @@ mode was missing. Shapes agree to a cosine of 0.99997 or better, except for mode
 (0.5623, 0.2783). There modes 20 and 21 have the same frequency (96.58502 Hz), and a list of 20
 cuts the pair in two. With 22 modes requested, both agree to more than 0.99999999.
 
+## Following a mode through the sweep
+
+The n-th frequency belongs to different mode shapes at different points. `track_modes` compares
+the shapes of neighboring grid points (MAC with the mass matrix, taken from the basis
+coefficients) and joins them into tracks, most alike first. A track has at most one mode per
+point, and pairs with a MAC below 0.3 are not joined. Modes with equal frequencies have arbitrary
+axes, so they are compared after the best rotation.
+
+On the wing box, the median MAC between neighbors is 0.95 along `E` and above 0.99 along `G`.
+Tracks 1 to 16 reach all 81 points; the others leave the list of 20 modes somewhere. About 2 % of
+the steps along `E` have a MAC below 0.5. There two modes exchange their shapes, and which line
+is which is a matter of definition. The page draws steps below 0.7 dashed; a finer `--grid` makes
+them clearer.
+
+Track 3, the engine pod swinging on its mount, stays between 6.46 and 7.04 Hz over the whole
+range. It is mode 5 at `E` x0.1 and mode 2 at `E` x10.
+
+The page shows the frequencies along `E` or `G`, a map of one track over both, the sensitivity of
+every track (`2 d ln f / d ln E`; 100 % means that the frequency grows as the square root of
+`E`), the estimated error, and the 3D shape of the point and mode selected. The folder holds the
+shapes as basis and coefficients: 51 MB for the 1,620 shapes of the wing box.
+
 ## Limits
 
 - Only the anchors have a Sturm count. At a reduced point, a small error estimate does not prove
@@ -77,8 +106,7 @@ cuts the pair in two. With 22 modes requested, both agree to more than 0.9999999
 - The error estimate is not a strict bound: it ignores the distance to the modes above the list.
 - The DOFs that AUTOSPC constrains must be the same at every point; otherwise the tool stops.
 - `OMIT` and `EIGRL` with `V1`/`V2` are refused. Only the first subcase is used.
-- The output is frequencies (CSV) and a-set shapes (library). Forces and stresses are not
-  recovered.
+- The output is frequencies and shapes. Forces, stresses and strain energies are not recovered.
 
 ## Where the time goes
 

@@ -322,3 +322,54 @@ def test_show_blocks_until_ctrl_c() -> None:
     finally:
         p.kill()
     assert p.returncode == 0 and out.strip() == "returned"
+
+
+# --- sweeps -------------------------------------------------------------------------------------
+
+@pytest.fixture
+def sweep_folder(tmp_path: Path) -> tuple[Path, object]:
+    """A folder as `material-sweep --out` writes it, for 2 x 2 points that all have the same modes."""
+    res = solve("shells")[0].result
+    info, n = res.viewer_info(), res.n_modes
+    shapes = np.stack([np.frombuffer(res.mode_bytes(m), "<f4") for m in range(n)])
+    # A basis that is not the modes themselves.
+    mix = np.eye(n) + 0.5 * np.eye(n, k=1)
+    (np.linalg.inv(mix) @ shapes).astype("<f4").tofile(tmp_path / "basis.f32")
+    np.stack([mix * (p + 1) for p in range(4)]).astype("<f8").tofile(tmp_path / "coefficients.f64")
+    (tmp_path / "mesh.bin").write_bytes(res.viewer_mesh_bytes())
+    point = {
+        "full": True, "certified": True, "frequencies": res.frequencies_hz.tolist(), "rigid": [False] * n,
+        "error": [0.0] * n, "track": list(range(n)), "mac_e": [1.0] * n, "mac_g": [None] * n,
+    }
+    (tmp_path / "sweep.json").write_text(json.dumps({
+        "version": 1, "title": "T", "deck": "d.bdf", "mid": 1, "n_basis": n, "n_modes": n, "types": info["types"],
+        "sections": info["sections"], "properties": info["properties"], "scales": [0.5, 2.0], "points": [point] * 4,
+    }))
+    return tmp_path, res
+
+
+def test_sweep_is_served_like_subcases_with_shapes_put_together_from_the_basis(sweep_folder) -> None:
+    folder, res = sweep_folder
+    with nastran_viewer.show_sweep(folder, block=False, open_browser=False) as viewer:
+        info = json.loads(get(viewer.url + "api/info")[2])
+        assert [s["id"] for s in info["subcases"]] == ["E0.5-G0.5", "E0.5-G2", "E2-G0.5", "E2-G2"]
+        assert {s["mesh"] for s in info["subcases"]} == {0}
+        assert info["sweep"]["scales"] == [0.5, 2.0] and len(info["sweep"]["points"]) == 4
+        assert get(viewer.url + "api/0/mesh")[2] == res.viewer_mesh_bytes()
+        got = np.frombuffer(get(viewer.url + "api/2/mode/1")[2], "<f4")
+        want = 3 * np.frombuffer(res.mode_bytes(1), "<f4")
+        np.testing.assert_allclose(got, want, atol=1e-5 * np.abs(want).max())
+        assert get(viewer.url + "api/2/energy/1")[0] == 204
+        assert get(viewer.url + "sweep.js")[0] == 200
+        with pytest.raises(urllib.error.HTTPError):
+            get(viewer.url + "api/4/mode/0")
+
+
+def test_a_folder_without_a_sweep_is_refused(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="material-sweep --out"):
+        nastran_viewer.show_sweep(tmp_path, block=False, open_browser=False)
+
+
+def test_a_normal_result_has_no_sweep(solved) -> None:
+    with nastran_viewer.show(solved["lines"][0].result, block=False, open_browser=False) as viewer:
+        assert json.loads(get(viewer.url + "api/info")[2])["sweep"] is None

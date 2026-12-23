@@ -492,6 +492,8 @@ viewer.close()
 
 `show` takes one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
 
+`python -m nastran_viewer wing.bdf` solves a deck and shows it. Given a folder saved by the `material-sweep` prototype, it shows how the modes move with `E` and `G`: see [docs/reduced_basis_sweep.md](docs/reduced_basis_sweep.md).
+
 - **Mode**: pick it from the list, or step with the arrow buttons or Ctrl+Left / Ctrl+Right (Cmd on a Mac).
 - **Shape**: undeformed, deformed or animated; the amplitude is the peak displacement as a percentage of the model's bounding-box diagonal.
 - **Color**: by group, by displacement X/Y/Z (basic system) or magnitude, or by strain energy as a percentage of the mode's total. While animated, displacement and strain energy colors follow the motion on a scale fixed at its peak. "Find element" in the strain energy legend selects the element with the highest value and zooms in on it.

@@ -11,16 +11,17 @@
 
 use faer::{Mat, MatRef, Par, Side};
 use nastran_core::{
-    CancellationToken, GIdx, Model, NastranError, NoProgress, SolveConfig, SturmStatus, USetTable,
-    model_with_rigid_mpcs,
+    CancellationToken, GIdx, Model, NastranError, NoProgress, ResolvedGeometry, SolveConfig,
+    SturmStatus, USetTable, model_with_rigid_mpcs,
 };
 use nastran_linalg::{
-    FaerSpdCholesky, FaerSymbolic, SpdFactor, SymCsc, UnionSymPattern, default_core_ordering,
+    Csc, FaerSpdCholesky, FaerSymbolic, SpdFactor, SymCsc, UnionSymPattern, default_core_ordering,
     symmetrize_dense,
 };
 
+use crate::viz::{build_output_geometry, translations_basic};
 use crate::{
-    GpwgResult, Prog, SparseSmpResult, assemble_steps1_to_4, gpsp_sce, read_modes, smp,
+    GpwgResult, OutputGeometry, Prog, SparseSmpResult, assemble_steps1_to_4, gpsp_sce, read_modes, smp,
 };
 
 /// Directions with less than this share of a unit-energy mode shape (squared) are dropped.
@@ -38,6 +39,9 @@ pub struct Scale {
 pub struct SweepModes {
     pub eigenvalues: Vec<f64>,
     pub phi_a: Mat<f64>,
+    /// The same shapes in terms of the basis, which may have gained columns since: missing rows
+    /// are zero. Empty for [`MaterialSweep::full`], whose shapes are not in the basis.
+    pub q: Mat<f64>,
     /// Estimated relative error of each eigenvalue. The frequency has half of it. Zero for a
     /// full solve.
     pub error: Vec<f64>,
@@ -59,12 +63,17 @@ impl SweepModes {
         self.eigenvalues.truncate(n);
         self.error.truncate(n);
         self.phi_a = self.phi_a.subcols(0, n).to_owned();
+        if self.q.ncols() > n {
+            self.q = self.q.subcols(0, n).to_owned();
+        }
     }
 }
 
 struct Assembled {
     model: Model,
+    geom: ResolvedGeometry,
     uset: USetTable,
+    g_m: Csc,
     gpwg: GpwgResult,
     smp: SparseSmpResult,
 }
@@ -79,6 +88,10 @@ pub struct MaterialSweep {
     n_modes: usize,
     n_extra: usize,
     a_global: Vec<GIdx>,
+    uset: USetTable,
+    /// Dependent DOFs of MPCs and rigid elements; independent of `E` and `G`, like `geometry`.
+    g_m: Csc,
+    geometry: OutputGeometry,
     /// Independent of `E` and `G`.
     m_aa: SymCsc<u32>,
     sigma: f64,
@@ -136,6 +149,7 @@ impl MaterialSweep {
         let c_fac = FaerSpdCholesky::factorize(symbolic, &c_aa, par, config.memory_budget_bytes)?;
 
         let na = c_aa.nrows;
+        let geometry = build_output_geometry(&base.model, &base.geom, &base.uset)?;
         let mut sweep = Self {
             model,
             mid,
@@ -144,6 +158,9 @@ impl MaterialSweep {
             n_modes,
             n_extra,
             a_global: base.smp.a_global,
+            uset: base.uset,
+            g_m: base.g_m,
+            geometry,
             m_aa: base.smp.m_aa,
             sigma,
             c_aa,
@@ -155,6 +172,7 @@ impl MaterialSweep {
         sweep.enrich(modes.phi_a.as_ref())?;
         sweep.n_anchors += 1;
         modes.truncate(n_modes);
+        modes.q = sweep.in_basis(&modes.phi_a);
         Ok((sweep, modes))
     }
 
@@ -185,6 +203,7 @@ impl MaterialSweep {
         self.enrich(modes.phi_a.as_ref())?;
         self.n_anchors += 1;
         modes.truncate(self.n_modes);
+        modes.q = self.in_basis(&modes.phi_a);
         Ok(modes)
     }
 
@@ -248,7 +267,7 @@ impl MaterialSweep {
                 rz.max(0.0) / (weakest * (eigenvalues[j] - self.sigma).abs())
             })
             .collect();
-        Ok((SweepModes { eigenvalues, phi_a, error, certified: false }, z))
+        Ok((SweepModes { eigenvalues, phi_a, q, error, certified: false }, z))
     }
 
     /// Smallest cosine between each mode of `exact` and the nearby modes of `reduced`, in the
@@ -267,6 +286,41 @@ impl MaterialSweep {
                     .sqrt()
             })
             .collect()
+    }
+
+    /// Coefficients of shapes that lie in the basis, which is orthonormal in `C`.
+    fn in_basis(&self, phi_a: &Mat<f64>) -> Mat<f64> {
+        self.v.transpose() * times(&self.c_aa, phi_a.as_ref())
+    }
+
+    /// Mass inner products between the modes of two points (rows: `a`). The mass matrix is the
+    /// same at every point, so this is the square root of the MAC up to its sign.
+    pub fn overlap(&self, a: &SweepModes, b: &SweepModes) -> Mat<f64> {
+        a.q.transpose() * (self.m_r.submatrix(0, 0, a.q.nrows(), b.q.nrows()) * &b.q)
+    }
+
+    /// Translations of every grid in the basic frame, `3 n_grids` per basis shape. The shape of a
+    /// mode is their sum weighted by its column of [`SweepModes::q`].
+    pub fn basis_translations(&self) -> Vec<f32> {
+        let uset = &self.uset;
+        let mut n_loc = vec![usize::MAX; uset.ng];
+        uset.n_set.iter().enumerate().for_each(|(i, g)| n_loc[g.as_usize()] = i);
+        let mut out = Vec::with_capacity(3 * self.geometry.grid_ids.len() * self.v.ncols());
+        for j in 0..self.v.ncols() {
+            let mut u_n = Mat::<f64>::zeros(uset.n_set.len(), 1);
+            let mut u_g = vec![0.0; uset.ng];
+            for (i, g) in self.a_global.iter().enumerate() {
+                u_n[(n_loc[g.as_usize()], 0)] = self.v[(i, j)];
+                u_g[g.as_usize()] = self.v[(i, j)];
+            }
+            let mut u_m = Mat::<f64>::zeros(uset.m_set.len(), 1);
+            if !uset.m_set.is_empty() {
+                self.g_m.spmv_dense(u_n.as_ref(), u_m.as_mut());
+            }
+            uset.m_set.iter().enumerate().for_each(|(i, g)| u_g[g.as_usize()] = u_m[(i, 0)]);
+            out.extend(translations_basic(&self.geometry, &u_g).iter().flatten().map(|&x| x as f32));
+        }
+        out
     }
 
     fn assemble_same_dofs(&self, at: Scale) -> Result<Assembled, NastranError> {
@@ -359,7 +413,7 @@ fn assemble(model: &Model, mid: u32, at: Scale, config: &SolveConfig) -> Result<
     let st = assemble_steps1_to_4(&model, config, &CancellationToken::new(), &prog)?;
     let mut sce = gpsp_sce::step5_gpsp_and_sce1(&model, &st.uset, st.k_nn, st.m_nn)?;
     let smp = smp::step6_guyan_reduction(&st.uset, &mut sce, config)?;
-    Ok(Assembled { model, uset: st.uset, gpwg: st.gpwg, smp })
+    Ok(Assembled { model, geom: st.geom, uset: st.uset, g_m: st.g_m, gpwg: st.gpwg, smp })
 }
 
 /// Step 8 of the normal pipeline.
@@ -392,6 +446,7 @@ fn solve_full(a: &Assembled, nd: usize, config: &SolveConfig, par: Par) -> Resul
         error: vec![0.0; n],
         eigenvalues: out.eigenvalues,
         phi_a,
+        q: Mat::zeros(0, 0),
         certified: out.sturm_status == SturmStatus::Verified,
     })
 }
@@ -417,4 +472,81 @@ fn small_eigh(k: &Mat<f64>, m: &Mat<f64>, sigma: f64, n: usize) -> Result<(Vec<f
     let mut q = Mat::<f64>::from_fn(r, pick.len(), |i, j| eig.U()[(i, pick[j])] / s[pick[j]].sqrt());
     solve_upper_triangular_in_place(llt.L().transpose(), q.as_mut(), Par::Seq);
     Ok((pick.iter().map(|&i| sigma + 1.0 / s[i]).collect(), q))
+}
+
+/// Two eigenvalues this close (relative) belong to one shape space, in which the solver may pick
+/// any axes. The second value is relative to the highest mode, for rigid-body modes.
+const SAME_EIGENVALUE: [f64; 2] = [1e-6, 1e-9];
+
+/// Which modes of different points are the same physical mode.
+///
+/// `eigenvalues[p]` are the modes of point `p`; `neighbors` are pairs of points close enough for
+/// a shape to be recognized, with the mass inner products of their modes. Returns a track number
+/// per mode of each point. Matches are made in order of likeness, at least `min_mac`, and a track
+/// never has two modes of one point. A mode that is found nowhere else has a track of its own.
+pub fn track_modes(eigenvalues: &[Vec<f64>], neighbors: &[(usize, usize, Mat<f64>)], min_mac: f64) -> Vec<Vec<usize>> {
+    let start: Vec<usize> = eigenvalues
+        .iter()
+        .scan(0, |n, e| {
+            *n += e.len();
+            Some(*n - e.len())
+        })
+        .collect();
+    let owner: Vec<usize> = eigenvalues.iter().enumerate().flat_map(|(p, e)| vec![p; e.len()]).collect();
+
+    let mut links: Vec<(f64, usize, usize)> = Vec::new();
+    for (a, b, overlap) in neighbors {
+        let mac = grouped_mac(&eigenvalues[*a], &eigenvalues[*b], overlap);
+        for i in 0..mac.nrows() {
+            for j in 0..mac.ncols() {
+                if mac[(i, j)] >= min_mac {
+                    links.push((mac[(i, j)], start[*a] + i, start[*b] + j));
+                }
+            }
+        }
+    }
+    links.sort_by(|x, y| y.0.total_cmp(&x.0).then((x.1, x.2).cmp(&(y.1, y.2))));
+
+    let mut track: Vec<usize> = (0..owner.len()).collect();
+    let mut members: Vec<Vec<usize>> = track.iter().map(|&i| vec![i]).collect();
+    for (_, i, j) in links {
+        let (a, b) = (track[i], track[j]);
+        if a == b || members[a].iter().any(|&x| members[b].iter().any(|&y| owner[x] == owner[y])) {
+            continue;
+        }
+        let moved = std::mem::take(&mut members[b]);
+        moved.iter().for_each(|&x| track[x] = a);
+        members[a].extend(moved);
+    }
+    eigenvalues.iter().zip(&start).map(|(e, &s)| track[s..s + e.len()].to_vec()).collect()
+}
+
+/// Squared inner products. Between groups of equal eigenvalues, whose axes are arbitrary, the
+/// k-th mode of one is compared with the k-th of the other after the best rotation.
+pub fn grouped_mac(la: &[f64], lb: &[f64], overlap: &Mat<f64>) -> Mat<f64> {
+    let groups = |l: &[f64]| {
+        let floor = SAME_EIGENVALUE[1] * l.iter().fold(0.0f64, |a, b| a.max(b.abs()));
+        let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+        for i in 0..l.len() {
+            match out.last_mut() {
+                Some(g) if l[i] - l[i - 1] <= SAME_EIGENVALUE[0] * l[i].abs() + floor => g.end = i + 1,
+                _ => out.push(i..i + 1),
+            }
+        }
+        out
+    };
+    let mut mac = Mat::from_fn(overlap.nrows(), overlap.ncols(), |i, j| overlap[(i, j)] * overlap[(i, j)]);
+    let gb = groups(lb);
+    for a in groups(la) {
+        for b in gb.iter().filter(|b| a.len() > 1 && b.len() > 1) {
+            let block = overlap.submatrix(a.start, b.start, a.len(), b.len());
+            let Ok(s) = block.singular_values() else { continue };
+            for i in 0..a.len() {
+                for j in 0..b.len() {
+                    mac[(a.start + i, b.start + j)] = if i == j { s[i] * s[i] } else { 0.0 };
+                }
+            }
+        }
+    }
+    mac
 }

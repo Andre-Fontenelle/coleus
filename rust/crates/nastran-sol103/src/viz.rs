@@ -189,10 +189,12 @@ pub fn mode_translations_basic(res: &Sol103Result, mode: usize) -> Result<Vec<[f
             format!("Mode index {mode} out of range (n_modes = {}).", res.n_modes),
         ));
     }
-    let geo = &res.geometry;
-    let col = &res.phi_g_col_major[mode * res.n_g_dofs..(mode + 1) * res.n_g_dofs];
-    Ok(geo
-        .grid_dof_offset
+    Ok(translations_basic(&res.geometry, &res.phi_g_col_major[mode * res.n_g_dofs..(mode + 1) * res.n_g_dofs]))
+}
+
+/// Basic-frame translations per grid of one g-set vector.
+pub(crate) fn translations_basic(geo: &OutputGeometry, col: &[f64]) -> Vec<[f64; 3]> {
+    geo.grid_dof_offset
         .iter()
         .zip(&geo.grid_t_cd)
         .map(|(&off, t)| {
@@ -204,7 +206,7 @@ pub fn mode_translations_basic(res: &Sol103Result, mode: usize) -> Result<Vec<[f
                 t[2][0] * u[0] + t[2][1] * u[1] + t[2][2] * u[2],
             ]
         })
-        .collect())
+        .collect()
 }
 
 /// Little-endian `f32[3 n_nodes]` Basic translations of mode `mode` (0-based).

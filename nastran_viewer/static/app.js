@@ -37,6 +37,7 @@ const state = {
 let dirty = true;
 let labelsStale = true;
 let latest = 0;
+let sweep = null; // the panel of sweep.js, if this is a sweep
 
 const redraw = () => { dirty = true; };
 const relabel = () => { dirty = labelsStale = true; };
@@ -66,6 +67,15 @@ async function load(text, step) {
   }
 }
 
+/** The sign of a mode is arbitrary: keep the one that is most like the shape shown before. */
+function alignSign(shape, before) {
+  let dot = 0;
+  for (let i = 0; i < shape.disp.length; i++) if (i % 4 !== 3) dot += shape.disp[i] * before.disp[i];
+  if (dot >= 0) return;
+  for (let i = 0; i < shape.disp.length; i++) if (i % 4 !== 3) shape.disp[i] = -shape.disp[i];
+  for (let k = 0; k < 3; k++) [shape.lowest[k], shape.highest[k]] = [-shape.highest[k], -shape.lowest[k]];
+}
+
 /** Bring mesh, mode shape and energy in line with the selected subcase, mode and coloring. */
 const refresh = () => load("Loading…", async (stale) => {
   const { subcase, mode } = state;
@@ -83,6 +93,7 @@ const refresh = () => load("Loading…", async (stale) => {
     state.selection = null;
     showGroups();
   }
+  if (sweep && shape && state.shape) alignSign(shape, state.shape);
   state.shape = shape;
   state.energy = null;
   if (shape) view.setMode(shape);
@@ -118,6 +129,16 @@ function showMode() {
   $("mode-text").textContent = !count ? "none" : rigid[mode] ? "Rigid body" : `${short(frequencies[mode])} Hz`;
   $("previous-mode").disabled = mode === 0;
   $("next-mode").disabled = mode >= count - 1;
+  sweep?.update(state.subcase, mode);
+}
+
+/** Shows mode `mode` of point `point` of a sweep. */
+function goTo(point, mode) {
+  if (point === state.subcase) return setMode(mode);
+  $("subcase").value = state.subcase = point;
+  state.mode = mode;
+  showModes();
+  refresh();
 }
 
 function setMode(mode) {
@@ -408,7 +429,7 @@ function showInfo() {
     head(`${m.types[m.elem_type[e]]} #${m.elem_ids[e]}`),
     list([
       ["Grids", grids], ["Property ID", prop === NONE ? "none" : String(m.properties[prop][1])],
-      [`Strain energy, mode ${state.mode + 1}`, energyRow(e)],
+      ...sweep ? [] : [[`Strain energy, mode ${state.mode + 1}`, energyRow(e)]],
     ]),
     ...cards,
   );
@@ -812,7 +833,13 @@ await load("Loading…", async () => {
   state.info = await getJson("/api/info");
   $("subcase").replaceChildren(...state.info.subcases.map((s, i) =>
     el("option", { value: i, textContent: s.label ? `${s.id}: ${s.label}` : s.id })));
-  $("subcase-row").hidden = state.info.subcases.length < 2;
+  $("subcase-row").hidden = state.info.sweep || state.info.subcases.length < 2;
+  if (state.info.sweep) {
+    $("color").querySelector('[value="energy"]').remove(); // a sweep does not save energies
+    const { SweepPanel } = await import("./sweep.js");
+    sweep = new SweepPanel($("sweep"), state.info, goTo);
+    $("subcase").value = state.subcase = sweep.nominal;
+  }
   showModes();
 });
 if (state.info) refresh();

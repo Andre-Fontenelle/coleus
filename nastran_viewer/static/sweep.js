@@ -369,6 +369,6 @@ export class SweepPanel {
       s.append(this.hoverable(svgEl("rect", { x: 0, y, width: w, height: row, fill: "transparent" }),
         `${this.describe(this.point, mode)}\nSensitivity to ${name}: ${text}`, () => this.goTo(this.point, mode)));
     });
-    this.otherNote.textContent = `100 %: the frequency grows as √${name}${values.some((v) => v < -1e-6) ? "; below 0 it falls" : ""}. Tracks in order of frequency at ${this.at(this.point)}.`;
+    this.otherNote.textContent = `Tracks in order of frequency at ${this.at(this.point)}.`;
   }
 }

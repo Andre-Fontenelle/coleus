@@ -14,7 +14,7 @@ import { showInfo } from "./info.js";
 import { drawLabels, labels, point } from "./labels.js";
 import { createPalette, describeKeys } from "./palette.js";
 import { PERIOD, PICTURE_OPTIONS, copyImage, saveGif } from "./pictures.js";
-import { COLOR, FLAT, RAMPS } from "./scene.js";
+import { COLOR, FLAT, NODAL, RAMPS, STYLE } from "./scene.js";
 import {
   app, canEdit, canSolve, current, energyUsable, hasEnergies, isDrawnMode, isRigid, isSolved, isSolving, isUnstable, state, view,
 } from "./state.js";
@@ -352,12 +352,12 @@ function applyColor() {
   const choice = $("color").value;
   const { shape, energy } = state;
   const signed = ["0", "1", "2"].includes(choice);
-  // Magnitude and strain energy are never negative, so flat coloring has no use there.
+  // Magnitude and strain energy are never negative, so the other styles have no use there.
   for (const input of document.querySelectorAll('input[name="style"]')) input.disabled = !signed;
-  const flat = signed && checked("style") === "flat";
   $("style").hidden = choice === "group";
   if (!signed) document.querySelector('input[name="style"][value="gradient"]').checked = true;
-  u.uFlat.value = flat;
+  const style = STYLE[checked("style").toUpperCase()];
+  u.uStyle.value = style;
 
   const legend = [];
   if (choice === "group" || !shape) {
@@ -391,7 +391,10 @@ function applyColor() {
     u.uRange.value = max;
     legend.push(el("strong", { textContent: $("color").selectedOptions[0].textContent }));
     if (max === 0) legend.push(el("p", { textContent: "Zero in this mode." }));
-    else if (flat) legend.push(swatch(FLAT.positive, `Positive, up to ${text(up)}`), swatch(FLAT.negative, `Negative, down to ${text(-down)}`));
+    else if (style === STYLE.NODAL) {
+      legend.push(swatch(NODAL.line, "Nodal line (zero displacement)"));
+      if (Math.min(low, high) < NEGLIGIBLE) legend.push(el("p", { textContent: "It does not change sign in this mode." }));
+    } else if (style === STYLE.FLAT) legend.push(swatch(FLAT.positive, `Positive, up to ${text(up)}`), swatch(FLAT.negative, `Negative, down to ${text(-down)}`));
     else if (signed) legend.push(bar(RAMPS.diverging), ticks(text(-max), "0", text(max)));
     else legend.push(bar(RAMPS.sequential), ticks("0", text(max)));
   }

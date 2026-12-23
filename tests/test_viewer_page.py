@@ -957,3 +957,86 @@ def test_saved_sweep_says_why_there_are_no_values(show, tmp_path: Path) -> None:
     page = show(tmp_path / "sweep")
     select(page, "CQUAD4 #101")
     assert "saved sweep has no element values" in page.locator("#info").inner_text()
+
+
+# --- nodal lines ----------------------------------------------------------------------------------
+
+def _plate(n: int = 4) -> str:
+    """Square plate, clamped along x = 0."""
+    k = n + 1
+    lines = ["SOL 103", "CEND", "METHOD = 1", "SPC = 1", "BEGIN BULK", "EIGRL,1,,,3", "MAT1,1,7.+10,,.33,2700.", "PSHELL,1,1,.01,1"]
+    lines += [f"GRID,{j * k + i + 1},,{i / n},{j / n},0." for j in range(k) for i in range(k)]
+    lines += [f"CQUAD4,{j * n + i + 1},1,{j * k + i + 1},{j * k + i + 2},{j * k + i + k + 2},{j * k + i + k + 1}" for j in range(n) for i in range(n)]
+    lines += [f"SPC1,1,123456,{j * k + 1}" for j in range(k)]
+    return "\n".join([*lines, "ENDDATA"])
+
+
+# Colors where the displacement changes sign along a side of a triangle, and at the middle of the triangles that are
+# far from there. Without the pixels at the outline of the plate.
+NODAL = """async () => {
+    const { view, state: { mesh } } = nastranViewer, component = view.uniforms.uComponent.value;
+    document.querySelector("input[name=style]:checked").dispatchEvent(new Event("change")); // draws again, as only that frame can be read
+    const blob = await new Promise((r) => requestAnimationFrame(() => view.canvas.toBlob(r)));
+    const image = await createImageBitmap(blob), ctx = new OffscreenCanvas(image.width, image.height).getContext("2d");
+    ctx.drawImage(image, 0, 0);
+    const at = (p) => { p.project(view.camera); return [((p.x + 1) / 2) * image.width, ((1 - p.y) / 2) * image.height]; };
+    const color = (p) => Array.from(ctx.getImageData(...at(p).map(Math.floor), 1, 1).data);
+    const v = (g) => view.uniforms.uDisp.value.image.data[4 * g + component];
+    const point = (g) => view.gridPosition(g, view.camera.position.clone());
+    const zero = [], away = [];
+    for (let t = 0; t < mesh.tris.length; t += 3) {
+        const g = Array.from(mesh.tris.subarray(t, t + 3)), high = Math.max(...g.map(v)), low = Math.min(...g.map(v));
+        for (let k = 0; k < 3; k++) {
+            const a = g[k], b = g[(k + 1) % 3];
+            if (Math.abs(v(a)) > 1e-6 && Math.abs(v(b)) > 1e-6 && v(a) * v(b) < 0) zero.push(color(point(a).lerp(point(b), v(a) / (v(a) - v(b)))));
+        }
+        const middle = point(g[0]).add(point(g[1])).add(point(g[2])).divideScalar(3);
+        const mean = g.reduce((sum, i) => sum + v(i), 0) / 3;
+        if (Math.abs(mean) > 0.3 * (high - low)) away.push(color(middle));
+    }
+    // Free grids that do not move. Not beside the support, where all of a triangle can be still.
+    const still = [];
+    for (let g = 0; g < mesh.nGrids; g++) if (g % 5 > 1 && Math.abs(v(g)) < 1e-6) still.push(g);
+    return { zero, away, still: still.map((g) => color(point(g).lerp(point(g - 1), 0.1))) };
+}"""
+
+
+def test_nodal_line_is_drawn_where_the_displacement_is_zero(show) -> None:
+    page = show(_nastran_rs.run_bdf_str(_plate()))
+    page.evaluate("nastranViewer.view.view([0, 0, 1], true)")
+    page.select_option("#color", "2")
+    page.locator("input[name=style][value=nodal]").check(force=True)
+    settled(page)
+
+    def on_line(c: list[int]) -> bool:
+        return c[0] > 180 and c[1] < 90
+
+    def gray(c: list[int]) -> bool:
+        return max(c[:3]) - min(c[:3]) < 15 and min(c[:3]) > 50  # software rendering puts edge color inside the faces
+
+    legend = page.locator("#legend")
+    # Bending: only the support is still.
+    assert "Nodal line" in legend.inner_text() and "not change sign" in legend.inner_text()
+    colors = page.evaluate(NODAL)
+    assert not colors["zero"] and len(colors["away"]) > 10 and all(map(gray, colors["away"]))
+    # Torsion: along the middle, where the edges of the elements are. Then bending again, across the elements.
+    # The line is the same with the shape as it is, and at any instant of its motion.
+    for mode in (1, 2):
+        page.click("#next-mode")
+        settled(page)
+        assert state(page, "mode") == mode and "not change sign" not in legend.inner_text()
+        for shape in ("deformed", "undeformed"):
+            page.locator(f"input[name=shape][value={shape}]").check(force=True)
+            settled(page)
+            colors = page.evaluate(NODAL)
+            assert len(colors["away"]) > 10 and all(map(gray, colors["away"]))
+            assert all(map(on_line, colors["zero"]))
+        if mode == 2:
+            assert len(colors["zero"]) >= 4
+        else:
+            assert len(colors["still"]) == 3 and all(map(on_line, colors["still"]))
+    # Magnitude is zero in single points at most.
+    page.select_option("#color", "3")
+    settled(page)
+    assert page.locator("input[name=style][value=nodal]").is_disabled() and "Nodal" not in legend.inner_text()
+    assert page.errors == []

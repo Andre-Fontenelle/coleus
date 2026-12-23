@@ -30,6 +30,9 @@ export const RAMPS = {
   diverging: ramp(["#2166ac", "#67a9cf", "#d1e5f0", "#f2f2f2", "#fddbc7", "#ef8a62", "#b2182b"]),
 };
 export const FLAT = { positive: "#d6604d", negative: "#4393c3", neutral: "#9aa3ad" };
+/** The line where a displacement is zero, and the rest of the model beside it. */
+export const NODAL = { line: "#d81b60", model: "#d3d7dc" };
+export const STYLE = { GRADIENT: 0, FLAT: 1, NODAL: 2 };
 
 const COMMON = /* glsl */ `
   precision highp float; precision highp int; precision highp sampler2D;
@@ -59,7 +62,8 @@ const VERTEX = COMMON + /* glsl */ `
   // screen, but in front of the geometry it is attached to.
   vec4 project(uint g, float lift) { return projectionMatrix * vec4(viewPosition(g) * (1.0 - lift), 1.0); }
   float cut(uint g) { return dot(uCut.xyz, texelFetch(uPos, texel(g), 0).xyz) - uCut.w; }
-  float value(uint g) { return texelFetch(uDisp, texel(g), 0)[uComponent]; }
+  // Round-off counts as zero. Otherwise there would be nodal lines all over the parts that do not move.
+  float value(uint g) { float v = texelFetch(uDisp, texel(g), 0)[uComponent]; return abs(v) < 1e-6 ? 0.0 : v; }
   // Loads the element's look; false if this pass does not draw it.
   bool element(uint e) {
     vId = e;
@@ -74,12 +78,12 @@ const VERTEX = COMMON + /* glsl */ `
   const vec4 CLIPPED = vec4(2.0, 2.0, 2.0, 1.0);
 `;
 const FRAGMENT = COMMON + /* glsl */ `
-  uniform int uColorMode, uComponent;
-  uniform bool uFlat;
+  uniform int uColorMode, uComponent, uStyle;
+  uniform float uPixelRatio;
   uniform float uRange; // peak of the motion, so the scale does not move
   uniform float uPhase; // instant shown: 1 at the peak, -1 at the opposite one
   uniform sampler2D uSequential, uDiverging;
-  uniform vec3 uPositive, uNegative, uNeutral;
+  uniform vec3 uPositive, uNegative, uNeutral, uNodalLine, uNodalModel;
   uniform uint uSelected;
   flat in vec4 vElem;
   flat in float vEnergy;
@@ -94,9 +98,10 @@ const FRAGMENT = COMMON + /* glsl */ `
   vec3 surfaceColor() {
     vec3 c = vElem.rgb;
     if (uColorMode == ${COLOR.DISPLACEMENT}) {
-      if (uRange <= 0.0) c = uNeutral;
+      if (uStyle == ${STYLE.NODAL}) c = uNodalModel;
+      else if (uRange <= 0.0) c = uNeutral;
       else if (uComponent == 3) c = texture(uSequential, vec2(abs(uPhase) * vValue / uRange, 0.5)).rgb;
-      else if (!uFlat) c = texture(uDiverging, vec2(0.5 + 0.5 * uPhase * vValue / uRange, 0.5)).rgb;
+      else if (uStyle == ${STYLE.GRADIENT}) c = texture(uDiverging, vec2(0.5 + 0.5 * uPhase * vValue / uRange, 0.5)).rgb;
       else if (abs(vValue) < 1e-6 || uPhase == 0.0) c = uNeutral;
       else c = uPhase * vValue > 0.0 ? uPositive : uNegative;
     } else if (uColorMode == ${COLOR.ENERGY}) {
@@ -105,6 +110,14 @@ const FRAGMENT = COMMON + /* glsl */ `
         : texture(uSequential, vec2(uPhase * uPhase * vEnergy / uRange, 0.5)).rgb;
     }
     return vId == uSelected ? mix(c, vec3(1.0, 0.85, 0.1), 0.7) : c;
+  }
+  // "c" with the nodal line over it, if this is closer to it than "reach" pixels. The displacement is linear in a
+  // face, so its gradient gives the distance. The line does not depend on the phase: all points move in step.
+  vec3 withNodalLine(vec3 c, float reach) {
+    float gradient = length(vec2(dFdx(vValue), dFdy(vValue)));
+    if (uColorMode != ${COLOR.DISPLACEMENT} || uStyle != ${STYLE.NODAL} || uRange <= 0.0 || gradient == 0.0) return c;
+    float d = abs(vValue) / gradient, r = reach * uPixelRatio;
+    return mix(uNodalLine, c, smoothstep(r - 0.5, r + 0.5, d));
   }
 `;
 
@@ -150,6 +163,7 @@ const FACE = {
         float strength = 0.75 * (1.0 - smoothstep(0.12, 0.4, max(d.x, max(d.y, d.z))));
         c = mix(c, vec3(0.05, 0.07, 0.1), strength * (1.0 - min(a.x, min(a.y, a.z))));
       }
+      if (uPass != ${PASS.SELECTED}) c = withNodalLine(c, 1.7); // over the edges, which it often runs along
       outColor = vec4(c, vElem.a);
     }`,
 };
@@ -198,7 +212,7 @@ const LINE = {
   fragmentShader: FRAGMENT + /* glsl */ `
     void main() {
       if (vCut > 0.0) discard;
-      outColor = uPass == ${PASS.PICK} ? packId(${KIND.ELEMENT}) : vec4(surfaceColor(), vElem.a);
+      outColor = uPass == ${PASS.PICK} ? packId(${KIND.ELEMENT}) : vec4(withNodalLine(surfaceColor(), 4.0), vElem.a); // a point on a line, so make it larger
     }`,
 };
 
@@ -306,9 +320,10 @@ export class SceneView {
       uPos: { value: null }, uDisp: { value: null }, uElem: { value: null }, uEnergy: { value: null },
       uGrid: { value: null }, uScale: { value: 0 }, uComponent: { value: 3 },
       uViewport: { value: new THREE.Vector2(1, 1) }, uPixelRatio: { value: 1 },
-      uColorMode: { value: COLOR.GROUP }, uFlat: { value: false }, uRange: { value: 0 }, uPhase: { value: 1 },
+      uColorMode: { value: COLOR.GROUP }, uStyle: { value: STYLE.GRADIENT }, uRange: { value: 0 }, uPhase: { value: 1 },
       uSequential: { value: rampTexture(RAMPS.sequential) }, uDiverging: { value: rampTexture(RAMPS.diverging) },
       uPositive: { value: c(FLAT.positive) }, uNegative: { value: c(FLAT.negative) }, uNeutral: { value: c(FLAT.neutral) },
+      uNodalLine: { value: c(NODAL.line) }, uNodalModel: { value: c(NODAL.model) },
       uCut: { value: new THREE.Vector4(0, 0, 0, 1) }, uSelected: { value: NONE }, uSelectedCenter: { value: new THREE.Vector3() }, uSelectedGrid: { value: NONE }, uShowGrids: { value: false }, uOpaqueOnly: { value: false }, uEdges: { value: true },
     };
     this.resize();

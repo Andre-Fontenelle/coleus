@@ -251,14 +251,14 @@ function settingOptions() {
   const cut = (v) => (v.length > 28 ? `${v.slice(0, 27)}…` : v || "none");
   return [
     { title: "Solve now", words: "run", available: canSolve, run: () => solve() },
-    setting("Number of modes", "modes", "eigrl nd roots", (v) => (v === null ? "all in range" : String(v)), typed("The lowest ones are found (EIGRL ND). Leave it empty for all in the frequency range.", orNothing)),
-    setting("Lowest frequency", "v1", "eigrl v1 range", hertz, typed("In Hz (EIGRL V1). Leave it empty for no limit.", orNothing)),
-    setting("Highest frequency", "v2", "eigrl v2 range", hertz, typed("In Hz (EIGRL V2). Leave it empty for no limit.", orNothing)),
-    setting("Mass factor", "wtmass", "param wtmass weight", num, typed("Masses are multiplied by it (PARAM,WTMASS).")),
-    setting("Mass matrix", "coupmass", "param coupmass lumped coupled consistent", (v) => (v ? "Coupled" : "Lumped"), toggled),
-    setting("Fix directions without stiffness", "autospc", "param autospc", (v) => (v ? "On" : "Off"), toggled),
-    setting("Shell drilling stiffness", "k6rot", "param k6rot", num, typed("PARAM,K6ROT.")),
-    setting("Mass reference point", "grdpnt", "param grdpnt grid", (v) => (v > 0 ? `Grid #${v}` : "Origin"), typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT).")),
+    setting("Number of modes (ND)", "modes", "eigrl nd roots", (v) => (v === null ? "all in range" : String(v)), typed("The lowest ones are found (EIGRL ND). Leave it empty for all in the frequency range.", orNothing)),
+    setting("Lowest frequency (V1)", "v1", "eigrl v1 range", hertz, typed("In Hz (EIGRL V1). Leave it empty for no limit.", orNothing)),
+    setting("Highest frequency (V2)", "v2", "eigrl v2 range", hertz, typed("In Hz (EIGRL V2). Leave it empty for no limit.", orNothing)),
+    setting("Mass factor (WTMASS)", "wtmass", "param wtmass weight", num, typed("Masses are multiplied by it (PARAM,WTMASS).")),
+    setting("Mass matrix (COUPMASS)", "coupmass", "param coupmass lumped coupled consistent", (v) => (v ? "Coupled" : "Lumped"), toggled),
+    setting("Fix directions without stiffness (AUTOSPC)", "autospc", "param autospc", (v) => (v ? "On" : "Off"), toggled),
+    setting("Shell drilling stiffness (K6ROT)", "k6rot", "param k6rot", num, typed("PARAM,K6ROT.")),
+    setting("Mass reference point (GRDPNT)", "grdpnt", "param grdpnt grid", (v) => (v > 0 ? `Grid #${v}` : "Origin"), typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT).")),
     setting("Title", "title", "name", cut, typed("Shown at the top of the page.", (text) => text.trim())),
     { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).length > 0, run: () => changeSettings({}) },
   ];

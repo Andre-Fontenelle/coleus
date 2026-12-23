@@ -14,10 +14,13 @@
 //! - Only ONE numeric sparse factor is ever live at a time (previous factor is explicitly
 //!   dropped before factoring the next shift).
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 
 use faer::{Mat, MatRef, Par, Side};
-use nastran_core::{CancellationToken, EigrlCard, Inertia, NastranError, SturmStatus};
+use nastran_core::{
+    CancellationToken, EigrlCard, Inertia, NastranError, ReadActivity, ReadProgress, SturmStatus,
+};
 
 use crate::dense_solvers::{
     ComponentRbBasis, ReadOutput, ZeroModes, dense_generalized_eigh_spd, freq_to_eig_bound,
@@ -41,6 +44,45 @@ const PRINCIPAL_ANGLE_DEDUP_SIN: f64 = 1e-6;
 
 /// Rounds of shift-inverted Rayleigh–Ritz allowed to bring all modes within the residual gate.
 const MAX_REFINEMENTS: usize = 4;
+
+/// Sends [`ReadProgress`] to the caller. It only reads the state of the solver.
+struct Reporter<'a> {
+    sink: &'a dyn Fn(ReadProgress),
+    /// The modes that count as found: `(low, high]`.
+    window: Cell<(f64, f64)>,
+    wanted: Cell<Option<usize>>,
+    found: Cell<usize>,
+    shift: Cell<usize>,
+    checking: Cell<bool>,
+}
+
+impl Reporter<'_> {
+    fn send(&self, activity: ReadActivity) {
+        let wanted = self.wanted.get();
+        let found = self.found.get().min(wanted.unwrap_or(usize::MAX));
+        (self.sink)(ReadProgress { activity, found, wanted });
+    }
+
+    /// After `iteration` block steps at the current shift.
+    fn searching(&self, iteration: usize, pool: &GlobalLockedPool) {
+        self.count(pool);
+        self.send(ReadActivity::Searching { shift: self.shift.get(), iteration });
+    }
+
+    /// From here on, factorizations are for the Sturm count.
+    fn checking(&self, pool: &GlobalLockedPool) {
+        self.checking.set(true);
+        self.count(pool);
+        self.send(ReadActivity::Checking);
+    }
+
+    fn count(&self, pool: &GlobalLockedPool) {
+        let (low, high) = self.window.get();
+        let found = pool.approx_lams.iter().filter(|&&l| l > low && l <= high).count();
+        // The estimates of locked modes can still move across the ends of the range.
+        self.found.set(self.found.get().max(found));
+    }
+}
 
 /// Active numeric shift factor (either fast `SpdFactor` or certified `IndefiniteFactor`).
 enum ShiftFactor {
@@ -156,9 +198,20 @@ struct ShiftEngine<'a> {
     memory_budget_bytes: Option<usize>,
     probes_used: usize,
     max_probes: usize,
+    reporter: &'a Reporter<'a>,
+    factorizations: usize,
 }
 
 impl<'a> ShiftEngine<'a> {
+    /// To call before each numeric factorization.
+    fn report_factorization(&mut self) {
+        self.factorizations += 1;
+        self.reporter.send(ReadActivity::Factorizing {
+            number: self.factorizations,
+            check: self.reporter.checking.get(),
+        });
+    }
+
     fn reclaim_spd_sym(&mut self, fac: ShiftFactor) {
         if let Some(sym) = fac.into_spd_symbolic() {
             self.spd_sym = Some(sym);
@@ -185,6 +238,7 @@ impl<'a> ShiftEngine<'a> {
             return Ok(None);
         }
         self.probes_used += 1;
+        self.report_factorization();
 
         let s_vec =
             build_equilibration_vec(self.k_diag, self.m_diag, self.k_rmax, self.m_rmax, sigma);
@@ -540,7 +594,10 @@ fn run_single_shift_lanczos(
     pool: &mut GlobalLockedPool,
     rng: &mut DetRng,
     token: &CancellationToken,
+    reporter: &Reporter<'_>,
 ) -> Result<(usize, Option<f64>), NastranError> {
+    reporter.shift.set(reporter.shift.get() + 1);
+    reporter.searching(0, pool);
     if target_new_in_window == 0 || pool.len() >= m_rank_bound {
         return Ok((0, None));
     }
@@ -600,6 +657,9 @@ fn run_single_shift_lanczos(
     for step in 0..max_outer_steps {
         if token.is_cancelled() {
             return Err(NastranError::Cancelled);
+        }
+        if step > 0 {
+            reporter.searching(step, pool);
         }
 
         // Expand Krylov subspace by applying A_sigma to the last active block
@@ -916,6 +976,7 @@ pub fn sparse_step8_multi_shift_lanczos(
     seed: u64,
     memory_budget_bytes: Option<usize>,
     token: &CancellationToken,
+    progress: &dyn Fn(ReadProgress),
 ) -> Result<ReadOutput, NastranError> {
     let na = k_aa.nrows;
     if na == 0 {
@@ -1005,6 +1066,14 @@ pub fn sparse_step8_multi_shift_lanczos(
         .max(1e-15 * lam_mean)
         .max(1e-300 * lam_diag_min.max(1.0));
 
+    let reporter = Reporter {
+        sink: progress,
+        window: Cell::new((f64::NEG_INFINITY, f64::INFINITY)),
+        wanted: Cell::new(eigrl.v2.is_none().then_some(nd_target)),
+        found: Cell::new(0),
+        shift: Cell::new(0),
+        checking: Cell::new(false),
+    };
     let ordering = symbolic.stats.ordering;
     let mut engine = ShiftEngine {
         k_aa,
@@ -1021,6 +1090,8 @@ pub fn sparse_step8_multi_shift_lanczos(
         memory_budget_bytes,
         probes_used: 0,
         max_probes: max_sturm_probes.max(2),
+        reporter: &reporter,
+        factorizations: 0,
     };
 
     // m-set storage optimization when null(M) is coordinate-aligned
@@ -1091,6 +1162,7 @@ pub fn sparse_step8_multi_shift_lanczos(
         let try_spd = |eng: &mut ShiftEngine<'_>,
                        s_try: f64|
          -> Result<(ShiftFactor, Vec<f64>), (Vec<f64>, SymCsc<u32>)> {
+            eng.report_factorization();
             let s_v = build_equilibration_vec(
                 eng.k_diag,
                 eng.m_diag,
@@ -1245,6 +1317,18 @@ pub fn sparse_step8_multi_shift_lanczos(
         (nd_target + b.min(4)).min(mass_info.rank_bound)
     };
 
+    // With V2 the number of wanted modes is known once those below V2 were counted.
+    let wanted_below_v2 = |nu_v2: usize| {
+        let in_band = nu_v2.saturating_sub(nu_low);
+        nd_req_opt.map_or(in_band, |nd| nd.min(in_band))
+    };
+    reporter.window.set((sigma_low, sigma_v2_opt.unwrap_or(f64::INFINITY)));
+    reporter.wanted.set(match (cached_v2, sigma_v2_opt) {
+        (Some((_, nu_v2)), _) => Some(wanted_below_v2(nu_v2)),
+        (None, Some(_)) => None,
+        (None, None) => Some(nd_target.min(mass_info.rank_bound.saturating_sub(nu_low))),
+    });
+
     // Run Shift 0 at `sigma_low` using `first_fac_opt`
     let mut shifts_used = 1usize;
     let best_unconv_shift0 = {
@@ -1278,6 +1362,7 @@ pub fn sparse_step8_multi_shift_lanczos(
             &mut pool,
             &mut rng,
             token,
+            &reporter,
         )?;
         // Drop numeric factor 0 immediately before any subsequent factorization!
         engine.reclaim_spd_sym(fac0);
@@ -1319,6 +1404,7 @@ pub fn sparse_step8_multi_shift_lanczos(
                 &mut pool,
                 &mut rng,
                 token,
+                &reporter,
             )?;
             engine.reclaim_spd_sym(fac_j);
         }
@@ -1392,6 +1478,7 @@ pub fn sparse_step8_multi_shift_lanczos(
                 &mut pool,
                 &mut rng,
                 token,
+                &reporter,
             )?;
             engine.reclaim_spd_sym(fac_m);
             if n_new == 0 && pool.approx_lams.iter().copied().fold(sigma_low, f64::max) <= lam_hi {
@@ -1420,6 +1507,7 @@ pub fn sparse_step8_multi_shift_lanczos(
                 engine.probe_sturm_count(sigma_v2, 1.0)?
         {
             cached_v2 = Some((s_v2_used, nu_v2));
+            reporter.wanted.set(Some(wanted_below_v2(nu_v2)));
             let expected_in_v1_v2 = nu_v2.saturating_sub(nu_low);
             let want_in_band = nd_req_opt
                 .map(|nd| nd.min(expected_in_v1_v2))
@@ -1455,6 +1543,7 @@ pub fn sparse_step8_multi_shift_lanczos(
                     &mut pool,
                     &mut rng,
                     token,
+                    &reporter,
                 )?;
             }
             engine.reclaim_spd_sym(fac_v2);
@@ -1464,6 +1553,7 @@ pub fn sparse_step8_multi_shift_lanczos(
     // =========================================================================
     // PHASE C: Certified Upper Sturm Probe + Sturm-Triggered Bisection & Restarts
     // =========================================================================
+    reporter.checking(&pool);
     let (mut rr_lams, mut phi_all) = pool.global_rayleigh_ritz(k_aa, m_aa)?;
 
     // Determine the exact upper Sturm shift `sigma_high`
@@ -1676,6 +1766,7 @@ pub fn sparse_step8_multi_shift_lanczos(
                 &mut pool,
                 &mut rng,
                 token,
+                &reporter,
             )?;
             engine.reclaim_spd_sym(fac_res);
 
@@ -1764,6 +1855,8 @@ pub fn sparse_step8_multi_shift_lanczos(
             engine.reclaim_spd_sym(fac);
         }
     }
+
+    reporter.checking(&pool);
 
     // Drop symbolic structures explicitly before Step 9!
     drop(engine);
@@ -2016,6 +2109,7 @@ mod tests {
             103,
             None,
             &CancellationToken::new(),
+            &|_| {},
         )
         .expect("multi-shift solve on multiplicity-12 cluster");
 
@@ -2092,6 +2186,7 @@ mod tests {
             103,
             None,
             &CancellationToken::new(),
+            &|_| {},
         )
         .expect("sparse V1..V2 band");
 

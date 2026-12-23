@@ -15,6 +15,7 @@ import { drawLabels, labels, point } from "./labels.js";
 import { createPalette, describeKeys } from "./palette.js";
 import { dropLines, runColor, runLines } from "./nodal.js";
 import { PERIOD, PICTURE_OPTIONS, copyImage, saveGif } from "./pictures.js";
+import { showProgress } from "./progress.js";
 import { COLOR, FLAT, NODAL, RAMPS, STYLE } from "./scene.js";
 import {
   app, canEdit, canSolve, current, energyUsable, hasEnergies, isDrawnMode, isRigid, isSolved, isSolving, isUnstable, state, view,
@@ -177,6 +178,7 @@ async function solve(start = true) {
   /** What cannot be done meanwhile. */
   const block = (on) => {
     button.hidden = !on;
+    if (!on) showProgress(null);
     $("solve").disabled = $("solve-again").disabled = on;
     showHistory();
   };
@@ -187,6 +189,7 @@ async function solve(start = true) {
     while (status.state === "running") {
       ran = true;
       if (button.hidden) block(true);
+      showProgress(status);
       label.textContent = button.disabled ? "Cancelling…" : `Solving… ${Math.round(100 * status.fraction)} %`;
       await new Promise((resolve) => { setTimeout(resolve, 300); });
       status = await getJson("/api/solve");

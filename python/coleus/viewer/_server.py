@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import numpy as np
 
 from ._history import ELEMENTS_OF, FAMILY, FAMILY_OF, Modes, Run, as_python, difference, list_changes, pair
+from ._progress import Progress
 
 STATIC = Path(__file__).parent / "static"
 # The wheel carries its own copy; a source checkout uses the one in the repository.
@@ -61,6 +62,7 @@ class Solver:
         self._lock = threading.Lock()
         self._token: Any = None
         self.status: dict[str, Any] = {"state": "idle"}
+        self._progress = Progress(1)
         self.settings: dict[str, Any] = {}
         self.edited: list[str] = []
         self.incomplete: dict[str, list[str]] = {}
@@ -327,9 +329,16 @@ class Solver:
                 self.status = {"state": "done"}
                 return
             self._token = _core.CancellationToken()
-            self.status = {"state": "running", "fraction": 0.0}
-            args = (self.model, self.settings, self.changes, self._token)
+            # A deck that cannot be solved has no settings; the solve then says why.
+            self._progress = Progress(1 if self.model.setup_error else len(self.model.settings["title"]))
+            self.status = {"state": "running"}
+            args = (self.model, self.settings, self.changes, self._token, self._progress)
             threading.Thread(target=self._run, args=args, name="nastran-solve", daemon=True).start()
+
+    def progress(self) -> dict[str, Any]:
+        """The status and, while solving, where the solve is."""
+        status = self.status
+        return {**status, **self._progress.state()} if status["state"] == "running" else status
 
     def cancel(self) -> None:
         """The solve stops at the end of its current step."""
@@ -409,11 +418,10 @@ class Solver:
             self.revision = (self.revision[0] + 1, self.revision[1] + 1)
             self._list_cards()
 
-    def _run(self, model: Any, settings: dict[str, Any], changes: list[dict[str, Any]], token: Any) -> None:
+    def _run(
+        self, model: Any, settings: dict[str, Any], changes: list[dict[str, Any]], token: Any, progress: Progress
+    ) -> None:
         from .. import _core
-
-        def progress(step: int, phase: str, detail: str, fraction: float) -> None:
-            self.status = {"state": "running", "fraction": fraction}
 
         subcases = None
         try:
@@ -662,7 +670,7 @@ class _Handler(BaseHTTPRequestHandler):
         except Exception as e:  # shown in the page
             return self._send_json({"error": _plain(str(e))}, 400)
         try:
-            answer = solver.status if url.path.startswith("/api/solve") else self._info()
+            answer = solver.progress() if url.path.startswith("/api/solve") else self._info()
         except Exception as e:  # not a mistake in the request
             return self._send_json({"error": f"{type(e).__name__}: {e}"}, 500)
         self._send_json(answer)
@@ -701,7 +709,7 @@ class _Handler(BaseHTTPRequestHandler):
         if url.path == "/api/info":
             return self._send_json({**self._info(), "sweep": self.server.sweep})
         if url.path == "/api/solve":
-            return self._send_json(self.server.solver.status)
+            return self._send_json(self.server.solver.progress())
         if url.path == "/api/changes":
             solver = self.server.solver
             return self._send(200, as_python(solver.settings, solver.file).encode(), "text/plain; charset=utf-8")

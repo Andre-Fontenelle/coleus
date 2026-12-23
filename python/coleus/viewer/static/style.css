@@ -213,7 +213,7 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #gizmo > button { position: absolute; width: 22px; height: 22px; margin: -11px; padding: 0; border-radius: 50%; font-size: 10px; font-weight: 700; color: #0b0f14; border-color: transparent; }
 #gizmo div { position: absolute; top: 110px; left: 0; right: 0; display: flex; justify-content: center; gap: 6px; }
 #gizmo div button { padding: 0; width: 40px; height: 20px; font-size: 10px; }
-#legend, #info, #busy, #error { position: absolute; background: #1b2129ee; border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; }
+#legend, #info, #busy, #error, #progress { position: absolute; background: #1b2129ee; border: 1px solid var(--line); border-radius: 7px; padding: 10px 12px; }
 #legend { left: 12px; bottom: 12px; width: 250px; }
 #legend canvas { display: block; width: 100%; height: 12px; margin: 6px 0 3px; border-radius: 2px; }
 #legend .ticks { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
@@ -231,6 +231,23 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #busy { top: 12px; left: 50%; transform: translateX(-50%); }
 #busy::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 8px; vertical-align: -1px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+/* Below the buttons in the corner, which can take two lines. An error lies over it. */
+#progress { top: 94px; left: 12px; width: min(310px, calc(100% - 24px)); }
+#progress summary { cursor: pointer; font-weight: 600; }
+#progress summary .time { float: right; }
+#progress .time { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }
+#progress progress { display: block; width: 100%; height: 4px; margin: 8px 0; appearance: none; border: 0; border-radius: 2px; overflow: hidden; background: var(--line); }
+#progress ::-webkit-progress-bar { background: var(--line); }
+#progress ::-webkit-progress-value { background: var(--accent); }
+#progress ::-moz-progress-bar { background: var(--accent); }
+#progress p { margin: 0; color: var(--muted); font-variant-numeric: tabular-nums; }
+#progress ol { list-style: none; margin: 4px 0 0; padding: 0; }
+#progress li { position: relative; display: grid; grid-template-columns: 1fr auto; column-gap: 8px; padding: 2px 0 2px 20px; color: var(--muted); }
+#progress li::before { content: "○"; position: absolute; left: 1px; }
+#progress li p { grid-column: 1 / -1; }
+#progress li.done::before { content: "✓"; color: #7bc48a; }
+#progress li.now { color: var(--text); }
+#progress li.now::before { content: "●"; color: var(--accent); }
 /* Below the buttons in the corner. */
 #error { top: 94px; left: 12px; right: 140px; border-color: #d6604d; }
 #error:not([hidden]) { display: flex; justify-content: space-between; align-items: start; gap: 8px; }

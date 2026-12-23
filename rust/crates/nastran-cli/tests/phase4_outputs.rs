@@ -90,6 +90,35 @@ fn progress_events_cover_every_dmap_step_and_are_monotone() {
 }
 
 #[test]
+fn sparse_step_8_reports_modes_found_and_does_not_change_the_results() {
+    let mut deck = nastran_bdf::parse_bdf_str(&block_deck(false), None).unwrap();
+    let config = SolveConfig { dense_threshold: 0, ..SolveConfig::default() };
+    // ND, and V2 alone, where the number of modes is only known after a Sturm count.
+    for (nd, v2) in [(Some(6), None), (None, Some(2000.0))] {
+        for sc in &mut deck.subcases {
+            (sc.eigrl.nd, sc.eigrl.v1, sc.eigrl.v2) = (nd, None, v2);
+        }
+        let silent = run_sol103_deck(&deck, &config, &CancellationToken::new()).unwrap();
+        let events: Mutex<Vec<ProgressEvent>> = Mutex::new(Vec::new());
+        let sink = |e: ProgressEvent| events.lock().unwrap().push(e);
+        let out = run_sol103_deck_with_progress(&deck, &config, &CancellationToken::new(), &sink).unwrap();
+        for (a, b) in silent.iter().zip(&out) {
+            assert!(a.result.n_modes > 0);
+            assert_eq!(a.result.eigenvalues, b.result.eigenvalues);
+        }
+        let ev = events.into_inner().unwrap();
+        assert!(ev.windows(2).all(|w| w[1].fraction >= w[0].fraction), "{ev:?}");
+        let details: Vec<&str> = ev.iter().filter(|e| e.step == 8).map(|e| e.detail.as_str()).collect();
+        for part in ["factorization 1", "shift 1, iteration 0", "checking that none is missing"] {
+            assert!(details.iter().any(|d| d.contains(part)), "no {part:?} in {details:?}");
+        }
+        // The last report has all modes.
+        let n = out[0].result.n_modes;
+        assert!(details.last().unwrap().starts_with(&format!("{n} of {n} modes found, ")), "{details:?}");
+    }
+}
+
+#[test]
 fn cancellation_requested_mid_run_stops_at_next_phase_boundary() {
     let deck = nastran_bdf::parse_bdf_str(&block_deck(false), None).unwrap();
     let token = CancellationToken::new();

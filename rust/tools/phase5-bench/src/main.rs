@@ -331,14 +331,17 @@ fn main() {
     let t0 = Instant::now();
     let sink = |ev: ProgressEvent| {
         let live = LIVE.load(Ordering::SeqCst);
-        let sp = STEP_PEAK.swap(live, Ordering::SeqCst);
-        recs.lock().unwrap().push(StepRec {
-            step: ev.step,
-            phase: ev.phase,
-            t: t0.elapsed().as_secs_f64(),
-            peak_since_prev: sp,
-            live,
-        });
+        let mut recs = recs.lock().unwrap();
+        // Step 8 reports many times; the table has one row for it.
+        if recs.last().is_none_or(|r| (r.step, r.phase) != (ev.step, ev.phase)) {
+            recs.push(StepRec {
+                step: ev.step,
+                phase: ev.phase,
+                t: t0.elapsed().as_secs_f64(),
+                peak_since_prev: STEP_PEAK.swap(live, Ordering::SeqCst),
+                live,
+            });
+        }
         eprintln!("  [{:>7.2}s] step {:>2} {:<10} {} live={:.0} MiB", t0.elapsed().as_secs_f64(), ev.step, ev.phase, ev.detail, mib(live));
     };
     let res = run_sol103_with_progress(&model, &config, &CancellationToken::new(), &sink);

@@ -21,7 +21,7 @@ use std::sync::Arc;
 use faer::{Mat, Par};
 use nastran_core::{
     CancellationToken, DeckRequest, DiagnosticRecorder, Model, NastranError, NoProgress,
-    NormMethod, ProgressEvent, ProgressSink, ResolvedGeometry, SolveConfig, SturmStatus, SubcaseSpec, USetTable, build_geometry_and_uset,
+    NormMethod, ProgressEvent, ProgressSink, ReadActivity, ReadProgress, ResolvedGeometry, SolveConfig, SturmStatus, SubcaseSpec, USetTable, build_geometry_and_uset,
     expand_rigid_elements, model_with_rigid_mpcs,
 };
 use nastran_elements::{
@@ -439,7 +439,7 @@ fn run_sol103_deck_inner(
             base_warnings.extend(group_state.mce_warnings.iter().cloned());
 
             let sc_prog = Prog { sink: progress, base: n_done as f64 / n_sc, span: 1.0 / n_sc };
-            sc_prog.emit(0, "SUBCASE", format!("SUBCASE {} ({})", sc.id, sc.label), 0.25);
+            sc_prog.emit(0, "SUBCASE", format!("SUBCASE {} ({})", sc.id, sc.label), at::SUBCASE);
             let res = solve_steps5_to_12(
                 &sc_model,
                 &geom_sc,
@@ -471,6 +471,35 @@ fn run_sol103_deck_inner(
 }
 
 /// Progress emitter scaling a phase-local fraction into the run-level `[base, base + span]`.
+/// Completed fraction of a subcase at the start of each step. For a large model nearly all of the
+/// time goes to Step 8 (over 96 % in `docs/phase5_benchmark_report.md`); small ones are done at once.
+mod at {
+    pub const GP: f64 = 0.0;
+    pub const EMG: f64 = 0.005;
+    pub const GPWG: f64 = 0.015;
+    pub const MCE: f64 = 0.02;
+    pub const SUBCASE: f64 = 0.025;
+    pub const GPSP: f64 = 0.025;
+    pub const SMP: f64 = 0.03;
+    pub const RBMG: f64 = 0.035;
+    pub const READ: f64 = 0.05;
+    pub const MODERS: f64 = 0.96;
+    pub const SDR1: f64 = 0.965;
+    pub const SDR2: f64 = 0.97;
+    pub const OFP: f64 = 0.99;
+}
+
+/// Completed part of Step 8, by the number of modes found. How many shifts and restarts it takes is
+/// not known before, so this is no measure of the time. It can go back when the check finds a gap.
+fn read_fraction(p: ReadProgress) -> f64 {
+    const CHECK: f64 = 0.85;
+    match (p.activity, p.wanted) {
+        (ReadActivity::Checking | ReadActivity::Factorizing { check: true, .. }, _) => CHECK,
+        (_, Some(wanted)) if wanted > 0 => CHECK * p.found as f64 / wanted as f64,
+        _ => 0.0,
+    }
+}
+
 struct Prog<'a> {
     sink: &'a dyn ProgressSink,
     base: f64,
@@ -520,7 +549,7 @@ fn assemble_steps1_to_4(
     token: &CancellationToken,
     prog: &Prog<'_>,
 ) -> Result<MpcGroupState, NastranError> {
-    prog.checkpoint(token, 1, "GP1/GP4", String::new(), 0.0)?;
+    prog.checkpoint(token, 1, "GP1/GP4", String::new(), at::GP)?;
     let mut recorder = DiagnosticRecorder::for_mode(config.mode);
 
     // =========================================================================
@@ -528,7 +557,7 @@ fn assemble_steps1_to_4(
     // =========================================================================
     let (geom, uset) = build_geometry_and_uset(model, config.strict_coord_singularity)?;
     recorder.record_note(1, format!("USET built: ng={}, m={}", uset.ng, uset.m_set.len()));
-    prog.checkpoint(token, 2, "EMG/EMA", format!("ng={}", uset.ng), 0.05)?;
+    prog.checkpoint(token, 2, "EMG/EMA", format!("ng={}", uset.ng), at::EMG)?;
 
     // =========================================================================
     // STEPS 2 & 3: Batched Matrix-Free EMG + Deterministic Parallel EMA + GPWG
@@ -555,11 +584,11 @@ fn assemble_steps1_to_4(
         },
     )?;
 
-    prog.checkpoint(token, 3, "GPWG", String::new(), 0.15)?;
+    prog.checkpoint(token, 3, "GPWG", String::new(), at::GPWG)?;
     // Step 3 GPWG: compute V_M = M_gg * D_g (48 MB at 1M DOFs) & M_0 so M_gg can be dropped!
     let gpwg = gpwg::compute_gpwg(model, &model.params, &geom, &uset, &m_gg)?;
     recorder.record_note(3, format!("GPWG total_mass={:.6}", gpwg.total_mass));
-    prog.checkpoint(token, 4, "MCE1/MCE2", format!("m={}", uset.m_set.len()), 0.20)?;
+    prog.checkpoint(token, 4, "MCE1/MCE2", format!("m={}", uset.m_set.len()), at::MCE)?;
 
     // =========================================================================
     // STEP 4: Multi-Point Constraint Elimination (MCE1, MCE2) — drops K_gg, M_gg
@@ -648,6 +677,7 @@ fn read_modes(
     config: &SolveConfig,
     token: &CancellationToken,
     par: Par,
+    progress: &dyn Fn(ReadProgress),
 ) -> Result<ReadOutput, NastranError> {
     let na = smp.a_global.len();
     let a_dof_labels: Vec<String> = smp.a_global.iter().map(|&g| uset.dof_label(g)).collect();
@@ -682,6 +712,7 @@ fn read_modes(
             config.seed,
             config.memory_budget_bytes,
             token,
+            progress,
         )
     } else {
         dense_step8_solve(
@@ -711,20 +742,20 @@ fn solve_steps5_to_12(
     par: Par,
     prog: &Prog<'_>,
 ) -> Result<Sol103Result, NastranError> {
-    prog.checkpoint(token, 5, "GPSP/SCE1", format!("n={}", uset.n_set.len()), 0.30)?;
+    prog.checkpoint(token, 5, "GPSP/SCE1", format!("n={}", uset.n_set.len()), at::GPSP)?;
     // =========================================================================
     // STEP 5: GPSP / AUTOSPC & SCE1 — drops K_nn, M_nn; keeps tiny K_sf, M_sf
     // =========================================================================
     let mut sce = gpsp_sce::step5_gpsp_and_sce1(model, uset, k_nn, m_nn)?;
     warnings.extend(sce.warnings.iter().cloned());
-    prog.checkpoint(token, 6, "SMP1/SMP2", format!("f={}", sce.f_in_n.len()), 0.35)?;
+    prog.checkpoint(token, 6, "SMP1/SMP2", format!("f={}", sce.f_in_n.len()), at::SMP)?;
 
     // =========================================================================
     // STEP 6: Guyan Static Condensation (SMP1, SMP2) — drops K_ff, M_ff
     // =========================================================================
     let smp = smp::step6_guyan_reduction(uset, &mut sce, config)?;
     let na = smp.a_global.len();
-    prog.checkpoint(token, 7, "RBMG1-4", format!("a={na}"), 0.45)?;
+    prog.checkpoint(token, 7, "RBMG1-4", format!("a={na}"), at::RBMG)?;
 
     // Precompute shared Step 7 / Step 8 UnionSymPattern + FaerSymbolic once if on sparse path!
     let use_sparse_path = na > config.dense_threshold;
@@ -757,7 +788,7 @@ fn solve_steps5_to_12(
         8,
         "READ",
         format!("a={na} path={}", if use_sparse_path { "sparse" } else { "dense" }),
-        0.50,
+        at::READ,
     )?;
 
     // =========================================================================
@@ -767,6 +798,7 @@ fn solve_steps5_to_12(
         (Some(modes), Some(union)) => sweep::refined(modes, &smp, union, &mut symbolic_opt, config, par)?,
         _ => None,
     };
+    let furthest = std::cell::Cell::new(0.0f64);
     let mut read_out = match refined {
         Some(modes) => modes,
         None => read_modes(
@@ -779,6 +811,10 @@ fn solve_steps5_to_12(
             config,
             token,
             par,
+            &|p| {
+                furthest.set(read_fraction(p).max(furthest.get()));
+                prog.emit(8, "READ", p.to_string(), at::READ + (at::MODERS - at::READ) * furthest.get());
+            },
         )?,
     };
 
@@ -789,7 +825,7 @@ fn solve_steps5_to_12(
         ));
     }
 
-    prog.checkpoint(token, 9, "MODERS", format!("{} modes", read_out.eigenvalues.len()), 0.90)?;
+    prog.checkpoint(token, 9, "MODERS", format!("{} modes", read_out.eigenvalues.len()), at::MODERS)?;
 
     // =========================================================================
     // STEP 9: Eigenvector Normalization & Generalized Properties (MODERS)
@@ -904,7 +940,7 @@ fn solve_steps5_to_12(
         }
     }
 
-    prog.checkpoint(token, 10, "SDR1", String::new(), 0.92)?;
+    prog.checkpoint(token, 10, "SDR1", String::new(), at::SDR1)?;
 
     // =========================================================================
     // STEP 10: Data Recovery — Eigenvector Back-Expansion (SDR1)
@@ -959,7 +995,7 @@ fn solve_steps5_to_12(
     drop(phi_n);
     let phi_g = faer::MatRef::from_column_major_slice(&phi_g_col_major, ng, n_modes);
 
-    prog.checkpoint(token, 11, "SDR2/OQG1", String::new(), 0.95)?;
+    prog.checkpoint(token, 11, "SDR2/OQG1", String::new(), at::SDR2)?;
 
     // =========================================================================
     // STEP 11: Secondary Data Recovery — OQG1, OEF1 (on-the-fly), MEFFMASS (from V_M)
@@ -1083,7 +1119,7 @@ fn solve_steps5_to_12(
     // =========================================================================
     // STEP 12: Output File Processing (OFP .f06 report)
     // =========================================================================
-    prog.checkpoint(token, 12, "OFP", String::new(), 0.99)?;
+    prog.checkpoint(token, 12, "OFP", String::new(), at::OFP)?;
     result.f06_text = ofp::format_f06_output(model, &result, n_modes <= 20 && model.grids.len() <= 50);
 
     Ok(result)

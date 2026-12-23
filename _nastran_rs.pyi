@@ -88,6 +88,9 @@ class RustSol103Result:
     @property
     def solver_used(self) -> str: ...
     @property
+    def wtmass(self) -> float:
+        """`PARAM,WTMASS`, the factor from input units to mass units."""
+    @property
     def total_mass_input_units(self) -> float: ...
     @property
     def gpwg_cg(self) -> NDArray[np.float64]: ...
@@ -208,6 +211,75 @@ def run_bdf_str(
     cancel_token: CancellationToken | None = None,
 ) -> list[RustSubcaseResult]:
     """Parse and solve an in-memory `.bdf` string (`base_dir` resolves relative `INCLUDE`)."""
+
+@final
+class RustModel:
+    """Model of a `.bdf` file that was read but not solved, for `nastran_viewer.show`."""
+
+    @property
+    def title(self) -> str:
+        """`TITLE` of the deck, or empty."""
+    @property
+    def grid_ids(self) -> NDArray[np.uint32]: ...
+    @property
+    def wtmass(self) -> float:
+        """`PARAM,WTMASS`, the factor from input units to mass units."""
+    @property
+    def skipped_cards(self) -> list[tuple[str, int]]:
+        """Bulk Data cards that are not supported, as `(name, number of cards)`."""
+    def viewer_info(self) -> dict[str, Any]:
+        """Element type names, properties, mesh section names and `model_key`."""
+    def viewer_mesh_bytes(self) -> bytes:
+        """Packed element table, grids and display topology."""
+    def element_info(self, eid: int, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Element, property and material values of element `eid`; `KeyError` if there is none."""
+    @property
+    def materials(self) -> list[str]:
+        """Titles of all materials, such as `"MAT1 3"`."""
+    def cards_of(self, title: str, settings: dict[str, Any] | None = None) -> list[str]:
+        """Titles of a card, such as `"PSHELL 11"`, and of the materials it refers to."""
+    def users_of(self, mid: int, settings: dict[str, Any] | None = None) -> list[str]:
+        """Titles of the properties and `CONROD`s that refer to material `mid`."""
+    def card_values(
+        self, title: str, settings: dict[str, Any] | None = None
+    ) -> list[tuple[str, float | None, float | None, bool, str]]:
+        """The values on an element, property or material card as `(name, value, implied, can be blank,
+        kind)`. The value is `None` if it is blank, and `implied` is what the solver then uses. The kind
+        is `"number"`, `"digits"` for components, or `"MAT1"` or `"MAT1 or MAT8"` for material IDs."""
+    def checks(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Warnings, mass properties in input units (`None` if unknown) and unconnected grids."""
+    @property
+    def path(self) -> Path | None:
+        """File the model was read from, if any."""
+    @property
+    def setup_error(self) -> str | None:
+        """Why the deck cannot be solved, as far as known from reading it."""
+    @property
+    def settings(self) -> dict[str, list[Any]]:
+        """Values in the deck, one per subcase, of all that `solve` can change: `title`, `modes`
+        (ND), `v1`, `v2`, `wtmass`, `coupmass` (coupled or not), `autospc`, `k6rot`, `grdpnt`."""
+    def validate(self, settings: dict[str, Any]) -> None:
+        """Raise `ValueError` if `solve` would not accept `settings`."""
+    def solve(
+        self,
+        settings: dict[str, Any] | None = None,
+        *,
+        progress: _Progress | None = None,
+        cancel_token: CancellationToken | None = None,
+    ) -> list[RustSubcaseResult]:
+        """Solve the deck as it was read for its modes; the 10 lowest if it has no `EIGRL`.
+        `settings` replaces values of the deck in all subcases. Its `cards` replaces values on
+        element, property and material cards, as in `{"MAT1 1": {"E": 7e10}}`; `None` makes one blank."""
+
+def read_bdf_file(path: _StrPath) -> RustModel:
+    """Read the model of a `.bdf` file for any solution. It does not have to be ready to solve."""
+
+def read_bdf_str(content: str, *, base_dir: _StrPath | None = None) -> RustModel:
+    """Read the model of an in-memory `.bdf` string (`base_dir` resolves relative `INCLUDE`)."""
+
+def model_of_results(results: Sequence[RustSol103Result]) -> RustModel:
+    """Model that `results` were solved from, with only their subcases, to solve it again with other
+    settings and the same solver options. `ValueError` if they are from different runs."""
 
 def write_op2_subcases(path: _StrPath, subcases: Sequence[RustSubcaseResult]) -> None:
     """Write several solved subcases into one `.op2` file."""

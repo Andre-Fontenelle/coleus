@@ -4,18 +4,21 @@
 //! rigid elements are expanded, plus the subcase's `PARAM`s. Everything else here (element
 //! table, display topology, strain energies) is built on first request and then cached.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nastran_core::{
     CoordKind, DeckRequest, Mat8, Model, ModelParams, NastranError, Orient, ResolvedGeometry,
-    ShellOrient, SolveConfig, USetTable, build_geometry_and_uset,
+    ShellOrient, SolveConfig, SubcaseSpec, USetTable, build_geometry_and_uset,
 };
-use nastran_elements::{ElemRef, collect_elements, eval_element_with};
+use nastran_elements::{ElemRef, collect_elements, element_dofs, element_quality_warnings, eval_element_with};
+use nastran_linalg::{ElemEval, assemble_batched_ema};
 use rayon::prelude::*;
 
 use crate::Sol103Result;
+use crate::edit::{CardEdit, edited};
+use crate::gpwg::{GpwgResult, compute_gpwg};
 use crate::viz::solid_faces;
 
 /// "No such index" in the packed `u32` arrays.
@@ -57,7 +60,7 @@ impl Deref for RetainedModel {
 #[derive(Debug)]
 pub struct ViewerSource {
     model: RetainedModel,
-    num_threads: Option<usize>,
+    config: SolveConfig,
     data: OnceLock<Arc<ViewerData>>,
     build: Mutex<()>,
 }
@@ -66,7 +69,7 @@ impl ViewerSource {
     pub fn new(model: RetainedModel, config: &SolveConfig) -> Arc<Self> {
         Arc::new(Self {
             model,
-            num_threads: config.num_threads,
+            config: config.clone(),
             data: OnceLock::new(),
             build: Mutex::new(()),
         })
@@ -78,6 +81,22 @@ impl ViewerSource {
         &self.model
     }
 
+    /// The same source with other values on the cards of its model, sharing the display data.
+    pub fn with_values(&self, edits: &[CardEdit]) -> Result<Arc<Self>, String> {
+        let data = self.data().map_err(|e| e.to_string())?;
+        Ok(Arc::new(Self {
+            model: RetainedModel::Model(Arc::new(edited(&self.model, edits)?)),
+            config: self.config.clone(),
+            data: OnceLock::from(data),
+            build: Mutex::new(()),
+        }))
+    }
+
+    /// Options of the solve.
+    pub fn config(&self) -> &SolveConfig {
+        &self.config
+    }
+
     fn data(&self) -> Result<Arc<ViewerData>, NastranError> {
         once(&self.data, &self.build, || ViewerData::build(&self.model))
     }
@@ -85,7 +104,7 @@ impl ViewerSource {
     fn pool(&self) -> Result<rayon::ThreadPool, NastranError> {
         // 0 lets rayon pick one thread per core, like the solver does.
         rayon::ThreadPoolBuilder::new()
-            .num_threads(self.num_threads.unwrap_or(0))
+            .num_threads(self.config.num_threads.unwrap_or(0))
             .build()
             .map_err(|e| NastranError::fatal_module("VIEWER", format!("rayon pool init failed: {e}")))
     }
@@ -95,6 +114,8 @@ impl ViewerSource {
 #[derive(Clone, Debug)]
 pub struct ViewerHandle {
     source: Arc<ViewerSource>,
+    /// Position of the subcase in the deck.
+    subcase: usize,
     params: ModelParams,
     energy: Arc<(OnceLock<Arc<StrainEnergy>>, Mutex<()>)>,
 }
@@ -118,7 +139,50 @@ fn once<T>(
 
 impl ViewerHandle {
     pub fn new(source: Arc<ViewerSource>, params: ModelParams) -> Self {
-        Self { source, params, energy: Arc::default() }
+        Self { source, subcase: 0, params, energy: Arc::default() }
+    }
+
+    pub fn with_subcase(self, subcase: usize) -> Self {
+        Self { subcase, ..self }
+    }
+
+    /// The deck that `handles` were solved from, with only their subcases. `None` if they are from
+    /// different runs.
+    pub fn deck_of(handles: &[&Self]) -> Option<DeckRequest> {
+        let source = &handles.first()?.source;
+        if handles.iter().any(|h| !Arc::ptr_eq(&h.source, source)) {
+            return None;
+        }
+        Some(match &source.model {
+            RetainedModel::Deck(d) => DeckRequest {
+                title: d.title.clone(),
+                sol: d.sol,
+                base_model: d.base_model.clone(),
+                subcases: handles.iter().map(|h| d.subcases.get(h.subcase).cloned()).collect::<Option<_>>()?,
+                parse_warnings: d.parse_warnings.clone(),
+            },
+            RetainedModel::Model(m) => DeckRequest {
+                title: m.title.clone(),
+                sol: 103,
+                base_model: m.clone(),
+                subcases: vec![SubcaseSpec {
+                    id: 1,
+                    label: String::new(),
+                    mpc_sid: None,
+                    spc_sid: None,
+                    method_sid: None,
+                    suport1_sid: None,
+                    // These are added to those of the model, and the other fields replace them.
+                    spcs: Vec::new(),
+                    suports: Vec::new(),
+                    mpcs: m.mpcs.clone(),
+                    eigrl: m.eigrl,
+                    params: m.params,
+                    output_requests: m.output_requests.clone(),
+                }],
+                parse_warnings: Vec::new(),
+            },
+        })
     }
 
     pub fn source(&self) -> &Arc<ViewerSource> {
@@ -411,12 +475,17 @@ impl ViewerData {
         // Shorter lines could not be seen or clicked: they get a marker instead.
         let zero_length = 1e-6 * span;
 
+        let spoints: HashSet<u32> = model.spoint_ids.iter().copied().collect();
+
         // Solid faces by sorted corner set: `(element, corner grids)` of each solid using it.
         let mut faces: HashMap<[u32; 4], Vec<(u32, [u32; 4])>> = HashMap::new();
         for e in 0..self.refs.len() {
             let ids = &self.conn_ids[self.conn_offset[e] as usize..self.conn_offset[e + 1] as usize];
             let grids: Vec<u32> = ids.iter().filter_map(|&id| gi(id)).collect();
             let eu = e as u32;
+            if ids.iter().any(|&id| gi(id).is_none() && !spoints.contains(&id)) {
+                continue; // a solve rejects this; the model checks list it
+            }
             let first_line = self.line_elem.len();
             match self.refs[e] {
                 ViewerElem::Elem(ElemRef::CSolid(i)) => {
@@ -597,6 +666,90 @@ impl Rows {
     }
     fn pins(&mut self, name: &str, mask: u8) -> &mut Self {
         if mask != 0 { self.text(name, comps((1..=6).filter(|c| mask >> (c - 1) & 1 == 1))) } else { self }
+    }
+}
+
+/// What can be said about a model without solving it.
+#[derive(Clone, Debug, Default)]
+pub struct ModelChecks {
+    pub warnings: Vec<String>,
+    /// Mass properties; `None` if they cannot be computed, for which there is a warning.
+    pub mass: Option<GpwgResult>,
+    /// Grids that no element uses, apart from `CONM2`.
+    pub unconnected: Vec<u32>,
+}
+
+impl ViewerHandle {
+    /// Mass properties, undefined references and unconnected grids of the parsed model.
+    pub fn model_checks(&self) -> Result<ModelChecks, NastranError> {
+        let data = self.data()?;
+        self.source.pool()?.install(|| self.check_model(&data))
+    }
+
+    fn check_model(&self, data: &ViewerData) -> Result<ModelChecks, NastranError> {
+        let model = self.source.model();
+        let mut out = ModelChecks::default();
+        let known: HashSet<u32> = model.grids.ids.iter().chain(&model.spoint_ids).copied().collect();
+        let mut used: HashSet<u32> = HashSet::new();
+        let mut complete: Vec<(u32, ElemRef)> = Vec::new();
+        let mut undefined = Vec::new();
+        for (e, r) in data.refs.iter().enumerate() {
+            let ids = &data.conn_ids[data.conn_offset[e] as usize..data.conn_offset[e + 1] as usize];
+            if !matches!(r, ViewerElem::Elem(ElemRef::Conm2(_))) {
+                used.extend(ids);
+            }
+            let name = TYPE_NAMES[data.elem_type[e] as usize];
+            if let Some(id) = ids.iter().find(|id| !known.contains(id)) {
+                undefined.push(format!("{name} {} references undefined GRID {id}.", data.elem_ids[e]));
+            } else if let ViewerElem::Elem(er) = *r {
+                complete.push((data.elem_ids[e], er));
+            }
+        }
+        out.unconnected = model.grids.ids.iter().copied().filter(|id| !used.contains(id)).collect();
+
+        let (geom, uset) = unconstrained_geometry(model)?;
+        if undefined.is_empty() {
+            out.warnings.extend(element_quality_warnings(model, &geom));
+        }
+        summarize(&mut out.warnings, undefined);
+
+        // The mass the solver would use, from the elements that can be evaluated.
+        let mut dofs = Vec::with_capacity(complete.len());
+        for &(_, er) in &complete {
+            dofs.push(element_dofs(model, &uset, er)?.iter().map(|g| g.as_u32()).collect::<Vec<_>>());
+        }
+        let failed: Mutex<Vec<(u32, String)>> = Mutex::default();
+        let (_, m_gg) = assemble_batched_ema(uset.ng, &dofs, self.params.wtmass, 64 * 1024 * 1024, |i| {
+            let (id, er) = complete[i];
+            let m = match eval_element_with(model, &self.params, &geom, &uset, er) {
+                Ok(em) => em.m.map(|m| m.data).unwrap_or_default(),
+                Err(e) => {
+                    failed.lock().unwrap_or_else(PoisonError::into_inner).push((id, e.to_string()));
+                    Vec::new()
+                }
+            };
+            Ok::<_, NastranError>(ElemEval { dofs: dofs[i].clone(), k_local_flat: Vec::new(), m_local_flat: m })
+        })?;
+        let mut failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
+        failed.sort_unstable();
+        summarize(&mut out.warnings, failed.into_iter().map(|(_, text)| text).collect());
+        match compute_gpwg(model, &self.params, &geom, &uset, &m_gg) {
+            Ok(g) => out.mass = Some(g),
+            Err(e) => out.warnings.push(e.to_string()),
+        }
+        Ok(out)
+    }
+}
+
+/// Add the first few of `items`, and how many more there are.
+fn summarize(warnings: &mut Vec<String>, mut items: Vec<String>) {
+    const MAX: usize = 10;
+    items.dedup();
+    let more = items.len().saturating_sub(MAX);
+    items.truncate(MAX);
+    warnings.append(&mut items);
+    if more > 0 {
+        warnings.push(format!("{more} more elements have problems like these."));
     }
 }
 

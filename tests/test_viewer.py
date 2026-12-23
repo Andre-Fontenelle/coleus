@@ -9,6 +9,7 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -253,6 +254,474 @@ def test_existing_mesh_format_is_unchanged(solved) -> None:
 
 # --- server ------------------------------------------------------------------------------------
 
+def test_mass_percent_does_not_depend_on_wtmass() -> None:
+    from nastran_viewer._server import _mass_percent
+
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    assert "WTMASS" not in deck
+    scaled = deck.replace("BEGIN BULK", "BEGIN BULK\nPARAM,WTMASS,.00259", 1)
+    plain, other = (_nastran_rs.run_bdf_str(d)[0].result for d in (deck, scaled))
+    assert (plain.wtmass, other.wtmass) == (1.0, 0.00259)
+    assert np.allclose(_mass_percent(plain), _mass_percent(other), atol=1e-5)
+    assert np.max(_mass_percent(plain)) > 1
+
+
+def test_mass_percent_without_inertia() -> None:
+    from types import SimpleNamespace
+
+    from nastran_viewer._server import _mass_percent
+
+    m0 = np.diag([2.0, 2.0, 2.0, 1e-17, 8.0, 8.0])
+    row = _mass_percent(SimpleNamespace(wtmass=0.5, gpwg_m0=m0, effective_mass=np.array([[1, 0.5, 0, 0, 1, 4.0]])))
+    assert row == [[100, 50, 0, None, 25, 100]]
+
+
+def test_checks() -> None:
+    with nastran_viewer.show(solve("checks")[0].result, block=False, open_browser=False) as viewer:
+        checks = json.loads(get(viewer.url + "api/0/checks")[2])
+    # Grids 50 (with a mass) and 51 are not connected to anything.
+    assert checks["autospc"] == [["123456", [50, 51]]]
+    assert checks["autospc_fixed"] and checks["modes_verified"]
+    assert len(checks["warnings"]) == 2  # AUTOSPC's are not repeated
+    assert "FOOBAR" in checks["warnings"][0] and "NOSUCH" in checks["warnings"][1]
+    assert (checks["mass"], checks["wtmass"]) == (pytest.approx(57.0), 0.5)
+    assert checks["cg"] == pytest.approx([58.5 / 57, 0.5, 1.8 / 57])
+
+
+def test_inertia(solved) -> None:
+    from nastran_viewer._server import _inertia
+
+    # Two different reference points, neither at the center of gravity, give the same tensor.
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    moved = _nastran_rs.run_bdf_str(deck.replace("BEGIN BULK", "BEGIN BULK\nPARAM,GRDPNT,7", 1))[0].result
+    shells = solved["shells"][0].result
+    assert not np.allclose(moved.gpwg_m0, shells.gpwg_m0)
+    assert np.allclose(_inertia(moved), _inertia(shells), rtol=1e-9, atol=1e-6)
+    for subcases in solved.values():
+        res = subcases[0].result
+        principal = np.linalg.eigvalsh(_inertia(res))
+        assert np.allclose(principal, res.gpwg_principal_inertias, atol=1e-6 * principal.max())
+    # Two masses of 2 and 3 at a distance of (1, 2, 0): products of inertia are negative.
+    m, d = 2 * 3 / 5, np.array([1.0, 2.0, 0.0])
+    want = m * (d @ d * np.eye(3) - np.outer(d, d))
+    assert want[0, 1] < 0
+    masses = "\n".join(["GRID,1,,1.,1.,1.", "GRID,2,,2.,3.,1.", "CONM2,3,1,,2.", "CONM2,4,2,,3.",
+                        "PBAR,1,1,1.-4,1.-8,1.-8,1.-8", "MAT1,1,1.+9,,.3", "CBAR,5,1,1,2,0.,0.,1.", "EIGRL,1,,,1", "SPC1,1,123456,1"])
+    two = _nastran_rs.run_bdf_str(f"SOL 103\nCEND\nMETHOD = 1\nSPC = 1\nBEGIN BULK\n{masses}\nENDDATA\n")[0].result
+    assert np.allclose(_inertia(two), want)
+
+
+def test_checks_group_autospc_and_keep_other_warnings() -> None:
+    from types import SimpleNamespace
+
+    from nastran_viewer._server import _checks
+
+    fixed = "USER WARNING (GPSP/AUTOSPC): Free (f-set) DOF G1:R1 (ratio 0.00e0 < EPZERO=1.0e-8) was auto-constrained into s-set."
+    res = SimpleNamespace(
+        warnings=[fixed, fixed + " [SKEWED SINGULARITY]", "USER WARNING (MCE1): RBE2 5 ties 900 grids."],
+        autospc_dofs=[(1, 4, 0.0), (1, 5, 0.0), (2, 4, 0.0), (2, 5, 0.0), (3, 1, 0.0), (900, 1, 0.0)],
+        grid_ids=np.array([1, 2, 3], dtype=np.uint32), gpwg_m0=np.eye(6), total_mass_input_units=1.0, wtmass=1.0,
+        gpwg_cg=np.zeros(3), sturm_status="UNCERTIFIED",
+    )
+    checks = _checks(res)
+    assert checks["autospc"] == [("", [900]), ("1", [3]), ("45", [1, 2])]
+    assert checks["warnings"] == [fixed.split(": ", 1)[1] + " [SKEWED SINGULARITY]", "RBE2 5 ties 900 grids."]
+    assert not checks["modes_verified"]
+
+
+def test_model_only_matches_the_solved_model(solved) -> None:
+    for name, subcases in solved.items():
+        res, model = subcases[0].result, _nastran_rs.read_bdf_file(DECKS / f"viewer_{name}.bdf")
+        assert model.viewer_mesh_bytes() == res.viewer_mesh_bytes()
+        eid = int(res.element_ids[0])
+        assert model.element_info(eid) == res.element_info(eid)
+        checks = model.checks()
+        assert checks["mass"] == pytest.approx(res.total_mass_input_units, rel=1e-12)
+        assert np.allclose(checks["cg"], res.gpwg_cg)
+        assert np.allclose(np.linalg.eigvalsh(checks["inertia"]), res.gpwg_principal_inertias, rtol=1e-6, atol=1e-6)
+
+
+# A static deck that could not be solved: no such SPC set, material 9, GRID 99 or PSHELL 8.
+UNFINISHED = """SOL 101
+CEND
+TITLE = Unfinished
+SPC = 77
+LOAD = 5
+TEMPERATURE(LOAD) = 4
+SUBCASE 1
+  TITLE = Not this one
+BEGIN BULK
+PARAM,POST,-1
+PARAM,WTMASS,.5
+EIGRL,1,,,4
+EIGRL,2,,,4
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,1.
+MAT1,1,7.+10,,.33,2700.
+PSHELL,1,1,.01,1
+PSHELL,2,9,.01,9
+CQUAD4,1,1,1,2,3,4
+CQUAD4,2,2,1,2,3,4
+CTRIA3,3,1,1,2,99
+CTRIA3,4,8,1,2,3
+CQUAD8,5,1,1,2,3,4
+CONM2,6,5,,3.
+FORCE,5,3,,1.,0.,0.,1.
+FORCE,5,4,,1.,0.,0.,1.
+ENDDATA
+"""
+
+
+def test_model_only_of_an_unfinished_deck() -> None:
+    model = _nastran_rs.read_bdf_str(UNFINISHED)
+    assert (model.title, model.wtmass) == ("Unfinished", 0.5)
+    assert model.skipped_cards == [("CQUAD8", 1), ("FORCE", 2)]
+    mesh = mesh_of(model)
+    assert mesh["elem_ids"].tolist() == [1, 2, 3, 4, 6]
+    assert set(mesh["elem_ids"][mesh["tri_elem"]]) == {1, 2, 4}  # not the one without its grid
+    with nastran_viewer.show(model, block=False, open_browser=False) as viewer:
+        info = json.loads(get(viewer.url + "api/info")[2])["subcases"]
+        assert [(s["title"], s["solved"], s["frequencies"]) for s in info] == [("Unfinished", False, [])]
+        checks = json.loads(get(viewer.url + "api/0/checks")[2])
+        for missing in ("api/0/mode/0", "api/0/energy/0?compute"):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                get(viewer.url + missing)
+            assert e.value.code == 404
+    assert checks["mass"] == pytest.approx(30.0)  # of the elements that are complete
+    assert checks["unconnected"] == [5] and checks["skipped"] == [["FORCE", 2]]
+    for part, warning in zip(("CQUAD8: 1 not shown", "CTRIA3 3 references undefined GRID 99", "undefined material 9", "PSHELL/PCOMP 8"), checks["warnings"], strict=True):
+        assert part in warning and "FATAL" not in warning
+
+
+def post(url: str, body: object = None, **headers: str) -> tuple[int, dict]:
+    host = url.split("/")[2]
+    c = http.client.HTTPConnection(host)
+    data = None if body is None else json.dumps(body)
+    c.request("POST", "/" + url.split("/", 3)[3], data, {"Origin": f"http://{host}", **headers})
+    r = c.getresponse()
+    out = r.status, json.loads(r.read())
+    c.close()
+    return out
+
+
+def wait_for_solve(url: str) -> dict:
+    for _ in range(600):
+        status = json.loads(get(url + "api/solve")[2])
+        if status["state"] != "running":
+            return status
+        time.sleep(0.05)
+    raise AssertionError("still solving")
+
+
+def test_solve_from_the_page(solved) -> None:
+    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+        assert json.loads(get(viewer.url + "api/solve")[2]) == {"state": "idle"}
+        # No other site can start it.
+        assert post(viewer.url + "api/solve", Origin="http://evil.example")[0] == 403
+        assert post(viewer.url + "api/solve", Host="evil.example")[0] == 403
+        assert post(viewer.url + "api/nope")[0] == 404
+        assert json.loads(get(viewer.url + "api/solve")[2]) == {"state": "idle"}
+        assert post(viewer.url + "api/solve")[0] == 200
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        info = json.loads(get(viewer.url + "api/info")[2])["subcases"]
+        assert [s["id"] for s in info] == [1, 2, 3] and all(s["solved"] for s in info)
+        for s, sc in zip(info, solved["shells"], strict=True):
+            assert np.allclose(s["frequencies"], sc.result.frequencies_hz, rtol=1e-9, atol=1e-3)
+        assert post(viewer.url + "api/solve")[1] == {"state": "done"}  # not again
+
+
+def test_solve_reports_errors_and_keeps_the_model() -> None:
+    with nastran_viewer.show(_nastran_rs.read_bdf_str(UNFINISHED), block=False, open_browser=False) as viewer:
+        post(viewer.url + "api/solve")
+        status = wait_for_solve(viewer.url)
+        assert status["state"] == "failed" and "FATAL" not in status["error"] and status["error"]
+        assert not json.loads(get(viewer.url + "api/info")[2])["subcases"][0]["solved"]
+
+
+def test_model_solve_without_eigrl_and_cancelled() -> None:
+    deck = (DECKS / "viewer_solids.bdf").read_text()
+    deck = "\n".join(line for line in deck.splitlines() if not line.startswith(("EIGRL", "METHOD")))
+    model = _nastran_rs.read_bdf_str(deck)
+    result = model.solve()[0].result
+    assert result.n_modes == 10 and any("No EIGRL" in w for w in result.warnings)
+    token = _nastran_rs.CancellationToken()
+    token.cancel()
+    with pytest.raises(_nastran_rs.SolveCancelled):
+        model.solve(cancel_token=token)
+
+
+def test_model_settings() -> None:
+    model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
+    assert model.setup_error is None
+    deck = model.settings
+    assert len(set(deck["k6rot"])) > 1  # one value per subcase
+    assert all(len(v) == 3 for v in deck.values())
+    plain = model.solve()
+    again = model.solve({"title": "Other", "modes": 3, "k6rot": 0.0, "wtmass": 4.0, "coupmass": True})
+    assert all(sc.result.n_modes == 3 and sc.result.title.startswith("Other") for sc in again)
+    assert all(sc.result.wtmass == 4.0 for sc in again)
+    assert model.settings == deck  # the deck keeps its values
+    assert [sc.result.n_modes for sc in model.solve()] == [sc.result.n_modes for sc in plain]
+    # Only the mass factor changed: frequencies go with 1 / sqrt(WTMASS).
+    factor = deck["wtmass"][0]
+    heavy = model.solve({"wtmass": 4 * factor})[0].result.frequencies_hz
+    f = plain[0].result.frequencies_hz
+    n = min(len(f), len(heavy))
+    assert np.allclose(heavy[:n], f[:n] / 2, rtol=1e-6, atol=1e-2)
+    for bad in (
+        {"modes": 0}, {"modes": 2.5}, {"modes": None, "v2": None}, {"v1": 9.0, "v2": 1.0}, {"wtmass": 0.0},
+        {"wtmass": math.nan}, {"k6rot": -1.0}, {"grdpnt": 999999}, {"autospc": "yes"}, {"nope": 1},
+    ):
+        with pytest.raises(ValueError):
+            model.validate(bad)
+
+
+def test_settings_and_solving_again(tmp_path) -> None:
+    path = tmp_path / "deck.bdf"
+    path.write_text((DECKS / "viewer_solids.bdf").read_text())
+    with nastran_viewer.show(path, block=False, open_browser=False) as viewer:
+        def info() -> dict:
+            return json.loads(get(viewer.url + "api/info")[2])
+
+        deck = info()["model"]["deck"]
+        assert post(viewer.url + "api/settings", {"modes": 2}, Origin="http://evil.example")[0] == 403
+        status, answer = post(viewer.url + "api/settings", {"modes": 2, "wtmass": deck["wtmass"][0]})
+        assert status == 200 and answer["model"]["settings"] == {"modes": 2}  # the other is as in the deck
+        assert not answer["model"]["stale"]  # nothing solved yet
+        status, answer = post(viewer.url + "api/settings", {"modes": -1})
+        assert status == 400 and "modes" in answer["error"]
+        assert info()["model"]["settings"] == {"modes": 2}
+        for body in ([1], None):
+            assert post(viewer.url + "api/settings", body)[0] == 400
+
+        path.write_text("broken")  # solving does not read the file
+        post(viewer.url + "api/solve")
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        assert len(info()["subcases"][0]["frequencies"]) == 2 and not info()["model"]["stale"]
+
+        assert post(viewer.url + "api/settings", {"modes": 4})[1]["model"]["stale"]
+        assert len(info()["subcases"][0]["frequencies"]) == 2  # until solved again
+        post(viewer.url + "api/solve")
+        wait_for_solve(viewer.url)
+        assert len(info()["subcases"][0]["frequencies"]) == 4 and not info()["model"]["stale"]
+
+        assert post(viewer.url + "api/reload")[0] == 400
+        assert info()["subcases"][0]["solved"]  # kept, as the file cannot be read
+        path.write_text("GRID,1,,0.,0.,0.\nGRID,2,,1.,0.,0.\nCONM2,1,1,,2.\n")
+        status, answer = post(viewer.url + "api/reload")
+        assert status == 200 and not answer["subcases"][0]["solved"] and answer["model"]["settings"] == {}
+
+
+def test_results_can_be_solved_again() -> None:
+    results = _nastran_rs.run_bdf_file(str(DECKS / "viewer_shells.bdf"), dense_threshold=0)
+    some = [r.result for r in results[1:]]
+    model = _nastran_rs.model_of_results(some)
+    everything = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf").settings
+    assert model.settings == {k: v[1:] for k, v in everything.items()}
+    again = model.solve()
+    assert [r.subcase_id for r in again] == [r.subcase_id for r in results[1:]]
+    for a, b in zip(again, some, strict=True):
+        assert np.allclose(a.result.frequencies_hz, b.frequencies_hz, rtol=1e-6, atol=1e-2)
+        # The option is kept: a deck this small is otherwise solved with the dense solver.
+        assert a.result.solver_used == b.solver_used
+    assert again[0].result.solver_used != solve("shells")[1].result.solver_used
+    other = solve("shells")[0].result
+    with pytest.raises(ValueError, match="different runs"):
+        _nastran_rs.model_of_results([some[0], other])
+
+
+def test_results_of_a_python_model_can_be_solved_again() -> None:
+    import sol103_beam as s
+    from tests._helpers import make_beam
+
+    beam = make_beam(
+        n_elem=6, L=1.2, b=0.04, h=0.02, coupmass=-1,
+        conm2s=[s.Conm2(201, 4, 3.0, offset=(0.04, 0.02, 0.01), Ixx=0.01, Iyy=0.02, Izz=0.03)],
+        spcs=[(1, (1, 2, 3, 4, 5, 6))], mpcs=[s.MPCEquation(terms=[(7, 2, 1.0), (6, 2, -1.0)])],
+        eigrl=s.EigrlCard(nd=6),
+    )
+    result = _nastran_rs.run_sol103(beam)
+    again = _nastran_rs.model_of_results([result]).solve()
+    assert len(again) == 1 and again[0].result.title == result.title
+    assert np.allclose(again[0].result.frequencies_hz, result.frequencies_hz, rtol=1e-9)
+
+
+def test_settings_for_results_from_python() -> None:
+    results = solve("solids")
+    before = results[0].result.frequencies_hz.copy()
+    with nastran_viewer.show(results, block=False, open_browser=False) as viewer:
+        def info() -> dict:
+            return json.loads(get(viewer.url + "api/info")[2])
+
+        model = info()["model"]
+        assert model["deck"] and not (model["stale"] or model["can_reload"] or model["error"])
+        assert post(viewer.url + "api/solve")[1] == {"state": "idle"}  # they are up to date
+        assert post(viewer.url + "api/settings", {"modes": 3})[1]["model"]["stale"]
+        post(viewer.url + "api/solve")
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        assert len(info()["subcases"][0]["frequencies"]) == 3 and not info()["model"]["stale"]
+        assert post(viewer.url + "api/settings", {})[1]["model"]["stale"]
+        post(viewer.url + "api/solve")
+        wait_for_solve(viewer.url)
+        assert np.allclose(info()["subcases"][0]["frequencies"], before, rtol=1e-9, atol=1e-3)
+    assert np.array_equal(results[0].result.frequencies_hz, before)
+
+    mixed = [results[0], solve("shells")[0]]
+    with nastran_viewer.show(mixed, block=False, open_browser=False) as viewer:
+        model = json.loads(get(viewer.url + "api/info")[2])["model"]
+        assert "different runs" in model["error"] and not model["deck"]
+        assert post(viewer.url + "api/settings", {"modes": 3})[0] == 400
+        assert post(viewer.url + "api/solve")[1] == {"state": "idle"}
+
+
+@pytest.mark.parametrize(
+    ("name", "old", "new", "cards"),
+    [
+        ("shells", "PSHELL,11,1,.01,1", "PSHELL,11,1,.02,1", {"PSHELL 11": {"T": 0.02}}),
+        ("shells", "MAT8,2,1.35+11", "MAT8,2,2.+11", {"MAT8 2": {"E1": 2e11}}),
+        ("shells", "PCOMP,12,,", "PCOMP,12,-.01,", {"PCOMP 12": {"Z0": -0.01}}),
+        ("solids", "MAT1,2,2.+11,,.3,7850.", "MAT1,2,1.+11,,.2,5000.", {"MAT1 2": {"E": 1e11, "NU": 0.2, "RHO": 5e3}}),
+        ("lines", "PBAR,1,1,1.-3,2.-7", "PBAR,1,1,2.-3,4.-7", {"PBAR 1": {"A": 2e-3, "I1": 4e-7}}),
+        ("lines", "PBEAM,2,2,1.-3", "PBEAM,2,2,3.-3", {"PBEAM 2": {"A": 3e-3}}),
+        ("lines", "PROD,3,2,1.-4", "PROD,3,2,3.-4", {"PROD 3": {"A": 3e-4}}),
+        ("lines", "PELAS,4,3.+5", "PELAS,4,6.+5", {"PELAS 4": {"K": 6e5}}),
+        ("lines", "PBUSH,5,K,1.+6", "PBUSH,5,K,2.+6", {"PBUSH 5": {"K1": 2e6}}),
+        ("lines", "MAT1,1,7.+10,,.33", "MAT1,1,7.+10,3.+10,.33", {"MAT1 1": {"G": 3e10}}),
+        ("lines", "PBAR,1,1,", "PBAR,1,2,", {"PBAR 1": {"MID": 2}}),
+        ("lines", "PBEAM,2,2,", "PBEAM,2,1,", {"PBEAM 2": {"MID": 1}}),
+        ("lines", "PROD,3,2,", "PROD,3,1,", {"PROD 3": {"MID": 1}}),
+        ("solids", "PSOLID,1,1", "PSOLID,1,2", {"PSOLID 1": {"MID": 2}}),
+        ("shells", "PSHELL,11,1,.01,1,,1", "PSHELL,11,2,.01,2,,2", {"PSHELL 11": {"MID1": 2, "MID2": 2, "MID3": 2}}),
+        ("shells", "PSHELL,11,1,.01,1,,1", "PSHELL,11,1,.01,1", {"PSHELL 11": {"MID3": None}}),
+        ("shells", "CQUAD4,103,12,3,4,9,8", "CQUAD4,103,12,3,4,9,8,30.,.02", {"CQUAD4 103": {"THETA": 30, "ZOFFS": 0.02}}),
+        ("shells", "CQUAD4,101,11,1,2,7,6", "CQUAD4,101,11,1,2,7,6,,,\n,,,.02,.02,.02,.02", {"CQUAD4 101": dict.fromkeys(("T1", "T2", "T3", "T4"), 0.02)}),
+        ("shells", "CTRIA3,116,12,19,20,25", "CTRIA3,116,12,19,20,25,45.", {"CTRIA3 116": {"THETA": 45}}),
+        ("lines", "CBAR,2,1,2,3,0.,1.,0.", "CBAR,2,1,2,3,0.,0.,1.,,\n,5,56,0.,.1,0.,0.,.1,0.", {"CBAR 2": {"X2": 0, "X3": 1, "PA": 5, "PB": 56, "W2A": 0.1, "W2B": 0.1}}),
+        ("lines", "CBEAM,4,2,4,5,0.,1.,0.", "CBEAM,4,2,4,5,0.,1.,0.,,\n,,45,0.,0.,.1", {"CBEAM 4": {"PB": 45, "W3A": 0.1}}),
+        ("lines", "CONROD,6,4,7,1,2.-4", "CONROD,6,4,7,2,4.-4", {"CONROD 6": {"MID": 2, "A": 4e-4}}),
+        ("lines", "CELAS2,8,2.+4", "CELAS2,8,9.+4", {"CELAS2 8": {"K": 9e4}}),
+        ("lines", "CBUSH,11,5,8,9,0.,1.,0.", "CBUSH,11,5,8,9,0.,1.,0.,,\n,.1", {"CBUSH 11": {"S": 0.1}}),
+        ("lines", "CONM2,30,13,,25.,.1,", "CONM2,30,13,,50.,.3,", {"CONM2 30": {"M": 50, "X1": 0.3}}),
+        ("lines", "RBE2,20,9,123456,", "RBE2,20,9,23456,", {"RBE2 20": {"CM": 23456}}),
+        ("lines", "RBE3,21,,13,123456,", "RBE3,21,,13,123,", {"RBE3 21": {"REFC": 123}}),
+    ],
+)
+def test_changed_values_are_like_editing_the_file(name, old, new, cards) -> None:
+    deck = (DECKS / f"viewer_{name}.bdf").read_text()
+    assert deck.count(old) == 1
+    model = _nastran_rs.read_bdf_str(deck)
+    file = _nastran_rs.read_bdf_str(deck.replace(old, new))
+    changed = {"cards": cards}
+    for title in cards:
+        assert model.card_values(title, changed) == file.card_values(title) != model.card_values(title)
+    before, after, expected = (m.solve(*s)[0].result for m, s in ((model, ()), (model, (changed,)), (file, ())))
+    assert np.allclose(after.frequencies_hz, expected.frequencies_hz, rtol=1e-9, atol=1e-3)
+    assert not np.allclose(after.frequencies_hz, before.frequencies_hz, rtol=1e-6, atol=1e-3)
+    assert model.checks(changed)["mass"] == pytest.approx(file.checks()["mass"])
+    eid = int(mesh_of(model)["elem_ids"][0])
+    assert model.element_info(eid, changed) == file.element_info(eid)
+    assert after.element_info(eid) == file.element_info(eid)
+
+
+def test_every_value_of_every_card_can_be_set() -> None:
+    for name in ("lines", "shells", "solids"):
+        model = _nastran_rs.read_bdf_file(DECKS / f"viewer_{name}.bdf")
+        info, elements = model.viewer_info(), mesh_of(model)
+        titles = [f"{info['types'][t]} {i}" for t, i in zip(elements["elem_type"], elements["elem_ids"], strict=True)]
+        titles += [f"{card} {pid}" for card, pid in info["properties"]] + model.materials
+        for title in titles:
+            for field, value, _, can_be_blank, kind in model.card_values(title):
+                new = {"MAT1": 1, "MAT1 or MAT8": 1, "digits": 5, "number": 0.25}[kind]
+                changed = {v[0]: v[1] for v in model.card_values(title, {"cards": {title: {field: new}}})}
+                assert changed == {v[0]: v[1] for v in model.card_values(title)} | {field: new}, (title, field)
+                if can_be_blank and field != "MID1":
+                    model.validate({"cards": {title: {field: None}}})
+
+
+def test_card_values() -> None:
+    model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
+    assert model.cards_of("PCOMP 12") == ["PCOMP 12", "MAT8 2"]
+    assert model.users_of(1) == ["PSHELL 11"]
+    assert model.materials == ["MAT1 1", "MAT8 2"]
+    assert _nastran_rs.read_bdf_file(DECKS / "viewer_lines.bdf").users_of(1) == ["CONROD 6", "PBAR 1"]
+    g = 7e10 / 2.66
+    assert model.card_values("MAT1 1")[1] == ("G", None, pytest.approx(g), True, "number")
+    to_mat8 = {"cards": {"PSHELL 11": {"MID1": 2}}}
+    assert model.cards_of("PSHELL 11", to_mat8) == ["PSHELL 11", "MAT1 1", "MAT8 2"]
+    assert model.users_of(2, to_mat8) == ["PCOMP 12", "PSHELL 11"]
+    # A blank G follows E, and can be set and made blank again.
+    assert model.card_values("MAT1 1", {"cards": {"MAT1 1": {"E": 14e10}}})[1][2] == pytest.approx(2 * g)
+    assert model.card_values("MAT1 1", {"cards": {"MAT1 1": {"G": 1e10}}})[1][1] == 1e10
+    assert model.card_values("MAT1 1", {"cards": {"MAT1 1": {"G": None}}}) == model.card_values("MAT1 1")
+    for cards in (
+        {"MAT1 1": {"E": 0.0}}, {"MAT1 1": {"E": None}}, {"MAT1 1": {"NU": 0.6}}, {"MAT1 1": {"RHO": -1.0}},
+        {"MAT1 1": {"E": math.inf}}, {"MAT1 1": {"E": "much"}}, {"MAT1 1": {"MID": 3.0}}, {"PSHELL 11": {"MID1": 99}}, {"PSHELL 11": {"MID1": None, "MID2": None}},
+        {"PCOMP 12": {"Ply 1 MID": None}}, {"PCOMP 12": {"Ply 1 MID": 1.5}}, {"CQUAD4 999": {"ZOFFS": 1.0}}, {"CTRIA3 101": {"ZOFFS": 1.0}}, {"MAT1 99": {"E": 1.0}},
+        {"PSHELL 11": {"T": 0.0}}, {"PSHELL": {"T": 1.0}}, {"NOPE 1": {"T": 1.0}},
+    ):
+        with pytest.raises(ValueError):
+            model.validate({"cards": cards})
+    with pytest.raises(KeyError):
+        model.cards_of("PSHELL 99")
+
+
+def test_edit_property_from_the_page() -> None:
+    with nastran_viewer.show(solve("solids"), block=False, open_browser=False) as viewer:
+        def info() -> dict:
+            return json.loads(get(viewer.url + "api/info")[2])
+
+        def values(title: str) -> dict:
+            cards = json.loads(get(viewer.url + "api/card/" + title)[2])
+            return {c["title"]: {v["name"]: (v["value"], v["deck"]) for v in c["values"]} for c in cards}
+
+        old = info()["subcases"][0]["frequencies"]
+        assert values("PSOLID/1")["MAT1 1"]["E"] == (7e10, 7e10)
+        cards = {"MAT1 1": {"E": 28e10, "RHO": 2700.0}, "MAT1 2": {"E": 8e11}}
+        model = post(viewer.url + "api/settings", {"modes": None, "v2": 1e9, "cards": cards})[1]["model"]
+        model = post(viewer.url + "api/settings", {"cards": cards})[1]["model"]
+        assert model["settings"] == {"cards": {"MAT1 1": {"E": 28e10}, "MAT1 2": {"E": 8e11}}}  # RHO is as in the deck
+        assert model["edited"] == ["MAT1 1", "MAT1 2", "PSOLID 1", "PSOLID 2", "PSOLID 3"] and model["stale"]
+        assert values("PSOLID/1")["MAT1 1"]["E"] == (28e10, 7e10)
+        post(viewer.url + "api/solve")
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        # All moduli are four times as high.
+        assert np.allclose(info()["subcases"][0]["frequencies"], 2 * np.array(old), rtol=1e-6, atol=1e-2)
+        assert values("PSOLID/1")["MAT1 1"]["E"] == (28e10, 7e10)  # still compared to the deck
+        status, answer = post(viewer.url + "api/settings", {"cards": {"MAT1 1": {"E": -1}}})
+        assert status == 400 and answer["error"] == "E must be above 0."
+        assert post(viewer.url + "api/settings", {"cards": {"PSOLID 1": {"MID": 2}}})[1]["model"]["edited"] == ["PSOLID 1"]
+        assert list(values("PSOLID/1")) == ["PSOLID 1", "MAT1 2"]
+        for bad in ("PSOLID/99", "NOPE/1"):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                values(bad)
+            assert e.value.code == 404
+
+
+def test_settings_change_the_mass_checks() -> None:
+    model = _nastran_rs.read_bdf_file(DECKS / "viewer_solids.bdf")
+    before, after = model.checks(), model.checks({"wtmass": 7.0, "grdpnt": 1})
+    assert (before["wtmass"], after["wtmass"]) == (model.settings["wtmass"][0], 7.0)
+    # In input units and about the center of gravity, so neither changes these.
+    assert after["mass"] == pytest.approx(before["mass"])
+    assert np.allclose(after["cg"], before["cg"]) and np.allclose(after["inertia"], before["inertia"])
+
+
+def test_show_takes_a_path(tmp_path) -> None:
+    path = tmp_path / "plate.bdf"
+    path.write_text("GRID,1,,0.,0.,0.\nGRID,2,,1.,0.,0.\nCONM2,1,1,,2.\n")
+    for given in (path, str(path)):
+        with nastran_viewer.show(given, block=False, open_browser=False) as viewer:
+            assert json.loads(get(viewer.url + "api/info")[2])["subcases"][0]["title"] == "plate.bdf"
+    path.write_text("not a deck\n")
+    with pytest.raises(ValueError, match="no GRID cards"):
+        nastran_viewer.show(path, block=False, open_browser=False)
+    with pytest.raises(Exception, match="nowhere"):
+        nastran_viewer.show(tmp_path / "nowhere.bdf", block=False, open_browser=False)
+
+
 def get(url: str):
     with urllib.request.urlopen(url, timeout=30) as r:
         return r.status, r.headers, r.read()
@@ -265,12 +734,14 @@ def test_server_routes() -> None:
         assert base.startswith("http://127.0.0.1:")
         page = get(base)[2].decode()
         assert "importmap" in page and "http://" not in page and "https://" not in page
-        for name in ("app.js", "scene.js", "data.js", "capture.js", "gif.js", "style.css", "vendor/three.module.min.js", "vendor/OrbitControls.js"):
+        for name in ("app.js", "scene.js", "data.js", "capture.js", "gif.js", "palette.js", "cut.js", "style.css", "vendor/three.module.min.js", "vendor/OrbitControls.js"):
             assert get(base + name)[0] == 200
         info = json.loads(get(base + "api/info")[2])["subcases"]
         assert [s["id"] for s in info] == [1, 2, 3] and [s["mesh"] for s in info] == [0, 0, 0]
         assert [len(s["frequencies"]) for s in info] == [4, 6, 10]
         assert sum(info[2]["rigid"]) == 6
+        # All ten modes of the free model carry its whole mass, in every direction.
+        assert np.allclose(np.sum(info[2]["mass_percent"], axis=0), 100, atol=1e-6)
         res = subcases[1].result
         assert get(base + "api/1/mesh")[2] == res.viewer_mesh_bytes()
         assert get(base + "api/1/mode/5")[2] == res.mode_bytes(5)
@@ -297,7 +768,7 @@ def test_server_routes() -> None:
 def test_show_accepts_results_and_rejects_the_rest(solved) -> None:
     with nastran_viewer.show(solved["lines"][0].result, block=False, open_browser=False) as viewer:
         assert len(json.loads(get(viewer.url + "api/info")[2])["subcases"]) == 1
-    for bad in (None, "wing.bdf", [1], [solved["lines"][0].result]):
+    for bad in (None, 1, [1], [solved["lines"][0].result]):
         with pytest.raises(TypeError, match="show\\(\\) takes"):
             nastran_viewer.show(bad, block=False, open_browser=False)
     with pytest.raises(ValueError, match="no subcases"):

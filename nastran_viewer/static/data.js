@@ -2,8 +2,8 @@
 
 export const NONE = 0xffffffff;
 
-async function request(url) {
-  const res = await fetch(url);
+async function request(url, options) {
+  const res = await fetch(url, options);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error ?? `${url}: HTTP ${res.status}`);
@@ -12,6 +12,11 @@ async function request(url) {
 }
 
 export const getJson = async (url) => (await request(url)).json();
+export const postJson = async (url, body) => (await request(url, { method: "POST", body: body && JSON.stringify(body) })).json();
+
+/** Whether two meshes from `loadMesh` are the same in every number. */
+export const sameMesh = (a, b) => JSON.stringify(a.properties) === JSON.stringify(b.properties) && Object.keys(a).every((key) =>
+  !ArrayBuffer.isView(a[key]) || (a[key].length === b[key].length && a[key].every((v, i) => v === b[key][i])));
 
 /** Layout: see `ViewerData::pack` in viewer.rs. */
 function decodeMesh(buf, sections) {
@@ -72,6 +77,8 @@ export async function loadMesh(subcase) {
   }
   const center = lo.map((v, k) => (v + hi[k]) / 2);
   mesh.size = Math.hypot(...hi.map((v, k) => v - lo[k])) || 1;
+  mesh.center = center;
+  mesh.half = lo.map((v, k) => (hi[k] - v) / 2);
   mesh.positions = new Float32Array(3 * n);
   for (let i = 0; i < 3 * n; i++) mesh.positions[i] = xyz[i] - center[i % 3];
 

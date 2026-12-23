@@ -2,8 +2,9 @@
 
 import * as THREE from "three";
 import { compose, download, drawLegend } from "./capture.js";
-import { NONE, getJson, loadEnergy, loadMesh, loadMode } from "./data.js";
+import { NONE, getJson, loadEnergy, loadMesh, loadMode, postJson, sameMesh } from "./data.js";
 import { Gif } from "./gif.js";
+import { createPalette, describeKeys } from "./palette.js";
 import { COLOR, FLAT, RAMPS, SceneView } from "./scene.js";
 
 const $ = (id) => document.getElementById(id);
@@ -32,7 +33,8 @@ const NEGLIGIBLE = 1e-6;
 const view = new SceneView($("view"));
 const state = {
   info: null, subcase: 0, mode: 0, mesh: null, meshes: new Map(), shape: null, energy: null,
-  groups: null, selection: null,
+  groups: null, selection: null, checks: new Map(), marked: new Map(), showCg: true,
+  cut: { on: false, sign: 1 },
 };
 let dirty = true;
 let labelsStale = true;
@@ -42,7 +44,16 @@ let sweep = null; // the panel of sweep.js, if this is a sweep
 const redraw = () => { dirty = true; };
 const relabel = () => { dirty = labelsStale = true; };
 const current = () => state.info.subcases[state.subcase];
+/** False for a model that was only read: it has no modes. */
+const isSolved = () => state.info !== null && current().solved;
 const isRigid = () => current().rigid[state.mode];
+
+function showError(e) {
+  const text = e instanceof TypeError ? "The viewer is no longer running." : e.message;
+  const close = el("button", { type: "button", textContent: "×", ariaLabel: "Close", onclick: () => { $("error").hidden = true; } });
+  $("error").replaceChildren(el("span", { textContent: text }), close);
+  $("error").hidden = false;
+}
 
 // ---- loading ------------------------------------------------------------------------------
 
@@ -58,8 +69,7 @@ async function load(text, step) {
     if (!stale()) $("error").hidden = true;
   } catch (e) {
     if (!stale()) {
-      $("error").textContent = e instanceof TypeError ? "The viewer is no longer running." : e.message;
-      $("error").hidden = false;
+      showError(e);
     }
   } finally {
     clearTimeout(timer);
@@ -92,6 +102,8 @@ const refresh = () => load("Loading…", async (stale) => {
     state.groups = { type: makeGroups("type"), property: makeGroups("property") };
     state.selection = null;
     showGroups();
+    showMarks();
+    applyCut();
   }
   if (sweep && shape && state.shape) alignSign(shape, state.shape);
   state.shape = shape;
@@ -116,9 +128,13 @@ function showModes() {
   $("mode").replaceChildren(...frequencies.map((f, i) =>
     el("option", { value: i, textContent: `${i + 1}: ${short(f)} Hz${rigid[i] ? " (rigid body)" : ""}` })));
   state.mode = Math.min(state.mode, Math.max(0, frequencies.length - 1));
-  $("title").textContent = current().title || "SOL 103 viewer";
+  showTitle();
   $("subcase-text").textContent = $("subcase").selectedOptions[0].textContent;
+  for (const part of document.querySelectorAll(".results")) part.hidden = !isSolved();
+  $("save-gif").hidden = !isSolved();
+  showOverview();
   showMode();
+  loadChecks();
 }
 
 function showMode() {
@@ -129,11 +145,12 @@ function showMode() {
   $("mode-text").textContent = !count ? "none" : rigid[mode] ? "Rigid body" : `${short(frequencies[mode])} Hz`;
   $("previous-mode").disabled = mode === 0;
   $("next-mode").disabled = mode >= count - 1;
+  markMode();
   sweep?.update(state.subcase, mode);
 }
 
 /** Shows mode `mode` of point `point` of a sweep. */
-function goTo(point, mode) {
+function goToPoint(point, mode) {
   if (point === state.subcase) return setMode(mode);
   $("subcase").value = state.subcase = point;
   state.mode = mode;
@@ -147,9 +164,449 @@ function setMode(mode) {
   refresh();
 }
 
+// ---- solving -------------------------------------------------------------------------------
+
+/** Solves the model on the server and shows its modes. The model can be used meanwhile. */
+async function solve(start = true) {
+  const button = $("cancel-solve"), label = button.querySelector("span");
+  if (isSolving()) return;
+  let ran = start;
+  try {
+    let status = await (start ? postJson("/api/solve") : getJson("/api/solve"));
+    if (start) $("error").hidden = true;
+    button.disabled = false;
+    while (status.state === "running") {
+      ran = true;
+      button.hidden = false;
+      label.textContent = button.disabled ? "Cancelling…" : `Solving… ${Math.round(100 * status.fraction)} %`;
+      await new Promise((resolve) => { setTimeout(resolve, 300); });
+      status = await getJson("/api/solve");
+    }
+    if (status.state === "failed" && ran) throw new Error(`Not solved: ${status.error}`);
+    if (status.state === "done" && ran) await showModel(await getJson("/api/info"));
+  } catch (e) {
+    showError(e);
+  } finally {
+    button.hidden = true;
+  }
+}
+
+const isSolving = () => !$("cancel-solve").hidden;
+
+async function cancelSolve() {
+  $("cancel-solve").disabled = true;
+  $("cancel-solve").querySelector("span").textContent = "Cancelling…";
+  await postJson("/api/solve/cancel").catch(() => {}); // `solve` notices if the server is gone
+}
+
+/** Replaces what is shown, after solving or reading the file again. */
+async function showModel(info) {
+  const mesh = await loadMesh(0);
+  state.meshes.clear();
+  // Normally it is the same, and keeping it leaves the camera, groups and selection as they are.
+  state.meshes.set(0, state.mesh && sameMesh(state.mesh, mesh) ? state.mesh : mesh);
+  state.checks.clear();
+  state.marked.clear();
+  Object.assign(state, { info, subcase: Math.min(state.subcase, info.subcases.length - 1), shape: null, energy: null });
+  if (!isSolved()) $("overview").hidden = true;
+  showSubcases();
+  await refresh();
+  const { element, grid } = state.selection ?? {};
+  if (state.selection) select(grid === undefined ? { element } : { grid }); // its properties may have changed
+}
+
+async function reloadFile() {
+  try {
+    await showModel(await postJson("/api/reload"));
+    $("error").hidden = true;
+  } catch (e) {
+    showError(e);
+  }
+}
+
+// ---- solution settings -----------------------------------------------------------------------
+
+/** Keeps `settings`, which differ from the deck, for the next solve. Throws if they are not valid. */
+async function changeSettings(settings) {
+  const info = await postJson("/api/settings", settings);
+  state.info.model = info.model;
+  if (!isSolved()) {
+    // The rest of `info` can be about newer results, which `solve` is about to show.
+    if (!info.subcases[0].solved) state.info.subcases[0].title = info.subcases[0].title;
+    state.checks.clear();
+    state.marked.clear();
+    loadChecks();
+    if (state.selection?.element !== undefined) select(state.selection); // its panel lists the values
+  }
+  showTitle();
+}
+
+/** A number as typed, also in the form 2.59-4. */
+function parseNumber(typed) {
+  const text = typed.trim().replace(/^([+-]?[\d.]+)([+-]\d+)$/, "$1e$2").replace(/d/i, "e");
+  if (text === "" || !Number.isFinite(Number(text))) throw new Error(`"${typed}" is not a number.`);
+  return Number(text);
+}
+
+/** The palette's list of settings, each with its value and, if changed, that of the deck. */
+function settingOptions() {
+  const { settings, deck } = state.info.model;
+  const inDeck = (key) => (deck[key].every((v) => v === deck[key][0]) ? deck[key][0] : undefined);
+  const value = (key) => (key in settings ? settings[key] : inDeck(key));
+  const setting = (title, key, words, format, how) => {
+    const show = (v) => (v === undefined ? "varies by subcase" : format(v));
+    const save = (v) => changeSettings({ ...state.info.model.settings, [key]: v }).catch((e) => {
+      throw new Error(e.message.replace(`${key} must`, `${title} must`));
+    });
+    return {
+      title, words, changed: () => key in settings,
+      detail: key in settings ? `${show(value(key))}  (file: ${show(inDeck(key))})` : show(value(key)),
+      ...how(save, value(key)),
+    };
+  };
+  const typed = (hint, parse = parseNumber) => (save, now) => ({
+    input: { hint, value: () => (now === undefined || now === null ? "" : String(now)), save: (text) => save(parse(text)) },
+  });
+  const toggled = (save, now) => ({ stay: true, run: () => save(!now) });
+  const orNothing = (text) => (text.trim() === "" ? null : parseNumber(text));
+  const hertz = (v) => (v === null ? "no limit" : `${num(v)} Hz`);
+  const cut = (v) => (v.length > 28 ? `${v.slice(0, 27)}…` : v || "none");
+  return [
+    { title: "Solve now", words: "run", available: canSolve, run: () => solve() },
+    setting("Number of modes (ND)", "modes", "eigrl nd roots", (v) => (v === null ? "all in range" : String(v)), typed("The lowest ones are found (EIGRL ND). Leave it empty for all in the frequency range.", orNothing)),
+    setting("Lowest frequency (V1)", "v1", "eigrl v1 range", hertz, typed("In Hz (EIGRL V1). Leave it empty for no limit.", orNothing)),
+    setting("Highest frequency (V2)", "v2", "eigrl v2 range", hertz, typed("In Hz (EIGRL V2). Leave it empty for no limit.", orNothing)),
+    setting("Mass factor (WTMASS)", "wtmass", "param wtmass weight", num, typed("Masses are multiplied by it (PARAM,WTMASS).")),
+    setting("Mass matrix (COUPMASS)", "coupmass", "param coupmass lumped coupled consistent", (v) => (v ? "Coupled" : "Lumped"), toggled),
+    setting("Fix directions without stiffness (AUTOSPC)", "autospc", "param autospc", (v) => (v ? "On" : "Off"), toggled),
+    setting("Shell drilling stiffness (K6ROT)", "k6rot", "param k6rot", num, typed("PARAM,K6ROT.")),
+    setting("Mass reference point (GRDPNT)", "grdpnt", "param grdpnt grid", (v) => (v > 0 ? `Grid #${v}` : "Origin"), typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT).")),
+    setting("Title", "title", "name", cut, typed("Shown at the top of the page.", (text) => text.trim())),
+    { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).some((key) => key !== "cards"), run: () => changeSettings(settings.cards ? { cards: settings.cards } : {}) },
+  ];
+}
+
+// ---- editing cards ---------------------------------------------------------------------------
+
+/** What to know about a value before changing it. */
+const VALUE_HINTS = [
+  [/^MAT1 /, /^G$/, "Used for torsion and transverse shear only."],
+  [/^PSHELL /, /^Z/, "For stresses only, so it does not change the modes."],
+  [/^PELAS /, /^GE$/, "Damping, which does not change the modes."],
+  [/^(CBAR|CBEAM|CBUSH) /, /^X/, "Part of the orientation vector, in basic axes."],
+  [/^(CBAR|CBEAM) /, /^W/, "Offset of the end from its grid, in the displacement axes of the grid."],
+  [/^(CBAR|CBEAM) /, /^P/, "Released directions of the end, such as 456."],
+  [/^CONM2 /, /^X/, "Offset of the mass from its grid, in the axes of its CID."],
+  [/^(CQUAD4|CTRIA3) /, /^T\d/, "Thickness at a corner. The element uses the average, and T of the PSHELL for blank corners."],
+  [/^RBE/, /^(CM|REFC|C\d)/, "Directions from 1 to 6, such as 123."],
+];
+
+/** The command that lists the values of the card `title`, such as "PSHELL 11", and of its materials. */
+function cardCommand(title) {
+  let cards = null;
+  const load = async () => { cards = await getJson(`/api/card/${title.replace(" ", "/")}`); };
+  const edited = () => state.info.model.edited.includes(title);
+  return {
+    title: withHash(title), words: title.split(" ")[1], changed: edited, detail: () => (edited() ? "changed" : ""),
+    load, options: () => valueOptions(cards, load),
+  };
+}
+
+const resetCards = {
+  title: "Reset all properties, materials and elements", words: "undo file values", stay: true, available: () => Boolean(state.info.model.settings.cards),
+  run: () => { const { cards, ...others } = state.info.model.settings; return changeSettings(others); },
+};
+
+const propertyOptions = () => [...state.mesh.properties.map((p) => cardCommand(p.join(" "))), resetCards];
+const materialOptions = () => [...state.info.model.materials.map(cardCommand), resetCards];
+
+/** The element with the typed ID. Without one, the selected element and those with changed values. */
+function elementOptions(typed) {
+  const { mesh } = state;
+  const title = (e) => `${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`;
+  const listed = (e) => {
+    const property = mesh.elem_prop[e] === NONE ? [] : [cardCommand(mesh.properties[mesh.elem_prop[e]].join(" "))];
+    const command = cardCommand(title(e));
+    return { ...command, options: () => [...command.options(), ...property.map((p) => ({ ...p, words: "property", detail: () => p.detail() || "property" }))] };
+  };
+  if (typed.trim()) return (matches(typed) ?? []).filter((m) => m.hit.element !== undefined).map((m) => listed(m.hit.element));
+  const selected = state.selection?.element;
+  const changed = state.info.model.edited.filter((t) => /^(C|RBE)/.test(t)).map((t) => mesh.elem_ids.indexOf(Number(t.split(" ")[1])));
+  return [...new Set([...(selected === undefined ? [] : [selected]), ...changed])].filter((e) => e >= 0).map(listed).concat(resetCards);
+}
+
+/** The values on `cards`, which `load` reads again. */
+function valueOptions(cards, load) {
+  const change = async (edit) => {
+    const settings = structuredClone(state.info.model.settings);
+    settings.cards ??= {};
+    edit(settings.cards);
+    await changeSettings(settings);
+    await load();
+  };
+  const row = ({ title: card, properties, elements }, own, v) => {
+    const names = SCIENTIFIC.find(([cardNames]) => cardNames.test(card))?.[1];
+    const format = v.kind !== "number" ? String : names?.test(v.name) ? scientific : num;
+    const show = (value, implied) => (value ?? implied) === null ? "blank" : format(value ?? implied);
+    // "auto" is a blank field for which the solver works out a number.
+    const now = show(v.value, v.implied) + (v.value === null && v.implied !== null ? " auto" : "");
+    const same = v.value === v.deck && v.implied === v.deck_implied;
+    const set = (value) => change((all) => { (all[card] ??= {})[v.name] = value; });
+    const command = {
+      title: own ? v.name : `${v.name} (${withHash(card)})`, words: card,
+      changed: () => !same, detail: same ? now : `${now}  (file: ${show(v.deck, v.deck_implied)})`,
+    };
+    if (v.kind.startsWith("MAT")) {
+      const materials = state.info.model.materials.filter((m) => v.kind.split(" or ").includes(m.split(" ")[0]));
+      const choice = (title, value) => ({
+        title, words: String(value ?? ""), back: true, detail: value === v.value ? "current" : value === v.deck ? "file" : "", run: () => set(value),
+      });
+      return {
+        ...command, prompt: `Material for ${v.name}`,
+        options: [...materials.map((m) => choice(withHash(m), Number(m.split(" ")[1]))), ...(v.can_be_blank ? [choice("None (blank)", null)] : [])],
+      };
+    }
+    const count = (n, one, many) => n && `${n} ${own ? "" : "other "}${n === 1 ? one : many}`;
+    const users = [count(properties, "property", "properties"), count(elements, "CONROD", "CONRODs")].filter(Boolean).join(" and ");
+    const hint = [
+      VALUE_HINTS.find(([cardNames, name]) => cardNames.test(card) && name.test(v.name))?.[2],
+      card.startsWith("MAT1 ") && v.name === "G" ? "Leave it empty to follow E and NU." : v.can_be_blank && "Leave it empty for a blank field.",
+      users && `${withHash(card)} is ${own ? "" : "also "}used by ${users}, which change${properties + elements === 1 ? "s" : ""} too.`,
+    ].filter(Boolean).join(" ");
+    return {
+      ...command,
+      input: {
+        hint, value: () => (v.value === null ? "" : names?.test(v.name) ? v.value.toExponential() : String(v.value)),
+        save: (typed) => set(v.can_be_blank && typed.trim() === "" ? null : parseNumber(typed)),
+      },
+    };
+  };
+  return [
+    { title: "Solve now", words: "run", available: canSolve, run: () => solve() },
+    ...cards.flatMap((card, i) => card.values.map((v) => row(card, i === 0, v))),
+    {
+      title: "Reset to the file's values", words: "undo", stay: true, available: () => cards.some((c) => c.title in (state.info.model.settings.cards ?? {})),
+      run: () => change((all) => { for (const c of cards) delete all[c.title]; }),
+    },
+  ];
+}
+
+/** Whether there is a model that was not solved yet with the current settings. */
+const canSolve = () => state.info !== null && !isSolving() && (!isSolved() || state.info.model.stale);
+
+/** Title of the page, and whether the results are out of date. */
+function showTitle() {
+  $("title").textContent = current().title || "NASTRAN viewer";
+  $("stale").hidden = !state.info.model.stale;
+}
+
+function showSubcases() {
+  const { subcases } = state.info;
+  $("subcase").replaceChildren(...subcases.map((s, i) => el("option", { value: i, textContent: s.label ? `${s.id}: ${s.label}` : s.id })));
+  $("subcase-row").hidden = subcases.length < 2;
+  showModes();
+}
+
+// ---- mode overview ---------------------------------------------------------------------------
+
+/** One cell with a share of the model's mass in percent; null if the model has none in that direction. */
+function massCell(percent) {
+  if (percent === null) return el("td", { className: "small", textContent: "–", title: "The model has no mass in this direction" });
+  const small = percent < 0.05;
+  const cell = el("td", { className: small ? "mass small" : "mass", textContent: small ? "0" : percent.toFixed(1) });
+  cell.style.setProperty("--share", Math.min(100, percent));
+  return cell;
+}
+
+/** Fills the table with the modes of the current subcase. */
+function showOverview() {
+  if ($("overview").hidden) return;
+  const { frequencies, rigid, mass_percent: mass } = current();
+  const sums = [0, 1, 2, 3, 4, 5].map((k) => {
+    let sum = 0;
+    return mass.map((row) => (row[k] === null ? null : (sum += row[k])));
+  });
+  const running = checked("mass") === "total";
+  $("overview-modes").replaceChildren(...frequencies.map((f, i) => el("tr", { onclick: () => setMode(i) },
+    el("td", {}, el("button", { type: "button", textContent: i + 1, ariaLabel: `Show mode ${i + 1}` })),
+    el("td", { textContent: rigid[i] ? "Rigid" : short(f) }),
+    ...sums.map((s, k) => massCell(running ? s[i] : mass[i][k])))));
+  $("overview-sum").replaceChildren(el("td", { colSpan: 2, textContent: "All modes" }),
+    ...sums.map((s) => el("td", { textContent: (s.at(-1) ?? null) === null ? "–" : s.at(-1).toFixed(1) })));
+}
+
+/** Highlights the current mode in the table, and scrolls to it. */
+function markMode() {
+  if ($("overview").hidden) return;
+  const { rows } = $("overview-modes");
+  for (const row of rows) row.removeAttribute("aria-current");
+  rows[state.mode]?.setAttribute("aria-current", "true");
+  rows[state.mode]?.scrollIntoView({ block: "nearest" });
+}
+
+/** Opens one of the panels beside the view, or none. */
+function openPanel(name) {
+  for (const id of ["overview", "checks"]) $(id).hidden = id !== name;
+  $("show-checks").setAttribute("aria-expanded", name === "checks");
+  if (!state.info) return;
+  showOverview();
+  markMode();
+  showMarks();
+}
+
+const togglePanel = (name) => openPanel($(name).hidden ? name : null);
+
+// ---- model checks ----------------------------------------------------------------------------
+
+/** In place of directions, for the grids of a model that was not solved. */
+const UNCONNECTED = "unconnected";
+/** AUTOSPC groups in which a translation has no stiffness, or a scalar point. */
+const isLoose = ([directions]) => directions === "" || /[123]/.test(directions);
+const MAX_LINKS = 24;
+
+async function loadChecks() {
+  const { subcase } = state;
+  if (!state.checks.has(subcase)) {
+    try {
+      const checks = await getJson(`/api/${subcase}/checks`);
+      state.checks.set(subcase, checks);
+      // Mark what probably is a mistake. Rotations can be missing at every grid of a solid model.
+      state.marked.set(subcase, new Set([UNCONNECTED, ...checks.autospc.filter(isLoose).map(([directions]) => directions)]));
+    } catch (e) {
+      if (subcase === state.subcase) $("checks-list").replaceChildren(el("p", { textContent: `Not available: ${e.message}` }));
+      return;
+    }
+  }
+  if (subcase === state.subcase) { showChecks(); showMarks(); }
+}
+
+/** Five digits, which fits the panel; the tooltip has more. */
+const inertia = (v) => (v !== 0 && (Math.abs(v) >= 1e5 || Math.abs(v) < 1e-3) ? v.toExponential(3) : String(Number(v.toPrecision(5))));
+
+function showChecks() {
+  const c = state.checks.get(state.subcase);
+  const marked = state.marked.get(state.subcase);
+  const problems = c.warnings.length + (c.autospc.some(isLoose) ? 1 : 0);
+  // Only there when it has something to say; the panel can always be opened from the palette.
+  $("show-checks").hidden = problems === 0;
+  $("show-checks").querySelector("span").textContent = `${problems} problem${problems === 1 ? "" : "s"}`;
+  const heading = (textContent) => el("h2", { textContent });
+  const text = (textContent, className = "") => el("p", { textContent, className });
+
+  const group = ([directions, ids]) => {
+    const input = el("input", { type: "checkbox", checked: marked.has(directions), title: "Mark these grids on the model" });
+    input.onchange = () => { marked[input.checked ? "add" : "delete"](directions); showMarks(); };
+    const name = directions === "" ? "Scalar points" : directions === UNCONNECTED ? "Mark on the model" : [...directions].map((d) => (d < 4 ? `T${d}` : `R${d - 3}`)).join(" ");
+    const count = `${ids.length} ${directions === "" ? "point" : "grid"}${ids.length === 1 ? "" : "s"}`;
+    const row = directions === "" ? el("label", {}, el("span", { textContent: name }), count)
+      : el("label", {}, input, el("span", { textContent: name }), count);
+    const loose = isLoose([directions]) || directions === UNCONNECTED;
+    const links = !loose ? [] : ids.slice(0, MAX_LINKS).map((id) => (directions === "" ? el("span", { textContent: ` ${id} ` })
+      : el("button", { type: "button", textContent: id, title: `Select grid ${id} and zoom in on it`, onclick: () => goTo({ grid: state.mesh.gridIndex.get(id) }) })));
+    if (loose && ids.length > MAX_LINKS) links.push(` and ${ids.length - MAX_LINKS} more`);
+    return el("li", { className: loose ? "" : "usual" }, row, ...links);
+  };
+  const loose = c.autospc.filter(isLoose), usual = c.autospc.filter((g) => !isLoose(g));
+  const what = c.autospc_fixed ? "fixed by AUTOSPC" : "left free (AUTOSPC is off)";
+  const rigid = current().rigid.filter(Boolean).length;
+
+  $("checks-list").replaceChildren(
+    ...(problems ? [] : [text("No problems found.")]),
+    ...(c.warnings.length ? [heading("Warnings"), el("ul", {}, ...c.warnings.map((w) => el("li", { textContent: w })))] : []),
+    ...(loose.length ? [
+      heading("Loose grids"),
+      text(`These have no stiffness in at least one translation, ${what}. Often a connection is missing.`, "note"),
+      el("ul", {}, ...loose.map(group)),
+    ] : []),
+    ...(usual.length ? [
+      heading("Rotations without stiffness"),
+      text(`Usual for grids of solids, rods and flat shells; ${what}.`, "note"),
+      el("ul", {}, ...usual.map(group)),
+    ] : []),
+    ...(c.unconnected?.length ? [
+      heading("Unconnected grids"),
+      text("No element uses these, apart from masses. Usual for orientation points.", "note"),
+      el("ul", {}, group([UNCONNECTED, c.unconnected])),
+    ] : []),
+    ...(c.skipped?.length ? [
+      heading("Cards not shown"),
+      list(c.skipped.map(([name, count]) => [name, String(count)])),
+    ] : []),
+    ...(c.mass === null ? [] : massRows(c)),
+    ...(isSolved() ? [
+      heading("Modes"),
+      list([["Rigid-body modes", String(rigid)], ["All modes found", c.modes_verified ? "yes, verified" : "not verified"]]),
+    ] : []),
+  );
+}
+
+/** Mass, center of gravity and inertia, for the checks panel. */
+function massRows(c) {
+  const heading = (textContent) => el("h2", { textContent });
+  const showCg = el("input", { type: "checkbox", checked: state.showCg });
+  showCg.onchange = () => { state.showCg = showCg.checked; redraw(); };
+  return [
+    heading("Mass"),
+    list([
+      [c.wtmass === 1 ? "Total" : "Total, before WTMASS", c.mass],
+      ...(c.wtmass === 1 ? [] : [["Total × WTMASS", c.mass * c.wtmass]]),
+      ...c.cg.map((v, k) => [`Center of gravity ${"XYZ"[k]}`, v]),
+    ]),
+    el("label", {}, showCg, "Show the center of gravity"),
+    heading("Inertia matrix"),
+    el("table", {},
+      el("thead", {}, el("tr", {}, ...["", "X", "Y", "Z"].map((textContent) => el("th", { textContent })))),
+      el("tbody", {}, ...c.inertia.map((row, k) => el("tr", {}, el("th", { textContent: "XYZ"[k] }),
+        ...row.map((v) => el("td", { textContent: inertia(v), title: num(v) })))))),
+  ];
+}
+
+/** Marks the chosen groups on the model while the panel is open. */
+function showMarks() {
+  redraw();
+  const checks = state.checks.get(state.subcase);
+  if (!state.mesh || !checks) return;
+  const marked = state.marked.get(state.subcase);
+  const all = [...checks.autospc, [UNCONNECTED, checks.unconnected ?? []]];
+  const groups = $("checks").hidden ? [] : all.filter(([directions]) => directions !== "" && marked.has(directions));
+  view.setMarks(groups.flatMap(([, ids]) => ids.map((id) => state.mesh.gridIndex.get(id))));
+}
+
+/** The usual symbol, at the undeformed position, also through the model. */
+function drawCg(ctx) {
+  const checks = state.checks.get(state.subcase);
+  if ($("checks").hidden || !state.showCg || !checks?.cg) return;
+  if (!inWindow(point.fromArray(checks.cg.map((v, k) => v - state.mesh.center[k])))) return;
+  const ratio = window.devicePixelRatio, r = 8 * ratio;
+  const x = ((point.x + 1) / 2) * ctx.canvas.width, y = ((1 - point.y) / 2) * ctx.canvas.height;
+  for (let quarter = 0; quarter < 4; quarter++) {
+    ctx.beginPath();
+    ctx.moveTo(x, y);
+    ctx.arc(x, y, r, (quarter * Math.PI) / 2, ((quarter + 1) * Math.PI) / 2);
+    ctx.fillStyle = quarter % 2 ? "#ffffff" : "#12161c";
+    ctx.fill();
+  }
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, 2 * Math.PI);
+  ctx.save();
+  ctx.lineWidth = 1.5 * ratio;
+  ctx.strokeStyle = "#ffffff";
+  ctx.stroke();
+  ctx.restore();
+  ctx.strokeText("CG", x, y - r - 4 * ratio);
+  ctx.fillStyle = "#ffffff";
+  ctx.fillText("CG", x, y - r - 4 * ratio);
+}
+
 // ---- groups -------------------------------------------------------------------------------
 
-/** Elements without a property are grouped by type in both groupings. */
+/** With more properties than this, those on the same type of card share a row that can be opened. */
+const MAX_PROPERTY_ROWS = 20;
+
+/**
+ * Elements without a property are grouped by type in both groupings. `rows` has what the list shows:
+ * one row per group or, for many properties, per card.
+ */
 function makeGroups(kind) {
   const m = state.mesh;
   const byKey = new Map();
@@ -163,6 +620,7 @@ function makeGroups(kind) {
       byKey.set(key, groups.length);
       const [card, pid] = useProp ? m.properties[prop] : [];
       groups.push({
+        index: groups.length, card,
         name: useProp ? `${card} #${pid}` : m.types[m.elem_type[e]] + (kind === "property" ? " (no property)" : ""),
         order: useProp ? prop : 1e9 + m.elem_type[e], count: 0, opacity: 1, visible: true,
       });
@@ -172,7 +630,19 @@ function makeGroups(kind) {
   }
   const sorted = [...groups].sort((a, b) => a.order - b.order);
   sorted.forEach((g, i) => { g.color = PALETTE[i % PALETTE.length]; });
-  return { groups, sorted, of };
+  const nested = groups.filter((g) => g.card).length > MAX_PROPERTY_ROWS;
+  const rows = [], byCard = new Map();
+  for (const g of sorted) {
+    const row = nested && byCard.get(g.card);
+    if (row) {
+      row.members.push(g);
+      row.name = g.card;
+    } else {
+      rows.push({ name: g.name, members: [g], open: false });
+      if (g.card) byCard.set(g.card, rows.at(-1));
+    }
+  }
+  return { groups, rows, of };
 }
 
 function applyGroups() {
@@ -187,38 +657,64 @@ function applyGroups() {
 
 const OPACITY_STEP = 0.05;
 
-/** One row per group: click it to hide or show the group, drag across it to set the opacity. */
-function groupRow(g) {
+/** The rows in the list, including those of the groups below an open row. */
+let shownRows = [];
+
+/** Click a row to hide or show its groups, drag across it to set their opacity. */
+function groupRow(r) {
+  const { members } = r, many = members.length > 1;
+  const same = (key) => members.every((g) => g[key] === members[0][key]);
   const fill = el("div", { className: "fill" });
-  const slider = el("div", { className: "slider", tabIndex: 0, role: "slider", title: g.name, ariaLabel: `Opacity of ${g.name}`, ariaValueMin: 0, ariaValueMax: 100 }, fill);
-  const color = el("input", { type: "color", value: g.color, title: "Change color", ariaLabel: `Color of ${g.name}` });
+  const slider = el("div", { className: "slider", tabIndex: 0, role: "slider", title: many ? `${r.name}: ${members.length} properties` : r.name, ariaLabel: `Opacity of ${r.name}`, ariaValueMin: 0, ariaValueMax: 100 }, fill);
+  const color = el("input", { type: "color", title: many ? "Change color of all" : "Change color", ariaLabel: `Color of ${r.name}` });
   const value = el("span", { className: "value" });
-  const row = el("li", {}, slider, color, el("span", { className: "name", textContent: g.name }),
-    el("span", { className: "count", textContent: g.count }), value);
-  const show = () => {
-    const percent = g.visible ? Math.round(100 * g.opacity) : 0;
-    row.className = g.visible ? "" : "off";
+  r.middle = el("span");
+  const row = el("li", {}, slider, color, el("span", { className: "name", textContent: many ? `${r.name} (${members.length})` : r.name }), r.middle, value);
+  if (many) {
+    r.arrow = el("button", { type: "button", className: "arrow", ariaLabel: `Properties of ${r.name}`, ariaExpanded: r.open });
+    r.arrow.onclick = () => {
+      r.open = !r.open;
+      showGroups();
+      r.arrow.focus({ preventScroll: true });
+    };
+    color.before(r.arrow);
+  }
+  /** Average opacity, with 0 for hidden groups. */
+  const average = () => members.reduce((sum, g) => sum + (g.visible ? g.opacity : 0), 0) / members.length;
+  r.show = () => {
+    const percent = Math.round(100 * average()), visible = members.filter((g) => g.visible).length;
+    row.className = [visible ? "" : "off", r.child ? "child" : "", same("color") ? "" : "mixed"].join(" ");
     fill.style.width = `${percent}%`;
-    fill.style.background = color.style.borderColor = g.color;
-    value.textContent = g.visible ? `${percent} %` : "Hidden";
+    color.value = members[0].color;
+    fill.style.background = color.style.borderColor = same("color") ? members[0].color : "";
+    color.style.setProperty("--colors", members.slice(0, 4).map((g, i, a) => `${g.color} 0 ${(100 * (i + 1)) / a.length}%`).join(", "));
+    value.textContent = !visible ? "Hidden" : visible < members.length ? `${visible} of ${members.length}` : same("opacity") ? `${percent} %` : "Mixed";
     slider.ariaValueNow = percent;
     slider.ariaValueText = value.textContent;
   };
-  const changed = () => { show(); applyGroups(); };
-  const toggle = () => { g.visible = !g.visible; changed(); };
-  /** Zero hides the group, which keeps `before` as its opacity for when it is shown again. */
+  const changed = () => {
+    for (const other of shownRows) other.show(); // the row this one belongs to, or those below it
+    applyGroups();
+  };
+  const toggle = () => {
+    const visible = !members.some((g) => g.visible);
+    for (const g of members) g.visible = visible;
+    changed();
+  };
+  const opacities = () => members.map((g) => g.opacity);
+  /** Zero hides the groups, which keep their opacity in `before` for when they are shown again. */
   const set = (opacity, before) => {
-    const steps = Math.round(20 * Math.min(1, opacity));
-    if (g.visible === steps > 0 && g.opacity === (steps > 0 ? steps / 20 : before)) return;
-    g.visible = steps > 0;
-    g.opacity = g.visible ? steps / 20 : before;
+    const steps = Math.round(20 * Math.min(1, opacity)), visible = steps > 0;
+    const next = (i) => (visible ? steps / 20 : before[i]);
+    if (members.every((g, i) => g.visible === visible && g.opacity === next(i))) return;
+    members.forEach((g, i) => Object.assign(g, { visible, opacity: next(i) }));
     changed();
   };
 
   let drag = null;
   slider.onpointerdown = (e) => {
     if (e.button !== 0) return;
-    drag = { x: e.clientX, before: g.opacity, moved: false };
+    drag = { x: e.clientX, before: opacities(), moved: false };
     slider.setPointerCapture(e.pointerId);
   };
   slider.onpointermove = (e) => {
@@ -231,18 +727,52 @@ function groupRow(g) {
   slider.onpointercancel = () => { drag = null; };
   slider.onkeydown = (e) => {
     const step = { ArrowRight: OPACITY_STEP, ArrowUp: OPACITY_STEP, ArrowLeft: -OPACITY_STEP, ArrowDown: -OPACITY_STEP }[e.key];
-    if (step) set((g.visible ? g.opacity : 0) + step, g.opacity);
+    if (step) set(average() + step, opacities());
     else if (e.key === " " || e.key === "Enter") toggle();
     else return;
     e.preventDefault();
   };
-  color.oninput = () => { g.color = color.value; changed(); };
-  show();
+  color.oninput = () => {
+    const picked = color.value;
+    for (const g of members) g.color = picked;
+    changed();
+  };
+  r.show();
   return row;
 }
 
+/** Whether the current mode has strain energies to show. */
+const energyUsable = () => Boolean(state.energy) && !isRigid() && state.energy.total > 0;
+
+/** The middle column: each row's share of the mode's strain energy while coloring by it, else its element count. */
+function showShares() {
+  if (!state.groups) return;
+  const { groups, rows, of } = state.groups[checked("grouping")];
+  const byEnergy = $("color").value === "energy" && Boolean(state.shape);
+  $("group-columns").hidden = !byEnergy;
+  // Stays null for groups whose elements have no strain energy, such as rigid ones.
+  const shares = groups.map(() => null);
+  if (byEnergy && energyUsable()) {
+    state.energy.percent.forEach((p, e) => { if (!Number.isNaN(p)) shares[of[e]] += p; });
+  }
+  const shareOf = (r) => r.members.reduce((sum, g) => (shares[g.index] === null ? sum : sum + shares[g.index]), null);
+  // The highest property is marked, and also the highest row, which can be of another card.
+  const top = shares.reduce((a, b) => Math.max(a, b), 0), topRow = rows.reduce((a, r) => Math.max(a, shareOf(r)), 0);
+  shownRows.forEach((r) => {
+    const share = shareOf(r);
+    r.middle.textContent = !byEnergy ? r.members.reduce((sum, g) => sum + g.count, 0)
+      : share !== null ? `${share < 0.05 ? "0" : share.toFixed(1)} %`
+      : state.energy ? "–" : "…";
+    r.middle.className = share !== null && share === (r.child ? top : topRow) ? "count top" : "count";
+  });
+}
+
 function showGroups() {
-  $("groups").replaceChildren(...state.groups[checked("grouping")].sorted.map(groupRow));
+  shownRows = state.groups[checked("grouping")].rows.flatMap((r) => [
+    r, ...(r.open ? r.members.map((g) => ({ name: g.name, members: [g], child: true })) : []),
+  ]);
+  $("groups").replaceChildren(...shownRows.map(groupRow));
+  showShares();
   applyGroups();
 }
 
@@ -271,7 +801,7 @@ function applyColor() {
   if (choice === "group" || !shape) {
     u.uColorMode.value = COLOR.GROUP;
   } else if (choice === "energy") {
-    const usable = energy && !isRigid() && energy.total > 0;
+    const usable = energyUsable();
     u.uColorMode.value = COLOR.ENERGY;
     u.uRange.value = usable ? energy.max : 0;
     view.setEnergy(usable ? energy.percent : null);
@@ -304,6 +834,7 @@ function applyColor() {
   }
   $("legend").replaceChildren(...legend);
   $("legend").hidden = legend.length === 0;
+  showShares();
   redraw();
 }
 
@@ -343,7 +874,7 @@ async function select(hit) {
     hit.details = details;
     showInfo();
     // Energies may have been computed since this mode was loaded, for instance from Python.
-    if (!state.energy) {
+    if (!state.energy && isSolved()) {
       const { subcase, mode } = state;
       const energy = await loadEnergy(subcase, mode, false);
       if (energy && !state.energy && subcase === state.subcase && mode === state.mode) {
@@ -352,8 +883,7 @@ async function select(hit) {
       }
     }
   } catch (e) {
-    $("error").textContent = e instanceof TypeError ? "The viewer is no longer running." : e.message;
-    $("error").hidden = false;
+    showError(e);
   }
 }
 
@@ -429,10 +959,55 @@ function showInfo() {
     head(`${m.types[m.elem_type[e]]} #${m.elem_ids[e]}`),
     list([
       ["Grids", grids], ["Property ID", prop === NONE ? "none" : String(m.properties[prop][1])],
-      ...sweep ? [] : [[`Strain energy, mode ${state.mode + 1}`, energyRow(e)]],
+      ...(isSolved() && !sweep ? [[`Strain energy, mode ${state.mode + 1}`, energyRow(e)]] : []),
+      ...(isDrawn(e) ? [] : [["Not drawn", "inside the model"]]),
     ]),
     ...cards,
   );
+}
+
+// ---- section cut -----------------------------------------------------------------------------
+
+/** Opens the controls with a cut through the middle of the longest side, or turns the cut off. */
+function toggleCut(on = !state.cut.on) {
+  state.cut.on = on;
+  $("cut").hidden = !on;
+  if (on) {
+    if (!document.querySelector('input[name="cut-axis"]:checked')) {
+      const { half } = state.mesh;
+      document.querySelector(`input[name="cut-axis"][value="${half.indexOf(Math.max(...half))}"]`).checked = true;
+    }
+    faceCut();
+  }
+  applyCut();
+  if (on) {
+    $("cut").scrollIntoView({ block: "nearest" });
+    $("cut-position").focus({ preventScroll: true });
+  }
+}
+
+/** Removes the side nearer to the viewer, so that the cut is in sight. */
+function faceCut() {
+  const axis = Number(checked("cut-axis"));
+  state.cut.sign = view.camera.position.getComponent(axis) < view.controls.target.getComponent(axis) ? -1 : 1;
+}
+
+function applyCut() {
+  if (!state.cut.on) view.setCut(null);
+  else {
+    const { half, center, size } = state.mesh;
+    // A flat model has nothing to cut across its plane.
+    for (const input of document.querySelectorAll('input[name="cut-axis"]')) input.disabled = half[input.value] < 1e-6 * size;
+    const axis = Number(checked("cut-axis")), { sign } = state.cut;
+    const percent = Number($("cut-position").value), at = half[axis] * (percent / 50 - 1);
+    $("cut-position").style.setProperty("--fill", `${percent}%`);
+    $("cut-text").textContent = `${"XYZ"[axis]} = ${short(Number((at + center[axis]).toPrecision(12)))}`;
+    // Slightly to the side that stays, as faces exactly in the plane would be drawn in part. At the
+    // end of the range nothing is to be cut.
+    const whole = percent === (sign > 0 ? 100 : 0);
+    view.setCut({ normal: [0, 1, 2].map((k) => (k === axis ? sign : 0)), offset: sign * at + (whole ? 1e-5 : -1e-5) * size });
+  }
+  relabel();
 }
 
 // ---- finding an element ---------------------------------------------------------------------
@@ -441,45 +1016,83 @@ let flight = null; // camera move in progress: a function of the time, true once
 
 /** Selects the element with the highest strain energy in this mode, and moves the camera to it. */
 function findElement() {
+  if (!energyUsable()) return;
   const { percent } = state.energy;
   let best = -1;
   for (let e = 0; e < percent.length; e++) if (percent[e] > (best < 0 ? -Infinity : percent[best])) best = e;
   if (best < 0) return;
-  const { groups, of } = state.groups[checked("grouping")];
-  if (!groups[of[best]].visible) {
-    groups[of[best]].visible = true;
-    showGroups();
-  }
-  select({ element: best });
-  flyTo(best);
-  // Solids have no drawn faces where they touch others of their group.
-  const { tri_elem: tris, line_elem: lines, marker_elem: markers } = state.mesh;
-  if (![tris, lines, markers].some((a) => a.includes(best))) tell($("find-element"), "Inside the model", true);
+  goTo({ element: best });
 }
 
-/** Moves the camera to element `e`, and around it if others are in the way. */
-function flyTo(e) {
+/** Solids have no drawn faces where they touch others of their group. */
+function isDrawn(e) {
+  const { tri_elem: tris, line_elem: lines, marker_elem: markers } = state.mesh;
+  return [tris, lines, markers].some((a) => a.includes(e)) || Boolean(view.cut?.range.has(e));
+}
+
+/** Selects `{ element }` or `{ grid }` and moves the camera to it. Shows it again if its group is hidden or it is cut away. */
+function goTo(hit) {
+  const { element, grid } = hit;
+  const { groups, of } = state.groups[checked("grouping")];
+  const { conn, conn_offset: offset, nElems } = state.mesh;
+  if (element !== undefined ? !view.elementShown(element) : !view.gridShown(grid)) {
+    if (element !== undefined) groups[of[element]].visible = true;
+    else {
+      // A grid is hidden if all its elements are.
+      for (let e = 0; e < nElems; e++) {
+        if (conn.subarray(offset[e], offset[e + 1]).includes(grid)) groups[of[e]].visible = true;
+      }
+    }
+    showGroups();
+  }
+  const grids = element === undefined ? [grid] : [...conn.subarray(offset[element], offset[element + 1])];
+  if (state.cut.on && view.isCutAway(grids)) toggleCut(false);
+  select(hit);
+  flyTo(hit);
+}
+
+/** A number, alone or after what it is an ID of: "12", "#12", "grid 12", "G12", "CQUAD4 #12", or "G12:T3" as in warnings. */
+const ID = /^\s*(?:([a-z]\w*)[\s#]+|(grid|g|element|e))?#?(\d+)(?::[TR]\d)?\s*$/i;
+
+/** Grids and elements with the ID typed, as `{ name, hit }`; null if it is not an ID. */
+function matches(typed) {
+  const found = ID.exec(typed);
+  if (!found) return null;
+  const { mesh } = state;
+  const kind = (found[1] ?? found[2] ?? "").toUpperCase(), id = Number(found[3]);
+  const out = [];
+  const grid = mesh.gridIndex.get(id);
+  if (grid !== undefined && ["", "G", "GRID"].includes(kind)) out.push({ name: `Grid #${id}`, hit: { grid } });
+  const element = mesh.elem_ids.indexOf(id);
+  const type = element < 0 ? null : mesh.types[mesh.elem_type[element]];
+  if (type && ["", "E", "ELEMENT", type].includes(kind)) out.push({ name: `${type} #${id}`, hit: { element } });
+  return out;
+}
+
+/** Moves the camera to `{ element }`, and around it if others are in the way, or to `{ grid }`. */
+function flyTo({ element: e, grid }) {
   const { conn, conn_offset: offset, size } = state.mesh;
+  const grids = grid === undefined ? conn.subarray(offset[e], offset[e + 1]) : [grid];
   // A moving element is viewed around its position at rest, from far enough to keep it in view.
   const animated = checked("shape") === "animated";
   const scale = view.scaleNow;
   const box = new THREE.Box3(), moved = new THREE.Vector3();
   let motion = 0;
   if (animated) view.setScale(0);
-  for (let i = offset[e]; i < offset[e + 1]; i++) {
-    if (conn[i] === NONE) continue;
-    box.expandByPoint(view.gridPosition(conn[i], point));
-    const d = 4 * conn[i];
+  for (const g of grids) {
+    if (g === NONE) continue;
+    box.expandByPoint(view.gridPosition(g, point));
+    const d = 4 * g;
     if (animated) motion = Math.max(motion, amplitude() * moved.fromArray(state.shape.disp, d).length());
   }
   if (box.isEmpty()) { view.setScale(scale); return; }
   const target = box.getCenter(new THREE.Vector3());
-  const radius = Math.max(box.getSize(moved).length() / 2, 0.004 * size);
+  const radius = Math.max(box.getSize(moved).length() / 2, (grid === undefined ? 0.004 : 0.015) * size);
   const half = Math.tan((view.camera.fov * Math.PI) / 360) * Math.min(1, view.camera.aspect);
   let distance = Math.max(6 * radius, 1.3 * (radius + motion)) / half;
   const from = { target: view.controls.target.clone(), offset: view.camera.position.clone().sub(view.controls.target) };
   const start = from.offset.length(), first = from.offset.normalize();
-  const clear = view.clearDirection(e, target, distance);
+  const clear = grid === undefined ? view.clearDirection(e, target, distance) : first;
   if (!clear) distance *= 3; // seen through others: show what it is inside of
   view.setScale(scale);
   const turn = new THREE.Quaternion().setFromUnitVectors(first, clear ?? first);
@@ -506,11 +1119,18 @@ const labels = { ctx: $("labels").getContext("2d"), grids: [], elements: [], fac
 const point = new THREE.Vector3();
 const part = new THREE.Vector3();
 
+/** In place of the number of a face: the one where the section plane cuts a solid. */
+const CAP_FACE = 255;
+
 /**
  * Label position of element `e`: the center of its drawn face `face`, or, if it has no faces, the
  * mean of its grid positions. False if it has neither.
  */
 function elementPosition(e, out, face = labels.face[e]) {
+  if (face === CAP_FACE) {
+    if (view.capCenter(e, out)) return true;
+    face = 0; // the plane has moved since
+  }
   const { conn, conn_offset: offset, faces, faceOffset } = state.mesh;
   const [ids, from, to] = faceOffset[e + 1] > faceOffset[e]
     ? [faces, 3 * (faceOffset[e] + face), 3 * (faceOffset[e] + face + 1)] : [conn, offset[e], offset[e + 1]];
@@ -533,7 +1153,11 @@ function inWindow(p) {
 function locateElement(e, visible) {
   const { faceOffset } = state.mesh;
   const n = Math.max(1, faceOffset[e + 1] - faceOffset[e]);
-  const first = labels.face[e];
+  if (view.cut?.range.has(e) && elementPosition(e, point, CAP_FACE) && inWindow(point) && visible(e, point)) {
+    labels.face[e] = CAP_FACE;
+    return true;
+  }
+  const first = labels.face[e] === CAP_FACE ? 0 : labels.face[e];
   for (let k = 0; k < n; k++) {
     const face = (first + k) % n;
     if (elementPosition(e, point, face) && inWindow(point) && visible(e, point)) {
@@ -601,6 +1225,7 @@ function drawLabels(now, animated) {
   };
   if (show.elements) draw(labels.elements, m.elem_ids, elementPosition, true);
   if (show.grids) draw(labels.grids, m.grid_ids, (i, out) => view.gridPosition(i, out), false);
+  drawCg(ctx);
 }
 
 // ---- axis gizmo ----------------------------------------------------------------------------
@@ -688,7 +1313,7 @@ function resize() {
 const GIF_FRAMES = 40; // per cycle; a multiple of 4
 const GIF_SIZE = 1200; // pixels, of the longer side at most
 
-const fileName = (extension) => `subcase-${current().id}-mode-${state.mode + 1}.${extension}`;
+const fileName = (extension) => !isSolved() ? `model.${extension}` : `subcase-${current().id}-mode-${state.mode + 1}.${extension}`;
 
 /** Shows `text` on a button, and its own text again after a while if `done`. */
 function tell(button, text, done = false) {
@@ -778,21 +1403,14 @@ $("subcase").onchange = (e) => { state.subcase = Number(e.target.value); showMod
 $("mode").onchange = (e) => setMode(Number(e.target.value));
 $("previous-mode").onclick = () => setMode(state.mode - 1);
 $("next-mode").onclick = () => setMode(state.mode + 1);
-{
-  // On a Mac, Ctrl with an arrow switches desktops.
-  const mac = /^(Mac|iP)/.test(navigator.platform);
-  const keys = { ArrowLeft: $("previous-mode"), ArrowRight: $("next-mode") };
-  $("previous-mode").title += mac ? " (⌘←)" : " (Ctrl+←)";
-  $("next-mode").title += mac ? " (⌘→)" : " (Ctrl+→)";
-  // Before anything else sees the key: sliders use the arrows, and browsers go back or forward.
-  window.addEventListener("keydown", (e) => {
-    const [wanted, other] = mac ? [e.metaKey, e.ctrlKey] : [e.ctrlKey, e.metaKey];
-    if (!keys[e.key] || !wanted || other || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    e.stopPropagation();
-    keys[e.key].click(); // does nothing at the first or last mode, where the button is disabled
-  }, true);
-}
+$("cut-position").oninput = applyCut;
+$("close-cut").onclick = () => { toggleCut(false); $("open-palette").focus(); };
+$("flip-cut").onclick = () => { state.cut.sign *= -1; applyCut(); };
+for (const input of document.querySelectorAll('input[name="cut-axis"]')) input.onchange = () => { faceCut(); applyCut(); };
+$("cancel-solve").onclick = cancelSolve;
+$("solve-again").onclick = () => solve();
+$("show-checks").onclick = () => togglePanel("checks");
+for (const id of ["overview", "checks"]) $(`close-${id}`).onclick = () => { openPanel(null); $("open-palette").focus(); };
 $("color").onchange = () => {
   if ($("color").value === "energy" && !state.energy && state.shape) refresh();
   else applyColor();
@@ -809,7 +1427,7 @@ $("grid-labels").onchange = $("element-labels").onchange = relabel;
 $("toggle-all").onclick = () => { if (state.mesh) toggleAll(); };
 $("copy-image").onclick = () => { if (state.mesh) copyImage(); };
 $("save-gif").onclick = () => { if (state.shape) saveGif(); };
-for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups]]) {
+for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups], ["mass", () => { showOverview(); markMode(); }]]) {
   for (const input of document.querySelectorAll(`input[name="${name}"]`)) input.onchange = handler;
 }
 view.controls.addEventListener("change", relabel);
@@ -823,6 +1441,90 @@ view.canvas.addEventListener("pointerup", (e) => {
   select(view.pick(e.offsetX, e.offsetY));
 });
 
+// ---- commands ------------------------------------------------------------------------------
+
+const hasMesh = () => state.mesh !== null, hasShape = () => state.shape !== null;
+const lookFrom = (direction) => { flight = null; view.view(direction); relabel(); };
+
+/** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
+/** Whether the model can be solved again with other values. */
+const canEdit = () => hasMesh() && Boolean(state.info?.model.deck);
+
+const COMMANDS = [
+  {
+    title: () => (isSolving() ? "Cancel solving" : "Solve for modes (SOL 103)"), words: "run analysis sol 103 normal modes eigenvalues frequencies solver",
+    available: () => hasMesh() && (isSolving() || canSolve()), run: () => (isSolving() ? cancelSolve() : solve()),
+  },
+  {
+    title: "Solution settings", words: "parameters param eigrl modes frequency wtmass coupmass autospc k6rot grdpnt title",
+    available: () => hasMesh() && Boolean(state.info?.model.deck), options: settingOptions,
+  },
+  {
+    title: "Edit property", words: "change values material thickness area stiffness pid mid", prompt: "ID of a property",
+    available: () => canEdit() && state.mesh.properties.length > 0, options: propertyOptions,
+  },
+  {
+    title: "Edit material", words: "change values e g nu rho modulus density mid mat1 mat8", prompt: "ID of a material",
+    available: () => canEdit() && state.info.model.materials.length > 0, options: materialOptions,
+  },
+  {
+    title: "Edit element", words: "change values offset orientation theta mass conm2 conrod celas2 rbe eid", prompt: "ID of an element",
+    available: () => canEdit(), search: elementOptions,
+  },
+  ...["Solution settings", "Edit property", "Edit material", "Edit element"].map((title) => ({
+    title, words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info?.model.error),
+    run: () => showError(new Error(`This cannot be solved: ${state.info.model.error}`)),
+  })),
+  { title: "Reload file", words: "read again open bdf refresh", available: () => hasMesh() && !isSolving() && Boolean(state.info?.model.can_reload), run: reloadFile },
+  { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved(), run: () => togglePanel("overview") },
+  { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: hasMesh, run: () => togglePanel("checks") },
+  { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && !isRigid(), run: findHighestEnergy },
+  { title: "Next mode", keys: "Mod+ArrowRight", available: () => state.info !== null && state.mode < current().frequencies.length - 1, run: () => setMode(state.mode + 1) },
+  { title: "Previous mode", keys: "Mod+ArrowLeft", available: () => state.info !== null && state.mode > 0, run: () => setMode(state.mode - 1) },
+  { title: () => (state.cut.on ? "Turn off section cut" : "Section cut"), words: "plane slice clip inside", available: hasMesh, run: () => toggleCut() },
+  { title: "Copy image", words: "screenshot picture clipboard png", available: hasMesh, run: copyImage },
+  { title: "Save GIF", words: "animation export download", available: () => hasShape() && !$("save-gif").disabled, run: saveGif },
+  { title: "Fit the model in the window", words: "view zoom reset", available: hasMesh, run: () => { flight = null; view.fit(); relabel(); } },
+  {
+    title: "Change view angle", words: "camera orientation isometric standard views +x -x +y -y +z -z", available: hasMesh,
+    options: [
+      { title: "Isometric", run: () => lookFrom([1, -1, 1]) },
+      ...AXES.flatMap(([name, axis]) => [1, -1].map((sign) => (
+        { title: `From ${sign > 0 ? "+" : "−"}${name}`, words: `${sign > 0 ? "+" : "-"}${name}`, run: () => lookFrom(axis.map((v) => v * sign)) }))),
+    ],
+  },
+];
+
+/** Colors by strain energy first, which computes it if needed. */
+async function findHighestEnergy() {
+  const { subcase, mode } = state;
+  $("color").value = "energy";
+  if (state.energy) applyColor();
+  else await refresh();
+  if (subcase === state.subcase && mode === state.mode) findElement();
+}
+
+/** Grids, elements and modes with the number typed, as commands. */
+function searchNumber(typed) {
+  if (!state.mesh) return [];
+  const found = (matches(typed) ?? []).map(({ name, hit }) => ({ title: name, detail: "Select and zoom in", run: () => goTo(hit) }));
+  const mode = Number(/^\s*(?:mode\s*)?#?(\d+)\s*$/i.exec(typed)?.[1]) - 1;
+  const { frequencies, rigid } = current();
+  if (mode in frequencies) found.push({ title: `Mode ${mode + 1}`, detail: rigid[mode] ? "Rigid body" : `${short(frequencies[mode])} Hz`, run: () => setMode(mode) });
+  return found;
+}
+
+{
+  const keys = "Mod+K";
+  $("open-palette").onclick = createPalette($("palette"), COMMANDS, searchNumber, keys);
+  $("open-palette").querySelector("kbd").textContent = describeKeys(keys);
+  // The buttons that do the same as a command with a shortcut mention it.
+  for (const [id, title] of [["previous-mode", "Previous mode"], ["next-mode", "Next mode"], ["copy-image", "Copy image"], ["save-gif", "Save GIF"]]) {
+    const command = COMMANDS.find((c) => c.title === title);
+    if (command.keys) $(id).title += ` (${describeKeys(command.keys)})`;
+  }
+}
+
 new ResizeObserver(resize).observe($("view"));
 resize();
 $("amplitude").oninput();
@@ -831,15 +1533,15 @@ requestAnimationFrame(frame);
 
 await load("Loading…", async () => {
   state.info = await getJson("/api/info");
-  $("subcase").replaceChildren(...state.info.subcases.map((s, i) =>
-    el("option", { value: i, textContent: s.label ? `${s.id}: ${s.label}` : s.id })));
-  $("subcase-row").hidden = state.info.sweep || state.info.subcases.length < 2;
   if (state.info.sweep) {
     $("color").querySelector('[value="energy"]').remove(); // a sweep does not save energies
     const { SweepPanel } = await import("./sweep.js");
-    sweep = new SweepPanel($("sweep"), state.info, goTo);
-    $("subcase").value = state.subcase = sweep.nominal;
+    sweep = new SweepPanel($("sweep"), state.info, goToPoint);
+    state.subcase = sweep.nominal;
   }
-  showModes();
+  showSubcases();
 });
-if (state.info) refresh();
+if (state.info) {
+  refresh();
+  solve(false); // the page may have been reloaded meanwhile
+}

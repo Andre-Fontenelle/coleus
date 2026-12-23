@@ -5,6 +5,7 @@
 
 import * as THREE from "three";
 import { OrbitControls } from "three/addons/OrbitControls.js";
+import { cutSolids } from "./cut.js";
 import { NONE } from "./data.js";
 
 const TEX_W = 1024;
@@ -42,6 +43,8 @@ const VERTEX = COMMON + /* glsl */ `
   uniform bool uOpaqueOnly; // leave transparent elements out of the ID buffer
   uniform float uPixelRatio;
   uniform uint uSelected;
+  uniform vec4 uCut; // normal and offset of the section plane, through the undeformed shape
+  out float vCut;    // distance to it; what is beyond is not drawn
   flat out vec4 vElem;   // group color, opacity
   flat out float vEnergy;
   flat out uint vId;
@@ -55,6 +58,7 @@ const VERTEX = COMMON + /* glsl */ `
   // "lift" moves the point toward the eye by that fraction of its distance: it stays in place on
   // screen, but in front of the geometry it is attached to.
   vec4 project(uint g, float lift) { return projectionMatrix * vec4(viewPosition(g) * (1.0 - lift), 1.0); }
+  float cut(uint g) { return dot(uCut.xyz, texelFetch(uPos, texel(g), 0).xyz) - uCut.w; }
   float value(uint g) { return texelFetch(uDisp, texel(g), 0)[uComponent]; }
   // Loads the element's look; false if this pass does not draw it.
   bool element(uint e) {
@@ -81,6 +85,7 @@ const FRAGMENT = COMMON + /* glsl */ `
   flat in float vEnergy;
   flat in uint vId;
   in float vValue;
+  in float vCut;
   out vec4 outColor;
 
   vec4 packId(int kind) {
@@ -119,6 +124,7 @@ const FACE = {
       vBary = vec3(corner == 0, corner == 1, corner == 2);
       for (int k = 0; k < 3; k++) if ((aEdges >> k & 1u) == 0u) vBary[(k + 2) % 3] = 1.0;
       vValue = value(aGrid);
+      vCut = cut(aGrid);
       vView = viewPosition(aGrid);
       gl_Position = draw ? projectionMatrix * vec4(vView, 1.0) : CLIPPED;
     }`,
@@ -127,6 +133,7 @@ const FACE = {
     uniform vec3 uSelectedCenter; // of the selected element, relative to the eye
     in vec3 vView, vBary;
     void main() {
+      if (vCut > 0.0) discard;
       if (uPass == ${PASS.PICK}) { outColor = packId(${KIND.ELEMENT}); return; }
       vec3 n = normalize(cross(dFdx(vView), dFdy(vView)));
       if (uPass == ${PASS.SELECTED}) {
@@ -147,6 +154,24 @@ const FACE = {
     }`,
 };
 
+// Where the section plane cuts a solid: see cut.js.
+const CAP = {
+  vertexShader: VERTEX + /* glsl */ `
+    in uint aA, aB, aElem, aEdges;
+    in float aT;
+    out vec3 vView, vBary;
+    void main() {
+      int corner = gl_VertexID % 3;
+      vBary = vec3(corner == 0, corner == 1, corner == 2);
+      for (int k = 0; k < 3; k++) if ((aEdges >> k & 1u) == 0u) vBary[(k + 2) % 3] = 1.0;
+      vValue = mix(value(aA), value(aB), aT);
+      vCut = 0.0;
+      vView = mix(viewPosition(aA), viewPosition(aB), aT);
+      gl_Position = element(aElem) ? projectionMatrix * vec4(vView, 1.0) : CLIPPED;
+    }`,
+  fragmentShader: FACE.fragmentShader,
+};
+
 const LINE = {
   vertexShader: VERTEX + /* glsl */ `
     in uint aA, aB, aElem;
@@ -154,11 +179,11 @@ const LINE = {
     void main() {
       if (!element(aElem)) { gl_Position = CLIPPED; return; }
       vec4 a = project(aA, 0.0), b = project(aB, 0.0);
-      float va = value(aA), vb = value(aB);
+      float va = value(aA), vb = value(aB), ca = cut(aA), cb = cut(aB);
       // Cut at the near plane, behind which the division by w is meaningless.
       float da = a.z + a.w, db = b.z + b.w;
-      if (da < 0.0 && db > 0.0) { float t = da / (da - db); a = mix(a, b, t); va = mix(va, vb, t); }
-      else if (db < 0.0 && da > 0.0) { float t = db / (db - da); b = mix(b, a, t); vb = mix(vb, va, t); }
+      if (da < 0.0 && db > 0.0) { float t = da / (da - db); a = mix(a, b, t); va = mix(va, vb, t); ca = mix(ca, cb, t); }
+      else if (db < 0.0 && da > 0.0) { float t = db / (db - da); b = mix(b, a, t); vb = mix(vb, va, t); cb = mix(cb, ca, t); }
       vec2 d = (b.xy / b.w - a.xy / a.w) * uViewport;
       float len = length(d);
       d = len > 1e-6 ? d / len : vec2(1.0, 0.0);
@@ -167,10 +192,12 @@ const LINE = {
       float side = corner % 2 == 0 ? -1.0 : 1.0;
       p.xy += vec2(-d.y, d.x) * side * aWidth * uPixelRatio / uViewport * p.w;
       vValue = corner < 2 ? va : vb;
+      vCut = corner < 2 ? ca : cb;
       gl_Position = p;
     }`,
   fragmentShader: FRAGMENT + /* glsl */ `
     void main() {
+      if (vCut > 0.0) discard;
       outColor = uPass == ${PASS.PICK} ? packId(${KIND.ELEMENT}) : vec4(surfaceColor(), vElem.a);
     }`,
 };
@@ -184,7 +211,8 @@ const MARKER = {
     void main() {
       vKind = aKind;
       vValue = value(aGrid);
-      gl_Position = element(aElem) ? project(aGrid, 0.005 - 0.001 * float(aKind)) : CLIPPED;
+      vCut = cut(aGrid);
+      gl_Position = element(aElem) && vCut <= 0.0 ? project(aGrid, 0.005 - 0.001 * float(aKind)) : CLIPPED;
       gl_PointSize = (aKind == 0u ? 10.0 : aKind == 1u ? 17.0 : 22.0) * uPixelRatio;
     }`,
   fragmentShader: FRAGMENT + /* glsl */ `
@@ -208,17 +236,21 @@ const GRID = {
     void main() {
       vId = aGrid;
       vValue = 0.0; vEnergy = 0.0;
+      vCut = cut(aGrid);
       bool selected = aGrid == uSelectedGrid;
-      vElem = vec4(selected ? vec3(1.0, 0.85, 0.1) : vec3(0.93), 1.0);
-      bool draw = texelFetch(uGrid, texel(aGrid), 0).r > 0.0 && (uPass == ${PASS.PICK} || uShowGrids || selected);
+      float look = texelFetch(uGrid, texel(aGrid), 0).r;
+      bool marked = look > 0.9;
+      bool behind = uPass == ${PASS.SELECTED};
+      vElem = vec4(selected ? vec3(1.0, 0.85, 0.1) : marked ? vec3(1.0, 0.5, 0.2) : vec3(0.93), behind ? 0.5 : 1.0);
+      bool draw = look > 0.0 && vCut <= 0.0 && (uPass == ${PASS.PICK} || selected || marked || (uShowGrids && !behind));
       gl_Position = draw ? project(aGrid, 0.001) : CLIPPED;
-      gl_PointSize = (uPass == ${PASS.PICK} ? 5.0 : selected ? 12.0 : 5.0) * uPixelRatio;
+      gl_PointSize = (uPass == ${PASS.PICK} ? 5.0 : selected ? 12.0 : marked ? 10.0 : 5.0) * uPixelRatio;
     }`,
   fragmentShader: FRAGMENT + /* glsl */ `
     void main() {
       float d = length(2.0 * gl_PointCoord - 1.0);
       if (d > 1.0) discard;
-      outColor = uPass == ${PASS.PICK} ? packId(${KIND.GRID}) : vec4(d > 0.7 ? vec3(0.05, 0.07, 0.1) : vElem.rgb, 1.0);
+      outColor = uPass == ${PASS.PICK} ? packId(${KIND.GRID}) : vec4(d > 0.7 ? vec3(0.05, 0.07, 0.1) : vElem.rgb, vElem.a);
     }`,
 };
 
@@ -277,7 +309,7 @@ export class SceneView {
       uColorMode: { value: COLOR.GROUP }, uFlat: { value: false }, uRange: { value: 0 }, uPhase: { value: 1 },
       uSequential: { value: rampTexture(RAMPS.sequential) }, uDiverging: { value: rampTexture(RAMPS.diverging) },
       uPositive: { value: c(FLAT.positive) }, uNegative: { value: c(FLAT.negative) }, uNeutral: { value: c(FLAT.neutral) },
-      uSelected: { value: NONE }, uSelectedCenter: { value: new THREE.Vector3() }, uSelectedGrid: { value: NONE }, uShowGrids: { value: false }, uOpaqueOnly: { value: false }, uEdges: { value: true },
+      uCut: { value: new THREE.Vector4(0, 0, 0, 1) }, uSelected: { value: NONE }, uSelectedCenter: { value: new THREE.Vector3() }, uSelectedGrid: { value: NONE }, uShowGrids: { value: false }, uOpaqueOnly: { value: false }, uEdges: { value: true },
     };
     this.resize();
   }
@@ -288,16 +320,21 @@ export class SceneView {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(w, h);
     this.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
+    // The field of view is vertical: in a view narrower than high, step back to keep the width in view.
+    const back = Math.min(1, this.camera.aspect) / Math.min(1, w / h);
+    if (this.mesh) this.camera.position.sub(this.controls.target).multiplyScalar(back).add(this.controls.target);
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
   }
 
   setMesh(mesh) {
     for (const o of [...this.geometries, ...this.materials]) o.dispose();
+    this.capGeometry?.dispose();
     for (const k of ["uPos", "uDisp", "uElem", "uEnergy", "uGrid"]) this.uniforms[k].value?.dispose();
     this.geometries = [];
     this.materials = [];
     this.mesh = mesh;
+    this.marks = new Set();
     const u = this.uniforms;
     const f32 = (n, channels) => texture(n, channels === 4 ? THREE.RGBAFormat : THREE.RedFormat, THREE.FloatType, Float32Array, channels);
     u.uPos.value = f32(mesh.nGrids, 4);
@@ -337,6 +374,7 @@ export class SceneView {
     ];
     const grids = geometry({ aGrid: Uint32Array.from({ length: mesh.nGrids }, (_, i) => i) }, mesh.nGrids);
 
+    this.capGeometry = new THREE.BufferGeometry();
     const object = (shader, Type, geom, pass) => {
       const blend = pass === PASS.TRANSPARENT || pass === PASS.SELECTED;
       const material = new THREE.ShaderMaterial({
@@ -349,7 +387,7 @@ export class SceneView {
         depthFunc: pass === PASS.SELECTED ? THREE.GreaterDepth : THREE.LessEqualDepth,
         blending: blend ? THREE.NormalBlending : THREE.NoBlending,
         // Lines and markers lie in the faces they are attached to.
-        polygonOffset: shader === FACE,
+        polygonOffset: shader === FACE || shader === CAP,
         polygonOffsetFactor: 1.5,
         polygonOffsetUnits: 4,
       });
@@ -368,10 +406,50 @@ export class SceneView {
     this.opaque.add(object(GRID, THREE.Points, grids, PASS.OPAQUE));
     this.transparent = scene(PASS.TRANSPARENT);
     this.selected = scene(PASS.SELECTED);
+    this.selected.add(object(GRID, THREE.Points, grids, PASS.SELECTED));
     this.pickElements = scene(PASS.PICK);
+    this.caps = [[this.opaque, PASS.OPAQUE], [this.transparent, PASS.TRANSPARENT], [this.pickElements, PASS.PICK]].map(([s, pass]) => {
+      const o = object(CAP, THREE.Mesh, this.capGeometry, pass);
+      s.add(o);
+      return o;
+    });
+    this.setCut(null);
     this.pickGrids = new THREE.Scene();
     this.pickGrids.add(object(GRID, THREE.Points, grids, PASS.PICK));
     this.view([1, -1.4, 0.9], true);
+  }
+
+  /** Hides what is beyond the plane `normal · position = offset` in the undeformed shape; null shows everything. */
+  setCut(plane) {
+    const { normal, offset } = plane ?? { normal: [0, 0, 0], offset: 1 };
+    this.uniforms.uCut.value.set(...normal, offset);
+    this.cut = plane && cutSolids(this.mesh, normal, offset);
+    this.capGeometry.dispose();
+    const { a = [], b, t, elem, edges } = this.cut ?? {};
+    if (a.length) {
+      this.capGeometry = geometry({ aA: a, aB: b, aT: t, aElem: repeat(elem, 3), aEdges: repeat(edges, 3) }, a.length);
+    }
+    for (const o of this.caps) {
+      o.visible = a.length > 0;
+      o.geometry = this.capGeometry;
+    }
+  }
+
+  /** Whether all these grids are beyond the section plane. */
+  isCutAway(grids) {
+    const { x, y, z, w } = this.uniforms.uCut.value, p = this.mesh.positions;
+    return grids.every((g) => g === NONE || x * p[3 * g] + y * p[3 * g + 1] + z * p[3 * g + 2] > w);
+  }
+
+  /** Center of the face where the plane cuts solid `e`, written to `out`; false if it does not. */
+  capCenter(e, out) {
+    const range = this.cut?.range.get(e);
+    if (!range) return false;
+    const { a, b, t } = this.cut, p = new THREE.Vector3(), q = new THREE.Vector3();
+    out.set(0, 0, 0);
+    for (let i = range[0]; i < range[1]; i++) out.add(this.gridPosition(a[i], p).lerp(this.gridPosition(b[i], q), t[i]));
+    out.divideScalar(range[1] - range[0]);
+    return true;
   }
 
   setMode(mode) {
@@ -404,8 +482,16 @@ export class SceneView {
         if (mesh.conn[i] !== NONE) state[mesh.conn[i]] |= c[3] > 0 ? SHOWN : HIDDEN;
       }
     }
-    for (let g = 0; g < mesh.nGrids; g++) u.uGrid.value.image.data[g] = state[g] === HIDDEN ? 0 : 255;
+    for (let g = 0; g < mesh.nGrids; g++) u.uGrid.value.image.data[g] = state[g] === HIDDEN ? 0 : this.marks.has(g) ? 255 : 128;
     u.uElem.value.needsUpdate = u.uGrid.value.needsUpdate = true;
+  }
+
+  /** Highlights these grids, as far as they are shown. */
+  setMarks(grids) {
+    this.marks = new Set(grids);
+    const { image } = this.uniforms.uGrid.value;
+    for (let g = 0; g < this.mesh.nGrids; g++) if (image.data[g]) image.data[g] = this.marks.has(g) ? 255 : 128;
+    this.uniforms.uGrid.value.needsUpdate = true;
   }
 
   get hasTransparent() { return this.lowestAlpha < 255; }
@@ -500,15 +586,18 @@ export class SceneView {
     this.renderer.clear();
     this.renderer.render(this.opaque, this.camera);
     if (this.hasTransparent) this.renderer.render(this.transparent, this.camera);
-    // The parts of it that are behind others, half see-through, so that it is never lost.
+    // What is selected or marked but behind others, half see-through, so that it is never lost.
     const e = this.uniforms.uSelected.value;
-    if (e === NONE) return;
+    if (e !== NONE) this.locateSelected(e);
+    if (e !== NONE || this.uniforms.uSelectedGrid.value !== NONE || this.marks.size) this.renderer.render(this.selected, this.camera);
+  }
+
+  locateSelected(e) {
     const { conn, conn_offset: offset } = this.mesh;
     const center = this.uniforms.uSelectedCenter.value.set(0, 0, 0), p = new THREE.Vector3();
     const grids = conn.subarray(offset[e], offset[e + 1]).filter((g) => g !== NONE);
     for (const g of grids) center.add(this.gridPosition(g, p));
     center.divideScalar(Math.max(1, grids.length)).applyMatrix4(this.camera.matrixWorldInverse);
-    this.renderer.render(this.selected, this.camera);
   }
 
   /** What is drawn at CSS pixel `(x, y)`: `{grid}` if there is one, else `{element}` or null. */

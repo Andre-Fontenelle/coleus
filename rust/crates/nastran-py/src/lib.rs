@@ -4,18 +4,19 @@
 //! Free-threaded builds (`3.13t` / `3.14t`) are explicitly unsupported until `abi3t`
 //! or dedicated free-threaded wheel builds land.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use nastran_core::{
-    CBar, CancellationToken, Conm2, CoordCard, CoordKind, EigrlCard, Mat1, Model, ModelParams,
+    CBar, CancellationToken, Conm2, CoordCard, CoordKind, DeckRequest, EigrlCard, Mat1, Model, ModelParams,
     MpcEquation, MpcTerm, NastranError, NormMethod, PBar, ProgressEvent, ProgressSink,
     SolveConfig, SolveMode,
 };
 use nastran_sol103::output::{flatbin, npy, op2};
-use nastran_sol103::viewer::{Card, SECTION_NAMES, TYPE_NAMES, Value};
+use nastran_sol103::edit::{CardEdit, card_values, edited, materials_of, users_of};
+use nastran_sol103::viewer::{Card, RetainedModel, SECTION_NAMES, TYPE_NAMES, Value, ViewerData, ViewerHandle, ViewerSource};
 use nastran_sol103::{Sol103Result, SubcaseResult, viz};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::create_exception;
@@ -216,6 +217,13 @@ impl PySol103Result {
         &self.inner.solver_used
     }
 
+    /// `PARAM,WTMASS` of this subcase.
+    #[getter]
+    fn wtmass(&self) -> PyResult<f64> {
+        let handle = self.inner.viewer.as_ref();
+        handle.map(|h| h.params().wtmass).ok_or_else(|| PyRuntimeError::new_err("the result does not keep its model"))
+    }
+
     #[getter]
     fn total_mass_input_units(&self) -> f64 {
         self.inner.total_mass_input_units
@@ -365,13 +373,7 @@ impl PySol103Result {
     /// names of the `viewer_mesh_bytes` sections, and `model_key`, equal for results that share
     /// one model. Built on first use.
     fn viewer_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let data = py.detach(|| self.inner.viewer_data()).map_err(map_nastran_err)?;
-        let d = PyDict::new(py);
-        d.set_item("types", TYPE_NAMES)?;
-        d.set_item("sections", SECTION_NAMES)?;
-        d.set_item("properties", data.props.iter().map(|p| (p.card, p.pid)).collect::<Vec<_>>())?;
-        d.set_item("model_key", Arc::as_ptr(&data) as usize)?;
-        Ok(d)
+        viewer_info_to_py(py, py.detach(|| self.inner.viewer_data()).map_err(map_nastran_err)?)
     }
 
     /// Packed element table, grids and display topology (`ViewerData::pack` layout).
@@ -382,22 +384,8 @@ impl PySol103Result {
 
     /// Element, property and material values of element `eid`.
     fn element_info<'py>(&self, py: Python<'py>, eid: u32) -> PyResult<Bound<'py, PyDict>> {
-        let e = py
-            .detach(|| {
-                let Some(index) = self.inner.viewer_data()?.elem_index(eid) else { return Ok(None) };
-                self.inner.viewer.as_ref().map(|h| h.element_details(index)).transpose()
-            })
-            .map_err(map_nastran_err)?
-            .ok_or_else(|| PyKeyError::new_err(format!("no element with ID {eid}")))?;
-        let d = PyDict::new(py);
-        d.set_item("id", e.eid)?;
-        d.set_item("type", e.type_name)?;
-        d.set_item("pid", e.pid)?;
-        d.set_item("grids", e.grids)?;
-        d.set_item("values", rows_to_py(py, &e.element)?)?;
-        d.set_item("property", e.property.as_ref().map(|c| card_to_py(py, c)).transpose()?)?;
-        d.set_item("materials", e.materials.iter().map(|c| card_to_py(py, c)).collect::<PyResult<Vec<_>>>()?)?;
-        Ok(d)
+        let handle = self.inner.viewer.as_ref();
+        element_info_to_py(py, handle.ok_or_else(|| PyRuntimeError::new_err("the result does not keep its model"))?, eid)
     }
 
     /// IDs of all elements (ascending, rigid elements included): the rows of
@@ -473,6 +461,370 @@ impl PySol103Result {
         })
         .map_err(|e| PyIOError::new_err(e.to_string()))
     }
+}
+
+fn viewer_info_to_py(py: Python<'_>, data: Arc<ViewerData>) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("types", TYPE_NAMES)?;
+    d.set_item("sections", SECTION_NAMES)?;
+    d.set_item("properties", data.props.iter().map(|p| (p.card, p.pid)).collect::<Vec<_>>())?;
+    d.set_item("model_key", Arc::as_ptr(&data) as usize)?;
+    Ok(d)
+}
+
+fn element_info_to_py<'py>(py: Python<'py>, handle: &ViewerHandle, eid: u32) -> PyResult<Bound<'py, PyDict>> {
+    let e = py
+        .detach(|| handle.data()?.elem_index(eid).map(|index| handle.element_details(index)).transpose())
+        .map_err(map_nastran_err)?
+        .ok_or_else(|| PyKeyError::new_err(format!("no element with ID {eid}")))?;
+    let d = PyDict::new(py);
+    d.set_item("id", e.eid)?;
+    d.set_item("type", e.type_name)?;
+    d.set_item("pid", e.pid)?;
+    d.set_item("grids", e.grids)?;
+    d.set_item("values", rows_to_py(py, &e.element)?)?;
+    d.set_item("property", e.property.as_ref().map(|c| card_to_py(py, c)).transpose()?)?;
+    d.set_item("materials", e.materials.iter().map(|c| card_to_py(py, c)).collect::<PyResult<Vec<_>>>()?)?;
+    Ok(d)
+}
+
+/// Model that can be solved, from a `.bdf` file or from results, for `nastran_viewer.show`.
+#[pyclass(name = "RustModel", module = "_nastran_rs", frozen)]
+pub struct PyModel {
+    title: String,
+    warnings: Vec<String>,
+    skipped: Vec<(String, usize)>,
+    handle: ViewerHandle,
+    /// What to solve, or why that is not possible.
+    deck: Result<DeckRequest, String>,
+    /// The deck has no `EIGRL`, and the number of modes is `DEFAULT_MODES`.
+    default_modes: bool,
+    path: Option<std::path::PathBuf>,
+}
+
+/// Modes to solve for if the deck has no `EIGRL`; all of them could take very long.
+const DEFAULT_MODES: usize = 10;
+
+impl PyModel {
+    fn new(read: nastran_bdf::ModelOnly, path: Option<std::path::PathBuf>) -> Result<Self, NastranError> {
+        if read.model.grids.is_empty() {
+            return Err(NastranError::fatal_2101("IFP", "The file has no GRID cards."));
+        }
+        let source = ViewerSource::new(RetainedModel::Model(read.model), &SolveConfig::default());
+        let handle = ViewerHandle::new(source, read.params);
+        handle.data()?; // so that a model that cannot be shown is rejected here
+        let mut deck = read.deck.map_err(|e| e.to_string());
+        let mut default_modes = false;
+        for e in deck.iter_mut().flat_map(|d| &mut d.subcases).map(|sc| &mut sc.eigrl) {
+            // Only the default card, used for a deck without any, has no limit at all.
+            if e.v1.is_none() && e.v2.is_none() && e.nd.is_none() {
+                e.nd = Some(DEFAULT_MODES);
+                default_modes = true;
+            }
+        }
+        Ok(Self { title: read.title, warnings: read.warnings, skipped: read.skipped, handle, deck, default_modes, path })
+    }
+
+    fn deck(&self) -> PyResult<&DeckRequest> {
+        self.deck.as_ref().map_err(|e| PyValueError::new_err(e.clone()))
+    }
+
+    /// The deck with `settings` in all of its subcases.
+    fn deck_with(&self, settings: &Settings) -> PyResult<DeckRequest> {
+        let mut deck = self.deck()?.clone();
+        if let Some(t) = &settings.title {
+            deck.title = t.clone();
+        }
+        if !settings.cards.is_empty() {
+            deck.base_model = Arc::new(edited(&deck.base_model, &settings.cards).map_err(PyValueError::new_err)?);
+        }
+        for sc in &mut deck.subcases {
+            settings.apply_params(&mut sc.params);
+            let e = &mut sc.eigrl;
+            e.nd = settings.modes.unwrap_or(e.nd);
+            e.v1 = settings.v1.unwrap_or(e.v1);
+            e.v2 = settings.v2.unwrap_or(e.v2);
+            if settings.changes_eigrl() {
+                if e.nd.is_none() && e.v2.is_none() {
+                    return Err(PyValueError::new_err("Give a number of modes or a highest frequency; all modes could take very long."));
+                }
+                if let (Some(a), Some(b)) = (e.v1, e.v2)
+                    && a >= b
+                {
+                    return Err(PyValueError::new_err(format!("The lowest frequency ({a}) must be below the highest ({b}).")));
+                }
+            }
+        }
+        if self.default_modes && !settings.changes_eigrl() {
+            deck.parse_warnings.push(format!("No EIGRL card: solved for the {DEFAULT_MODES} lowest modes."));
+        }
+        Ok(deck)
+    }
+
+    /// The viewer data with `settings`.
+    fn handle_with(&self, settings: Option<&Bound<'_, PyDict>>) -> PyResult<ViewerHandle> {
+        let settings = self.settings_from(settings)?;
+        let mut params = *self.handle.params();
+        settings.apply_params(&mut params);
+        let mut source = self.handle.source().clone();
+        if !settings.cards.is_empty() {
+            source = source.with_values(&settings.cards).map_err(PyValueError::new_err)?;
+        }
+        Ok(ViewerHandle::new(source, params))
+    }
+
+    fn settings_from(&self, given: Option<&Bound<'_, PyDict>>) -> PyResult<Settings> {
+        let mut s = Settings::default();
+        let Some(given) = given else { return Ok(s) };
+        for (key, v) in given {
+            let key: String = key.extract()?;
+            let bad = |what: &str| PyValueError::new_err(format!("{key} must be {what}."));
+            let real = |ok: fn(f64) -> bool, what: &str| {
+                v.extract::<f64>().ok().filter(|x| x.is_finite() && ok(*x)).ok_or_else(|| bad(what))
+            };
+            let none = v.is_none();
+            match key.as_str() {
+                "title" => s.title = Some(v.extract().map_err(|_| bad("text"))?),
+                "modes" if none => s.modes = Some(None),
+                "modes" => {
+                    let n = v.extract::<usize>().ok().filter(|n| *n > 0);
+                    s.modes = Some(Some(n.ok_or_else(|| bad("a whole number above 0"))?));
+                }
+                "v1" => s.v1 = Some(if none { None } else { Some(real(|_| true, "a number")?) }),
+                "v2" => s.v2 = Some(if none { None } else { Some(real(|_| true, "a number")?) }),
+                "wtmass" => s.wtmass = Some(real(|x| x > 0.0, "a number above 0")?),
+                "k6rot" => s.k6rot = Some(real(|x| x >= 0.0, "a number, 0 or above")?),
+                "coupmass" => s.coupmass = Some(v.extract().map_err(|_| bad("true or false"))?),
+                "autospc" => s.autospc = Some(v.extract().map_err(|_| bad("true or false"))?),
+                "grdpnt" => {
+                    let known = |g: &i32| *g == 0 || u32::try_from(*g).is_ok_and(|g| self.handle.source().model().grids.ids.contains(&g));
+                    s.grdpnt = Some(v.extract::<i32>().ok().filter(known).ok_or_else(|| bad("0 or the ID of a grid"))?);
+                }
+                "cards" => {
+                    let cards: BTreeMap<String, BTreeMap<String, Option<f64>>> = v.extract().map_err(|_| bad("values by card and name"))?;
+                    for (title, values) in cards {
+                        let (card, id) = split_title(&title)?;
+                        s.cards.push(CardEdit { card: card.into(), id, values: values.into_iter().collect() });
+                    }
+                }
+                _ => return Err(PyValueError::new_err(format!("unknown setting: {key}"))),
+            }
+        }
+        Ok(s)
+    }
+}
+
+/// Card name and ID of a title such as "PSHELL 11".
+fn split_title(title: &str) -> PyResult<(&str, u32)> {
+    let parts = title.split_once(' ').and_then(|(card, id)| Some((card, id.parse().ok()?)));
+    parts.ok_or_else(|| PyValueError::new_err(format!("not a card and its ID: {title}")))
+}
+
+fn titles(cards: Vec<(&str, u32)>) -> Vec<String> {
+    cards.into_iter().map(|(card, id)| format!("{card} {id}")).collect()
+}
+
+/// Values that replace those of the deck, in all subcases. `Some(None)` clears a field.
+#[derive(Default)]
+struct Settings {
+    title: Option<String>,
+    modes: Option<Option<usize>>,
+    v1: Option<Option<f64>>,
+    v2: Option<Option<f64>>,
+    wtmass: Option<f64>,
+    coupmass: Option<bool>,
+    autospc: Option<bool>,
+    k6rot: Option<f64>,
+    grdpnt: Option<i32>,
+    cards: Vec<CardEdit>,
+}
+
+impl Settings {
+    fn changes_eigrl(&self) -> bool {
+        self.modes.is_some() || self.v1.is_some() || self.v2.is_some()
+    }
+
+    fn apply_params(&self, p: &mut ModelParams) {
+        p.wtmass = self.wtmass.unwrap_or(p.wtmass);
+        p.coupmass = self.coupmass.map_or(p.coupmass, |c| if c { 1 } else { -1 });
+        p.autospc = self.autospc.unwrap_or(p.autospc);
+        p.k6rot = self.k6rot.unwrap_or(p.k6rot);
+        p.grdpnt = self.grdpnt.unwrap_or(p.grdpnt);
+    }
+}
+
+#[pymethods]
+impl PyModel {
+    /// `TITLE` of the deck, or empty.
+    #[getter]
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    #[getter]
+    fn grid_ids<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        self.handle.source().model().grids.ids.clone().into_pyarray(py)
+    }
+
+    /// `PARAM,WTMASS`.
+    #[getter]
+    fn wtmass(&self) -> f64 {
+        self.handle.params().wtmass
+    }
+
+    /// Bulk Data cards that are not supported, as `(name, number of cards)`.
+    #[getter]
+    fn skipped_cards(&self) -> Vec<(String, usize)> {
+        self.skipped.clone()
+    }
+
+    /// See `RustSol103Result.viewer_info`.
+    fn viewer_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        viewer_info_to_py(py, py.detach(|| self.handle.data()).map_err(map_nastran_err)?)
+    }
+
+    /// See `RustSol103Result.viewer_mesh_bytes`.
+    fn viewer_mesh_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let buf = py.detach(|| self.handle.data().map(|d| d.pack())).map_err(map_nastran_err)?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// Element, property and material values of element `eid`, with `settings` as for `solve`.
+    #[pyo3(signature = (eid, settings = None))]
+    fn element_info<'py>(
+        &self,
+        py: Python<'py>,
+        eid: u32,
+        settings: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        element_info_to_py(py, &self.handle_with(settings)?, eid)
+    }
+
+    /// Titles of all materials, such as "MAT1 3".
+    #[getter]
+    fn materials(&self) -> Vec<String> {
+        let model = self.handle.source().model();
+        let mut all: Vec<(&str, u32)> = model.materials.keys().map(|&mid| ("MAT1", mid)).collect();
+        all.extend(model.mat8s.keys().map(|&mid| ("MAT8", mid)));
+        all.sort_unstable_by_key(|&(card, mid)| (mid, card));
+        titles(all)
+    }
+
+    /// Titles of the card `title`, such as "PSHELL 11", and of the materials it refers to.
+    #[pyo3(signature = (title, settings = None))]
+    fn cards_of(&self, title: &str, settings: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<String>> {
+        let (card, id) = split_title(title)?;
+        let materials = materials_of(self.handle_with(settings)?.source().model(), card, id);
+        let materials = materials.ok_or_else(|| PyKeyError::new_err(format!("there is no {title}")))?;
+        Ok(std::iter::once(title.to_string()).chain(titles(materials)).collect())
+    }
+
+    /// Titles of the properties and `CONROD`s that refer to a material.
+    #[pyo3(signature = (mid, settings = None))]
+    fn users_of(&self, mid: u32, settings: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<String>> {
+        Ok(titles(users_of(self.handle_with(settings)?.source().model(), mid)))
+    }
+
+    /// The values on a card, with `settings` as for `solve`: `(name, value, implied, can be blank, kind)`.
+    /// The value is `None` if it is blank, and `implied` is what the solver then uses.
+    #[pyo3(signature = (title, settings = None))]
+    #[allow(clippy::type_complexity)]
+    fn card_values(
+        &self,
+        title: &str,
+        settings: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Vec<(String, Option<f64>, Option<f64>, bool, &'static str)>> {
+        let (card, id) = split_title(title)?;
+        let values = card_values(self.handle_with(settings)?.source().model(), card, id);
+        let values = values.ok_or_else(|| PyKeyError::new_err(format!("there is no {title}")))?;
+        Ok(values.into_iter().map(|v| (v.name, v.value, v.implied, v.can_be_blank, v.kind)).collect())
+    }
+
+    /// File the model was read from, if any.
+    #[getter]
+    fn path(&self) -> Option<std::path::PathBuf> {
+        self.path.clone()
+    }
+
+    /// Why the deck cannot be solved, or `None`. More can turn out during the solve.
+    #[getter]
+    fn setup_error(&self) -> Option<&str> {
+        self.deck.as_ref().err().map(String::as_str)
+    }
+
+    /// Values in the deck of all that `solve` can change: one per subcase, by name.
+    #[getter]
+    fn settings<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let sc = &self.deck()?.subcases;
+        let d = PyDict::new(py);
+        d.set_item("title", vec![&self.title; sc.len()])?;
+        d.set_item("modes", sc.iter().map(|s| s.eigrl.nd).collect::<Vec<_>>())?;
+        d.set_item("v1", sc.iter().map(|s| s.eigrl.v1).collect::<Vec<_>>())?;
+        d.set_item("v2", sc.iter().map(|s| s.eigrl.v2).collect::<Vec<_>>())?;
+        d.set_item("wtmass", sc.iter().map(|s| s.params.wtmass).collect::<Vec<_>>())?;
+        d.set_item("coupmass", sc.iter().map(|s| s.params.coupmass > 0).collect::<Vec<_>>())?;
+        d.set_item("autospc", sc.iter().map(|s| s.params.autospc).collect::<Vec<_>>())?;
+        d.set_item("k6rot", sc.iter().map(|s| s.params.k6rot).collect::<Vec<_>>())?;
+        d.set_item("grdpnt", sc.iter().map(|s| s.params.grdpnt).collect::<Vec<_>>())?;
+        Ok(d)
+    }
+
+    /// Raise `ValueError` if `solve` would not accept `settings`.
+    fn validate(&self, settings: &Bound<'_, PyDict>) -> PyResult<()> {
+        self.deck_with(&self.settings_from(Some(settings))?).map(|_| ())
+    }
+
+    /// Solve the deck as it was read for its modes, with the default options or, for a model from
+    /// `model_of_results`, those of that solve. `settings` replaces
+    /// values of the deck in all subcases. Without an `EIGRL` card this finds the 10 lowest modes.
+    #[pyo3(signature = (settings = None, *, progress = None, cancel_token = None))]
+    fn solve(
+        &self,
+        py: Python<'_>,
+        settings: Option<&Bound<'_, PyDict>>,
+        progress: Option<Py<PyAny>>,
+        cancel_token: Option<PyRef<'_, PyCancellationToken>>,
+    ) -> PyResult<Vec<PySubcaseResult>> {
+        let deck = Arc::new(self.deck_with(&self.settings_from(settings)?)?);
+        let config = self.handle.source().config().clone();
+        let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+            nastran_sol103::run_sol103_deck_shared(deck, &config, tok, sink)
+        })?;
+        wrap_subcases(py, solved)
+    }
+
+    /// Warnings, mass properties (in input units, `None` if unknown) and unconnected grids, with
+    /// `settings` as for `solve`.
+    #[pyo3(signature = (settings = None))]
+    fn checks<'py>(&self, py: Python<'py>, settings: Option<&Bound<'py, PyDict>>) -> PyResult<Bound<'py, PyDict>> {
+        let handle = self.handle_with(settings)?;
+        let c = py.detach(|| handle.model_checks()).map_err(map_nastran_err)?;
+        let d = PyDict::new(py);
+        d.set_item("warnings", self.warnings.iter().chain(&c.warnings).collect::<Vec<_>>())?;
+        d.set_item("mass", c.mass.as_ref().map(|g| g.total_mass))?;
+        d.set_item("wtmass", handle.params().wtmass)?;
+        d.set_item("cg", c.mass.as_ref().map(|g| g.cg))?;
+        d.set_item("inertia", c.mass.as_ref().map(|g| g.i_cg))?;
+        d.set_item("unconnected", c.unconnected)?;
+        Ok(d)
+    }
+}
+
+/// Read the model of a `.bdf` file without solving it. It can be a deck for any
+/// solution: errors in its constraints and solution settings only matter to `RustModel.solve`.
+#[pyfunction]
+fn read_bdf_file(py: Python<'_>, path: std::path::PathBuf) -> PyResult<PyModel> {
+    py.detach(|| PyModel::new(nastran_bdf::parse_bdf_file_model(&path)?, Some(path))).map_err(map_nastran_err)
+}
+
+/// `read_bdf_file` for a string (`base_dir` resolves relative `INCLUDE`).
+#[pyfunction]
+#[pyo3(signature = (content, *, base_dir = None))]
+fn read_bdf_str(py: Python<'_>, content: String, base_dir: Option<std::path::PathBuf>) -> PyResult<PyModel> {
+    py.detach(|| {
+        PyModel::new(nastran_bdf::parse_bdf_str_model(&content, base_dir.as_deref())?, None)
+    })
+    .map_err(map_nastran_err)
 }
 
 /// Python handle on a Rust [`CancellationToken`]. Cancelling is cooperative: the solve stops
@@ -599,6 +951,24 @@ fn wrap_subcases(py: Python<'_>, solved: Vec<SubcaseResult>) -> PyResult<Vec<PyS
 
 fn token_of(t: Option<PyRef<'_, PyCancellationToken>>) -> CancellationToken {
     t.map(|t| t.inner.clone()).unwrap_or_default()
+}
+
+/// Model that `results` were solved from, with only their subcases, to solve it again with other
+/// settings. They must be from the same run.
+#[pyfunction]
+fn model_of_results(results: Vec<PyRef<'_, PySol103Result>>) -> PyResult<PyModel> {
+    let handles: Vec<&ViewerHandle> = results.iter().filter_map(|r| r.inner.viewer.as_ref()).collect();
+    let deck = if handles.len() == results.len() { ViewerHandle::deck_of(&handles) } else { None };
+    let deck = deck.ok_or_else(|| PyValueError::new_err("the results are from different runs"))?;
+    Ok(PyModel {
+        title: deck.title.clone(),
+        warnings: deck.parse_warnings.clone(),
+        skipped: Vec::new(),
+        handle: handles[0].clone(),
+        deck: Ok(deck),
+        default_modes: false,
+        path: None,
+    })
 }
 
 /// Write several solved subcases (`RustSubcaseResult` list) into one `.op2` file.
@@ -1051,11 +1421,15 @@ fn _nastran_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySol103Result>()?;
     m.add_class::<PySubcaseResult>()?;
     m.add_class::<PyCancellationToken>()?;
+    m.add_class::<PyModel>()?;
     m.add("SolveCancelled", m.py().get_type::<SolveCancelled>())?;
     m.add_function(wrap_pyfunction!(write_op2_subcases, m)?)?;
     m.add_function(wrap_pyfunction!(run_sol103, m)?)?;
     m.add_function(wrap_pyfunction!(run_bdf_file, m)?)?;
     m.add_function(wrap_pyfunction!(run_bdf_str, m)?)?;
+    m.add_function(wrap_pyfunction!(read_bdf_file, m)?)?;
+    m.add_function(wrap_pyfunction!(model_of_results, m)?)?;
+    m.add_function(wrap_pyfunction!(read_bdf_str, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(verify_numpy_abi3, m)?)?;
     m.add_function(wrap_pyfunction!(solve_spd_smoke, m)?)?;

@@ -657,8 +657,9 @@ fn bdf_parses_all_phase3_cards_and_matches_programmatic_model() {
 
     // Strip the unrelated rigid elements and compare frequencies with the programmatic model.
     let mut d2 = deck.clone();
-    d2.base_model.rbe2s.clear();
-    d2.base_model.rbe3s.clear();
+    let m2 = std::sync::Arc::make_mut(&mut d2.base_model);
+    m2.rbe2s.clear();
+    m2.rbe3s.clear();
     let res = nastran_sol103::run_sol103_deck(&d2, &SolveConfig::default(), &CancellationToken::new()).unwrap();
     let mut prog = square_plate(n, false);
     out_of_plane_only(&mut prog);

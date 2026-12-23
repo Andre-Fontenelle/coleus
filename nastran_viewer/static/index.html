@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SOL 103 viewer</title>
+  <title>NASTRAN viewer</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
   <script type="importmap">
@@ -13,16 +13,17 @@
 </head>
 <body>
   <aside id="controls">
-    <h1 id="title">SOL 103 viewer</h1>
-    <section>
+    <h1 id="title">NASTRAN viewer</h1>
+    <section class="results">
       <label class="menu-row" id="subcase-row" hidden><select id="subcase"></select><span>Subcase</span><output id="subcase-text"></output></label>
       <div class="stepper">
         <button type="button" id="previous-mode" title="Previous mode" aria-label="Previous mode" disabled><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M6.5 1.5 3 5l3.5 3.5"/></svg></button>
         <label class="menu-row"><select id="mode" aria-label="Mode"></select><span id="mode-count">Mode</span><output id="mode-text"></output></label>
         <button type="button" id="next-mode" title="Next mode" aria-label="Next mode" disabled><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 1.5 7 5 3.5 8.5"/></svg></button>
       </div>
+      <p id="stale" class="with-action" hidden>Settings changed <button type="button" id="solve-again">Solve again</button></p>
     </section>
-    <section>
+    <section class="results">
       <h2>Shape</h2>
       <div class="segmented icons" role="radiogroup" aria-label="Shape">
         <label title="Show the undeformed shape"><input type="radio" name="shape" value="undeformed"><span>
@@ -37,7 +38,22 @@
         <span>Amplitude</span><output id="amplitude-text"></output>
       </label>
     </section>
-    <section>
+    <section id="cut" hidden>
+      <h2 class="with-action">Section cut <button type="button" id="close-cut">Turn off</button></h2>
+      <div class="cut-options">
+        <div class="segmented" role="radiogroup" aria-label="Cut across">
+          <label title="Cut across X"><input type="radio" name="cut-axis" value="0"><span>X</span></label>
+          <label title="Cut across Y"><input type="radio" name="cut-axis" value="1"><span>Y</span></label>
+          <label title="Cut across Z"><input type="radio" name="cut-axis" value="2"><span>Z</span></label>
+        </div>
+        <button type="button" id="flip-cut" title="Show the other side of the cut">Flip</button>
+      </div>
+      <label class="slider-row">
+        <input id="cut-position" type="range" min="0" max="100" step="0.5" value="50" title="Position of the cut in the undeformed model, in the basic system">
+        <span>Position</span><output id="cut-text"></output>
+      </label>
+    </section>
+    <section class="results">
       <h2><label for="color">Color by</label></h2>
       <select id="color">
         <option value="group">Group</option>
@@ -71,8 +87,26 @@
         <label><input type="radio" name="grouping" value="type" checked><span>Element type</span></label>
         <label><input type="radio" name="grouping" value="property"><span>Property ID</span></label>
       </div>
+      <div id="group-columns" aria-hidden="true" hidden><span>Strain energy</span><span>Opacity</span></div>
       <ul id="groups"></ul>
     </section>
+  </aside>
+  <aside id="overview" aria-label="Mode overview" hidden>
+    <header><strong>Mode overview</strong><button type="button" id="close-overview" aria-label="Close">×</button></header>
+    <p>Effective mass, in percent of the model's</p>
+    <div class="segmented" role="radiogroup" aria-label="Effective mass">
+      <label><input type="radio" name="mass" value="mode" checked><span>Per mode</span></label>
+      <label title="Each mode together with all modes before it"><input type="radio" name="mass" value="total"><span>Running total</span></label>
+    </div>
+    <div class="scroll"><table>
+      <thead><tr><th>Mode</th><th>Hz</th><th>X</th><th>Y</th><th>Z</th><th title="Rotation about X">RX</th><th title="Rotation about Y">RY</th><th title="Rotation about Z">RZ</th></tr></thead>
+      <tbody id="overview-modes"></tbody>
+      <tfoot><tr id="overview-sum"></tr></tfoot>
+    </table></div>
+  </aside>
+  <aside id="checks" aria-label="Model checks" hidden>
+    <header><strong>Model checks</strong><button type="button" id="close-checks" aria-label="Close">×</button></header>
+    <div id="checks-list"></div>
   </aside>
   <div id="stage">
   <section id="sweep" aria-label="Sweep" hidden></section>
@@ -80,10 +114,16 @@
     <canvas id="labels"></canvas>
     <div id="gizmo" role="group" aria-label="Standard views"></div>
     <div id="actions">
+      <button type="button" id="open-palette" class="action" aria-haspopup="dialog">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m12.5 12.5 5 5"/></svg>Search or run a command<kbd></kbd></button>
       <button type="button" id="copy-image" class="action" title="Copy a picture of the view, with a transparent background">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 6h4l1.5-2.5h5L14 6h4v10.5H2z"/><circle cx="10" cy="11" r="3"/></svg><span role="status">Copy image</span></button>
       <button type="button" id="save-gif" class="action" title="Save one cycle of the motion as an animated GIF">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h16v12H2zM5.5 4v12M14.5 4v12M2 8h3.5M2 12h3.5M14.5 8H18M14.5 12H18"/></svg><span>Save GIF</span></button>
+      <button type="button" id="cancel-solve" class="action" title="Cancel solving; it stops at the end of the current step" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg><span role="status"></span></button>
+      <button type="button" id="show-checks" class="action" aria-expanded="false" aria-controls="checks" title="Show the model checks" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 18.5 17h-17zM10 7.5v5M10 14.2v.8"/></svg><span></span></button>
     </div>
     <div id="legend" hidden></div>
     <div id="busy" role="status" hidden></div>
@@ -91,5 +131,10 @@
     <aside id="info" hidden></aside>
   </main>
   </div>
+  <dialog id="palette" aria-label="Commands">
+    <input type="text" role="combobox" aria-expanded="true" aria-controls="commands" aria-label="Command, or ID of a grid or element" placeholder="Type a command, or the ID of a grid or element" autocomplete="off" spellcheck="false">
+    <div id="commands" role="listbox" aria-label="Commands"></div>
+    <p hidden>Nothing found. For an ID, type for example 12, grid 12 or mode 3.</p>
+  </dialog>
 </body>
 </html>

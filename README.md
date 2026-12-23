@@ -239,6 +239,7 @@ Every `RustSubcaseResult` exposes:
 | **Mass & Participation** | `participation` | `ndarray[(n_modes, 6), float64]` | Modal participation factors (`T1, T2, T3, R1, R2, R3`) |
 | | `effective_mass` | `ndarray[(n_modes, 6), float64]` | Modal effective masses (`MEFFMASS`, `WTMASS`-scaled) |
 | | `total_mass_input_units` | `float` | GPWG total mass/weight in input units (`WTMASS` divided out) |
+| | `wtmass` | `float` | `PARAM,WTMASS`: multiply `total_mass_input_units` or `gpwg_m0` by it to compare with `effective_mass` |
 | | `gpwg_cg` | `ndarray[(3,), float64]` | Center of gravity in Basic coordinates |
 | | `gpwg_m0` | `ndarray[(6, 6), float64]` | 6x6 GPWG rigid-body mass matrix at reference point |
 | | `gpwg_principal_inertias` | `ndarray[(3,), float64]` | Principal mass moments of inertia |
@@ -478,26 +479,44 @@ deformed_positions = positions + 0.1 * mode0_disp
 
 ## Interactive Viewer (`nastran_viewer`)
 
-The wheel includes a browser-based viewer for the Rust solver's results. It needs no extra packages and works offline.
+The wheel includes a browser-based viewer for `.bdf` models and for the Rust solver's results. It needs no extra packages and works offline.
 
 ```python
 import _nastran_rs, nastran_viewer
 
-nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))   # blocks until Ctrl-C
+nastran_viewer.show("wing.bdf")                             # the model only, without solving it
+nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))   # with its modes; both block until Ctrl-C
 
 viewer = nastran_viewer.show(results, block=False)          # returns at once
 print(viewer.url)
 viewer.close()
 ```
 
-`show` takes one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
+`show` takes the path of a `.bdf` file, one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
+
+Given a `.bdf` file, the viewer shows the model without anything that needs modes. The deck can be for any solution and does not have to be ready to run. The model checks list undefined grids, properties and materials, unconnected grids, and the cards that are not shown, along with the mass properties. For a model in memory, pass `_nastran_rs.read_bdf_str(text)`.
+
+These commands (Cmd+K) solve it. For results passed in from Python, they solve the same subcases again with the same solver options, and the results in Python stay as they are:
+
+- **Solve for modes (SOL 103)** solves the deck with its constraints and `EIGRL`, and shows the modes. Without an `EIGRL` card it finds the 10 lowest.
+- **Solution settings** lists the number of modes, frequency range, title and the `PARAM`s `WTMASS`, `COUPMASS`, `AUTOSPC`, `K6ROT` and `GRDPNT`. Changes apply to all subcases from the next solve on. They last while the viewer runs, and the file is never changed.
+- **Edit property**, **Edit material** and **Edit element** find a card by its ID and list its values, such as `T`, `E`, `RHO` or `ZOFFS`. Properties and `CONROD`s list those of their materials too, and can refer to another material of the file. Changed values count from the next solve on, like the settings, and show the original next to them. A change to a material applies to everything that uses it. The grids, property and coordinate systems of an element cannot be changed.
+- **Reload file** reads the file again after you edit it, and drops the results and changed settings. It is only there for a model opened from a file.
+
+From Python, `_nastran_rs.read_bdf_file("wing.bdf").solve({"modes": 20, "cards": {"MAT1 1": {"E": 7e10}}})` does the same.
+
+With results it has all of these:
 
 `python -m nastran_viewer wing.bdf` solves a deck and shows it. Given a folder saved by the `material-sweep` prototype, it shows how the modes move with `E` and `G`: see [docs/reduced_basis_sweep.md](docs/reduced_basis_sweep.md).
 
 - **Mode**: pick it from the list, or step with the arrow buttons or Ctrl+Left / Ctrl+Right (Cmd on a Mac).
+- **Commands**: press Cmd+K (Ctrl+K on Windows and Linux) for a list of commands, and type to filter it. Type an ID to select that grid or element and zoom in on it (`12`, `grid 12`, `CQUAD4 12`), or `mode 7` to go to a mode. The mode overview and model checks open from here.
+- **Mode overview**: all modes in one table, with their frequency and effective mass as a percentage of the model's, per mode or as a running total. Rotations are about the `GRDPNT` reference point. Click a row to show that mode.
+- **Model checks**: solver warnings, total mass, center of gravity, inertia matrix and the directions `AUTOSPC` fixed, grouped and marked on the model. A grid without stiffness in a translation is listed as loose, as it often lacks a connection.
+- **Section cut** (from the commands): hides the model on one side of a plane across X, Y or Z, which a slider moves. The plane goes through the undeformed model, so the same part stays visible as it moves. Clicks and ID labels only reach what is left.
 - **Shape**: undeformed, deformed or animated; the amplitude is the peak displacement as a percentage of the model's bounding-box diagonal.
 - **Color**: by group, by displacement X/Y/Z (basic system) or magnitude, or by strain energy as a percentage of the mode's total. While animated, displacement and strain energy colors follow the motion on a scale fixed at its peak. "Find element" in the strain energy legend selects the element with the highest value and zooms in on it.
-- **Groups**: color, opacity and visibility per element type or per property ID. Click a group to hide or show it, drag across it to set its opacity, and click its color to change it.
+- **Groups**: color, opacity and visibility per element type or per property ID. Click a group to hide or show it, drag across it to set its opacity, and click its color to change it. With more than 20 properties, those on the same type of card share a row, which controls them all; its arrow lists them. While coloring by strain energy, each row shows the group's share of the mode's total in place of its number of elements.
 - **Click** a grid for its coordinates in CP and basic, or an element for its grids, property and material values. A grid under the pointer wins over the element; zoom in to click elements of a dense mesh.
 - **Copy image** puts a picture of the model, its labels and the legend on the clipboard, with a transparent background. **Save GIF** downloads one cycle of the motion, also with a transparent background.
 

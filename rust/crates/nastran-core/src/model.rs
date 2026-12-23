@@ -682,7 +682,8 @@ pub struct DeckRequest {
     pub title: String,
     pub sol: u32,
     /// Base structural mesh (grids, SPOINTs, coords, materials, properties, elements, OMITs).
-    pub base_model: Model,
+    /// Shared, so that a deck can be cloned to solve it with other settings.
+    pub base_model: std::sync::Arc<Model>,
     /// Ordered list of subcases (at least 1; a deck with no explicit `SUBCASE` produces a single default subcase `id = 1`).
     pub subcases: Vec<SubcaseSpec>,
     /// Non-fatal parser warnings to forward into results.

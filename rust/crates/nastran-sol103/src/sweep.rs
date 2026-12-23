@@ -272,10 +272,12 @@ impl MaterialSweep {
         };
         sweep.enrich(modes.read.phi_a.as_ref())?;
         sweep.n_anchors += 1;
-        modes.truncate(n_modes);
         modes.q = sweep.in_basis(&modes.read.phi_a);
+        // Before the cut to `n_modes`, which may leave out some of the rigid-body modes: elsewhere,
+        // the lowest ones may be any mix of them all.
         let rigid: Vec<usize> = (0..modes.q.ncols()).filter(|&j| modes.read.is_rigid_body[j]).collect();
         sweep.rigid = Mat::from_fn(modes.q.nrows(), rigid.len(), |i, j| modes.q[(i, rigid[j])]);
+        modes.truncate(n_modes);
         Ok((sweep, modes))
     }
 

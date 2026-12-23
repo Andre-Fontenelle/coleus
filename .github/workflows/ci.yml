@@ -74,6 +74,10 @@ jobs:
       - name: Build abi3-py310 wheel (verifying rust-numpy under abi3)
         run: maturin build --release --out dist
 
+      - name: Check that the third-party licenses are up to date
+        if: runner.os == 'Linux'
+        run: python scripts/third_party_licenses.py --check
+
       - name: Audit wheel contents and licenses
         shell: bash
         run: python scripts/audit_wheel_licenses.py dist/*.whl

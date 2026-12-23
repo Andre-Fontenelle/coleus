@@ -17,6 +17,8 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
+authors = ["André Fontenelle"]
+repository = "https://github.com/Andre-Fontenelle/coleus"
 
 [workspace.dependencies]
 # Exact pinned core dependencies per RUST_SOL103_IMPLEMENTATION_PLAN.md

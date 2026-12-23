@@ -23,8 +23,8 @@ The repository contains:
 | **Rust** | `rustc` / `cargo` `>= 1.85` (Rust 2024 edition) |
 | **C toolchain** | Required to build vendored METIS (`metis-sys`): Xcode Command Line Tools on macOS, `gcc` / `build-essential` on Linux, or MSVC Build Tools on Windows |
 | **Python build tool** | `maturin>=1.8,<2.0` |
-| **Python runtime deps** | `numpy>=1.26`, `scipy>=1.12` |
-| **Optional deps** | `h5py>=3.10` (for HDF5 output via `coleus.io`), `pyNastran` (for reading `.op2` files in Python) |
+| **Python runtime deps** | `numpy>=1.26` |
+| **Optional deps** | `scipy>=1.12` (for the reference solver, `sol103_beam.py`), `h5py>=3.10` (for HDF5 output via `coleus.io`), `pyNastran` (for reading `.op2` files in Python) |
 
 ---
 
@@ -44,7 +44,7 @@ python -m pip install --upgrade pip
 Install `maturin` and runtime dependencies, then compile and install `coleus` directly into the active virtual environment:
 
 ```bash
-python -m pip install "maturin>=1.8,<2.0" "numpy>=1.26" "scipy>=1.12"
+python -m pip install "maturin>=1.8,<2.0" "numpy>=1.26"
 # Optional: add h5py for HDF5 export via coleus.io
 python -m pip install "h5py>=3.10"
 
@@ -66,7 +66,7 @@ python -m pip install --force-reinstall dist/*.whl
 ### Option 3: Install via `pip`
 
 ```bash
-# Core extension + numpy/scipy
+# Core extension + numpy
 python -m pip install .
 
 # With HDF5 I/O extra (h5py)
@@ -337,7 +337,7 @@ eigvecs_sc1 = op2.eigenvectors[1]   # shape: (n_modes, n_points, 6)
 spc_sc1 = op2.spc_forces[1]         # shape: (n_modes, n_points, 6)
 ```
 
-*(If you use `pyNastran==1.4.1` with NumPy 2.x, shim `np.in1d = np.isin` and `np.chararray = np.char.chararray` before importing `OP2`; see [tests/test_phase4_outputs.py](tests/test_phase4_outputs.py).)*
+*(If you use `pyNastran==1.4.1` with NumPy 2.x, shim `np.in1d = np.isin` and `np.chararray = np.char.chararray` before importing `OP2`; see [tests/test_phase4_outputs.py](https://github.com/Andre-Fontenelle/coleus/blob/main/tests/test_phase4_outputs.py).)*
 
 ---
 
@@ -527,7 +527,7 @@ coleus.viewer.show(sweep)                         # frequencies, sensitivities a
 coleus.viewer.save_sweep(sweep, "wing_sweep")     # to open again with show("wing_sweep")
 ```
 
-See [docs/reduced_basis_sweep.md](docs/reduced_basis_sweep.md) for the options, method, accuracy and limits.
+See [docs/reduced_basis_sweep.md](https://github.com/Andre-Fontenelle/coleus/blob/main/docs/reduced_basis_sweep.md) for the options, method, accuracy and limits.
 
 ### Using the viewer
 
@@ -686,10 +686,18 @@ python server.py
 
 ## Further Documentation
 
-Detailed mathematical, algorithmic, and benchmark documentation lives in [`docs/`](docs/):
+Detailed mathematical, algorithmic, and benchmark documentation lives in [`docs/`](https://github.com/Andre-Fontenelle/coleus/tree/main/docs):
 
-- [NASTRAN SOL 103 Architectural Review](docs/NASTRAN_SOL103_REVIEW.md)
-- [Step-by-Step DMAP Walkthroughs (Rust Production Solver)](docs/steps/rust/step01_input_and_uset.md) (`docs/steps/rust/step01_input_and_uset.md` through `step12_ofp_output.md`)
-- [Step-by-Step DMAP Walkthroughs (Python Reference)](docs/steps/python/step01_input_and_uset.md) (`docs/steps/python/step01_input_and_uset.md` through `step12_ofp_output.md`)
-- [Rust SOL 103 Implementation Plan](docs/RUST_SOL103_IMPLEMENTATION_PLAN.md)
-- [Phase 5 Benchmark & Profiling Report](docs/phase5_benchmark_report.md)
+- [NASTRAN SOL 103 Architectural Review](https://github.com/Andre-Fontenelle/coleus/blob/main/docs/NASTRAN_SOL103_REVIEW.md)
+- [Step-by-Step DMAP Walkthroughs (Rust Production Solver)](https://github.com/Andre-Fontenelle/coleus/blob/main/docs/steps/rust/step01_input_and_uset.md) (`docs/steps/rust/step01_input_and_uset.md` through `step12_ofp_output.md`)
+- [Step-by-Step DMAP Walkthroughs (Python Reference)](https://github.com/Andre-Fontenelle/coleus/blob/main/docs/steps/python/step01_input_and_uset.md) (`docs/steps/python/step01_input_and_uset.md` through `step12_ofp_output.md`)
+- [Rust SOL 103 Implementation Plan](https://github.com/Andre-Fontenelle/coleus/blob/main/docs/RUST_SOL103_IMPLEMENTATION_PLAN.md)
+- [Phase 5 Benchmark & Profiling Report](https://github.com/Andre-Fontenelle/coleus/blob/main/docs/phase5_benchmark_report.md)
+
+---
+
+## License and Trademarks
+
+`coleus` is licensed under the [Apache License 2.0](https://github.com/Andre-Fontenelle/coleus/blob/main/LICENSE). [THIRD_PARTY_LICENSES.txt](https://github.com/Andre-Fontenelle/coleus/blob/main/THIRD_PARTY_LICENSES.txt) lists the software included in its wheels.
+
+NASTRAN is a registered trademark of NASA. This is an independent project. It is not affiliated with or endorsed by NASA or any vendor of a Nastran product, and contains no code from them.

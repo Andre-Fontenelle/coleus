@@ -4,14 +4,17 @@ build-backend = "maturin"
 
 [project]
 name = "coleus"
-version = "0.1.0"
-description = "Commercial-grade NASTRAN SOL 103 core solver in Rust with Python bindings"
+# The version is in rust/Cargo.toml.
+dynamic = ["version"]
+description = "Nastran-compatible normal modes (SOL 103) solver in Rust, with a Python API and 3D viewer"
+authors = [{ name = "André Fontenelle" }]
+keywords = ["nastran", "finite element", "fem", "fea", "normal modes", "modal analysis", "eigenvalue", "vibration", "structural dynamics", "sol 103"]
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_LICENSES.txt"]
 dependencies = [
     "numpy>=1.26",
-    "scipy>=1.12",
 ]
 # Note on free-threaded CPython (3.13t / 3.14t):
 # Standard CPython 3.10+ builds use the `abi3-py310` stable ABI.
@@ -24,11 +27,24 @@ classifiers = [
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: Implementation :: CPython",
-    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Intended Audience :: Science/Research",
+    "Topic :: Scientific/Engineering",
+    "Typing :: Typed",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Andre-Fontenelle/coleus"
+Documentation = "https://github.com/Andre-Fontenelle/coleus#readme"
+Source = "https://github.com/Andre-Fontenelle/coleus"
+Issues = "https://github.com/Andre-Fontenelle/coleus/issues"
 
 [project.optional-dependencies]
 dev = [
+    # For the reference solver, sol103_beam.py.
+    "scipy>=1.12",
     "pytest>=8.0",
     "maturin>=1.12.1,<2.0",
     "fastapi",

@@ -62,6 +62,10 @@ def audit_wheel(wheel_path: Path) -> list[str]:
             ):
                 errors.append(f"Vendored files in {directory} without their license text {license_file}")
 
+        for name in ("LICENSE", "THIRD_PARTY_LICENSES.txt"):
+            if not any(n.endswith(f".dist-info/licenses/{name}") for n in names):
+                errors.append(f"Wheel missing {name}")
+
         # Verify METADATA declares Apache-2.0 and does not claim free-threaded support
         meta_files = [n for n in names if n.endswith(".dist-info/METADATA")]
         if not meta_files:

@@ -3,14 +3,21 @@
 # Builds, audits and tests the core wheel `coleus` (pure Rust + vendored Apache-2.0
 # METIS, `abi3-py310`, so one wheel per platform covers CPython 3.10+), plus an sdist.
 #
-# Wheels are uploaded as workflow artifacts only. Nothing here publishes to PyPI or creates
-# a GitHub release; add a gated publish job when a release process is agreed.
+# A `v*` tag also publishes them to PyPI, after every build and test passed. A manual run only
+# uploads workflow artifacts. Publishing uses PyPI's trusted publishing, so there is no token:
+#   - on PyPI, add a trusted publisher for this repository, with the workflow
+#     `release-wheels.yml` and the environment `pypi`;
+#   - on GitHub, create the environment `pypi`, and add a required reviewer to approve releases.
+# The tag must match the version in rust/Cargo.toml, such as v0.1.0.
 name: Release wheels
 
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -112,3 +119,35 @@ jobs:
           name: core-sdist
           path: dist/*.tar.gz
           if-no-files-found: error
+
+  # ---------------------------------------------------------------------------
+  # PyPI, for version tags only
+  # ---------------------------------------------------------------------------
+  publish:
+    name: Publish to PyPI
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [core-wheels, core-sdist]
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/coleus/
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: core-*
+          path: dist
+          merge-multiple: true
+
+      - name: Check that the files match the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -l dist
+          version="${GITHUB_REF_NAME#v}"
+          test -f "dist/coleus-$version.tar.gz"
+          test "$(ls dist/coleus-"$version"-*.whl | wc -l)" -eq 4
+          test "$(ls dist | wc -l)" -eq 5
+
+      - uses: pypa/gh-action-pypi-publish@release/v1

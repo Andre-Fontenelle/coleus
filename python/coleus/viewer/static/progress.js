@@ -2,7 +2,7 @@
 
 import { $, el } from "./common.js";
 
-/** As in LAST_STEPS of _progress.py, with the names of the solver's steps for the tooltip. */
+/** As in _progress.py, with the names of the solver's steps for the tooltip. */
 const STAGES = [
   ["Build the matrices", "Steps 1 to 4: GP1/GP4, EMG/EMA, GPWG, MCE1/MCE2"],
   ["Constraints and reduction", "Steps 5 to 7: GPSP/SCE1, SMP1/SMP2, RBMG1-4"],

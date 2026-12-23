@@ -113,6 +113,15 @@ Both `run_bdf_file` and `run_bdf_str` accept optional keyword arguments:
 | `max_sturm_probes` | `24` | Maximum number of Sturm sequence verification probes during multi-shift Lanczos. |
 | `progress` | `None` | Optional callback `progress(step: int, phase: str, detail: str, fraction: float)`. |
 | `cancel_token` | `None` | Optional `coleus.CancellationToken` for cooperative cancellation. |
+| `verbose` | `False` | Print the stage of the solve, the modes found so far and the time of each stage. |
+
+With `verbose=True`, the last line is updated in place while the solver works. In a file or notebook, a new line appears at most every 10 seconds instead. `run_sol103` and `Model.solve` have it too.
+
+```text
+✓ Build the matrices                         0.4 s
+✓ Constraints and reduction                  0.2 s
+● Find the modes  1.8 s  25 %  13 of 50 modes found, shift 1, iteration 9
+```
 
 ### Progress Callbacks and Cancellation
 

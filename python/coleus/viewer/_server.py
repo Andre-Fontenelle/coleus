@@ -15,8 +15,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 
+from .._progress import Progress
 from ._history import ELEMENTS_OF, FAMILY, FAMILY_OF, Modes, Run, as_python, difference, list_changes, pair
-from ._progress import Progress
 
 STATIC = Path(__file__).parent / "static"
 # The wheel carries its own copy; a source checkout uses the one in the repository.

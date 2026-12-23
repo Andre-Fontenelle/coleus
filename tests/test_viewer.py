@@ -22,7 +22,7 @@ pytestmark = pytest.mark.rust_only
 
 coleus = pytest.importorskip("coleus")
 
-from coleus.viewer._progress import Progress  # noqa: E402
+from coleus._progress import Progress  # noqa: E402
 
 
 DECKS = Path(__file__).parent / "decks"

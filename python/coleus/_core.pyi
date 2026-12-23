@@ -182,6 +182,7 @@ def run_sol103(
     max_sturm_probes: int = 24,
     progress: _Progress | None = None,
     cancel_token: CancellationToken | None = None,
+    verbose: bool = False,
 ) -> Sol103Result:
     """Run the full 12-step Rust SOL 103 pipeline on a Python `NastranModel`."""
 
@@ -195,8 +196,11 @@ def run_bdf_file(
     max_sturm_probes: int = 24,
     progress: _Progress | None = None,
     cancel_token: CancellationToken | None = None,
+    verbose: bool = False,
 ) -> list[SubcaseResult]:
-    """Parse and solve a NASTRAN `.bdf` file (multi-SUBCASE, INCLUDE, small/large/free-field)."""
+    """Parse and solve a NASTRAN `.bdf` file (multi-SUBCASE, INCLUDE, small/large/free-field).
+
+    `verbose` prints the stage of the solve, the modes found so far and the times."""
 
 def run_bdf_str(
     content: str,
@@ -209,6 +213,7 @@ def run_bdf_str(
     max_sturm_probes: int = 24,
     progress: _Progress | None = None,
     cancel_token: CancellationToken | None = None,
+    verbose: bool = False,
 ) -> list[SubcaseResult]:
     """Parse and solve an in-memory `.bdf` string (`base_dir` resolves relative `INCLUDE`)."""
 
@@ -271,6 +276,7 @@ class Model:
         *,
         progress: _Progress | None = None,
         cancel_token: CancellationToken | None = None,
+        verbose: bool = False,
     ) -> list[SubcaseResult]:
         """Solve the deck as it was read for its modes; the 10 lowest if it has no `EIGRL`.
         `settings` replaces values of the deck in all subcases. Its `cards` replaces values on

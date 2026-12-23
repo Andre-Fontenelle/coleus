@@ -826,18 +826,19 @@ impl PyModel {
     /// Solve the deck as it was read for its modes, with the default options or, for a model from
     /// `model_of_results`, those of that solve. `settings` replaces
     /// values of the deck in all subcases. Without an `EIGRL` card this finds the 10 lowest modes.
-    #[pyo3(signature = (settings = None, *, progress = None, cancel_token = None))]
+    #[pyo3(signature = (settings = None, *, progress = None, cancel_token = None, verbose = false))]
     fn solve(
         &self,
         py: Python<'_>,
         settings: Option<&Bound<'_, PyDict>>,
         progress: Option<Py<PyAny>>,
         cancel_token: Option<PyRef<'_, PyCancellationToken>>,
+        verbose: bool,
     ) -> PyResult<Vec<PySubcaseResult>> {
         let settings = self.settings_from(settings)?;
         let deck = Arc::new(self.complete_deck_with(&settings)?);
         let config = self.handle.source().config().clone();
-        let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+        let solved = run_cancellable(py, verbose, progress, token_of(cancel_token), move |tok, sink| {
             nastran_sol103::run_sol103_deck_shared(deck, &config, tok, sink)
         })?;
         wrap_subcases(py, solved)
@@ -886,7 +887,7 @@ impl PyModel {
 
         let base = self.handle.source().clone();
         let config = base.config().clone();
-        let inner = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+        let inner = run_cancellable(py, false, progress, token_of(cancel_token), move |tok, sink| {
             let source = base.with_deck(Arc::new(deck.clone()))?;
             run_sweep(deck, source, axes, tolerance, &config, tok, sink)
         })?;
@@ -1164,7 +1165,7 @@ impl PySweepResult {
         cancel_token: Option<PyRef<'_, PyCancellationToken>>,
     ) -> PyResult<PySol103Result> {
         let point = self.point(index)?;
-        let inner = run_cancellable(py, progress, token_of(cancel_token), |tok, sink| self.inner.result(point, tok, sink))?;
+        let inner = run_cancellable(py, false, progress, token_of(cancel_token), |tok, sink| self.inner.result(point, tok, sink))?;
         Ok(PySol103Result { inner })
     }
 
@@ -1263,8 +1264,28 @@ impl PyCancellationToken {
 /// (b) call `check_signals()` so Ctrl-C works. A raised callback, a pending signal, or
 /// `token.cancel()` from another thread all cancel the shared token; the worker then stops
 /// at its next phase boundary and the Python exception (or `SolveCancelled`) is raised.
+/// With `verbose`, `coleus._terminal` prints the progress, also between two events.
 fn run_cancellable<T: Send>(
     py: Python<'_>,
+    verbose: bool,
+    progress: Option<Py<PyAny>>,
+    token: CancellationToken,
+    job: impl FnOnce(&CancellationToken, &dyn ProgressSink) -> Result<T, NastranError> + Send,
+) -> PyResult<T> {
+    if !verbose {
+        return run_reporting(py, None, progress, token, job);
+    }
+    let terminal = py.import("coleus._terminal")?.getattr("Terminal")?.call0()?;
+    let result = run_reporting(py, Some(&terminal), progress, token, job);
+    let closed = terminal.call_method1("close", (result.is_ok(),));
+    let value = result?;
+    closed?;
+    Ok(value)
+}
+
+fn run_reporting<T: Send>(
+    py: Python<'_>,
+    terminal: Option<&Bound<'_, PyAny>>,
     progress: Option<Py<PyAny>>,
     token: CancellationToken,
     job: impl FnOnce(&CancellationToken, &dyn ProgressSink) -> Result<T, NastranError> + Send,
@@ -1274,6 +1295,16 @@ fn run_cancellable<T: Send>(
     let mut rx_slot = Some(rx);
     let done = AtomicBool::new(false);
     let mut pending: Option<PyErr> = None;
+    let deliver = |e: ProgressEvent| -> PyResult<()> {
+        let args = (e.step, e.phase, e.detail, e.fraction).into_pyobject(py)?;
+        if let Some(t) = terminal {
+            t.call1(&args)?;
+        }
+        if let Some(cb) = progress.as_ref() {
+            cb.call1(py, &args)?;
+        }
+        Ok(())
+    };
     let outcome = std::thread::scope(|scope| {
         let worker_token = token.clone();
         let done_ref = &done;
@@ -1298,16 +1329,14 @@ fn run_cancellable<T: Send>(
                 (evs, done_ref.load(Ordering::Acquire), rx)
             });
             rx_slot = Some(rx);
-            if let Some(cb) = progress.as_ref() {
-                for e in events {
-                    if pending.is_some() {
-                        break;
-                    }
-                    if let Err(err) = cb.call1(py, (e.step, e.phase, e.detail, e.fraction)) {
-                        token.cancel();
-                        pending = Some(err);
-                    }
-                }
+            if pending.is_none()
+                && let Err(err) = events
+                    .into_iter()
+                    .try_for_each(&deliver)
+                    .and_then(|()| terminal.map_or(Ok(()), |t| t.call_method0("tick").map(drop)))
+            {
+                token.cancel();
+                pending = Some(err);
             }
             if pending.is_none()
                 && let Err(err) = py.check_signals()
@@ -1322,11 +1351,9 @@ fn run_cancellable<T: Send>(
         handle.join()
     });
     // Deliver events emitted between the last poll and completion.
-    if let Some(cb) = progress.as_ref()
-        && pending.is_none()
-    {
+    if pending.is_none() {
         while let Some(Ok(e)) = rx_slot.as_ref().map(|r| r.try_recv()) {
-            cb.call1(py, (e.step, e.phase, e.detail, e.fraction))?;
+            deliver(e)?;
         }
     }
     let result = match outcome {
@@ -1631,7 +1658,7 @@ impl PySubcaseResult {
 
 /// Run the full 12-step Rust SOL 103 pipeline on a Python `NastranModel` with GIL released.
 #[pyfunction]
-#[pyo3(signature = (py_model, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, diagnostic = false, max_sturm_probes = 24, progress = None, cancel_token = None))]
+#[pyo3(signature = (py_model, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, diagnostic = false, max_sturm_probes = 24, progress = None, cancel_token = None, verbose = false))]
 #[allow(clippy::too_many_arguments)]
 fn run_sol103(
     py: Python<'_>,
@@ -1644,6 +1671,7 @@ fn run_sol103(
     max_sturm_probes: usize,
     progress: Option<Py<PyAny>>,
     cancel_token: Option<PyRef<'_, PyCancellationToken>>,
+    verbose: bool,
 ) -> PyResult<PySol103Result> {
     let model = extract_model_from_py(py_model)?;
     let config = SolveConfig {
@@ -1661,7 +1689,7 @@ fn run_sol103(
         ..SolveConfig::default()
     };
 
-    let result = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+    let result = run_cancellable(py, verbose, progress, token_of(cancel_token), move |tok, sink| {
         nastran_sol103::run_sol103_shared(Arc::new(model), &config, tok, sink)
     })?;
 
@@ -1670,7 +1698,7 @@ fn run_sol103(
 
 /// Parse and solve a NASTRAN `.bdf` file (multi-SUBCASE, INCLUDE, small/large/free-field) with GIL released.
 #[pyfunction]
-#[pyo3(signature = (path, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, max_sturm_probes = 24, progress = None, cancel_token = None))]
+#[pyo3(signature = (path, *, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, max_sturm_probes = 24, progress = None, cancel_token = None, verbose = false))]
 #[allow(clippy::too_many_arguments)]
 fn run_bdf_file(
     py: Python<'_>,
@@ -1682,6 +1710,7 @@ fn run_bdf_file(
     max_sturm_probes: usize,
     progress: Option<Py<PyAny>>,
     cancel_token: Option<PyRef<'_, PyCancellationToken>>,
+    verbose: bool,
 ) -> PyResult<Vec<PySubcaseResult>> {
     let config = SolveConfig {
         mode: SolveMode::Production,
@@ -1693,7 +1722,7 @@ fn run_bdf_file(
         max_sturm_probes,
         ..SolveConfig::default()
     };
-    let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+    let solved = run_cancellable(py, verbose, progress, token_of(cancel_token), move |tok, sink| {
         let deck = nastran_bdf::parse_bdf_file(std::path::Path::new(&path))?;
         nastran_sol103::run_sol103_deck_shared(Arc::new(deck), &config, tok, sink)
     })?;
@@ -1702,7 +1731,7 @@ fn run_bdf_file(
 
 /// Parse and solve an in-memory NASTRAN `.bdf` string (optional `base_dir` for relative `INCLUDE`) with GIL released.
 #[pyfunction]
-#[pyo3(signature = (content, *, base_dir = None, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, max_sturm_probes = 24, progress = None, cancel_token = None))]
+#[pyo3(signature = (content, *, base_dir = None, dense_threshold = 500, num_threads = None, seed = 103, strict_coord_singularity = false, max_sturm_probes = 24, progress = None, cancel_token = None, verbose = false))]
 #[allow(clippy::too_many_arguments)]
 fn run_bdf_str(
     py: Python<'_>,
@@ -1715,6 +1744,7 @@ fn run_bdf_str(
     max_sturm_probes: usize,
     progress: Option<Py<PyAny>>,
     cancel_token: Option<PyRef<'_, PyCancellationToken>>,
+    verbose: bool,
 ) -> PyResult<Vec<PySubcaseResult>> {
     let config = SolveConfig {
         mode: SolveMode::Production,
@@ -1726,7 +1756,7 @@ fn run_bdf_str(
         max_sturm_probes,
         ..SolveConfig::default()
     };
-    let solved = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+    let solved = run_cancellable(py, verbose, progress, token_of(cancel_token), move |tok, sink| {
         let bd = base_dir.as_deref().map(std::path::Path::new);
         let deck = nastran_bdf::parse_bdf_str(&content, bd)?;
         nastran_sol103::run_sol103_deck_shared(Arc::new(deck), &config, tok, sink)

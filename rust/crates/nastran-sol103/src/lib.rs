@@ -439,7 +439,11 @@ fn run_sol103_deck_inner(
             base_warnings.extend(group_state.mce_warnings.iter().cloned());
 
             let sc_prog = Prog { sink: progress, base: n_done as f64 / n_sc, span: 1.0 / n_sc };
-            sc_prog.emit(0, "SUBCASE", format!("SUBCASE {} ({})", sc.id, sc.label), at::SUBCASE);
+            let mut which = format!("SUBCASE {} ({})", sc.id, sc.label);
+            if deck.subcases.len() > 1 {
+                which += &format!(", {} of {}", n_done + 1, deck.subcases.len());
+            }
+            sc_prog.emit(0, "SUBCASE", which, at::SUBCASE);
             let res = solve_steps5_to_12(
                 &sc_model,
                 &geom_sc,

@@ -494,7 +494,15 @@ viewer.close()
 
 `show` takes the path of a `.bdf` file, one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
 
-Given a `.bdf` file, the viewer shows the model without anything that needs modes. The deck can be for any solution and does not have to be ready to run: constraints, loads and solution settings are not read. The model checks list undefined grids, properties and materials, unconnected grids, and the cards that are not shown, along with the mass properties. For a model in memory, pass `_nastran_rs.read_bdf_str(text)`.
+Given a `.bdf` file, the viewer shows the model without anything that needs modes. The deck can be for any solution and does not have to be ready to run. The model checks list undefined grids, properties and materials, unconnected grids, and the cards that are not shown, along with the mass properties. For a model in memory, pass `_nastran_rs.read_bdf_str(text)`.
+
+These commands (Cmd+K) solve it:
+
+- **Solve for modes (SOL 103)** solves the deck with its constraints and `EIGRL`, and shows the modes. Without an `EIGRL` card it finds the 10 lowest.
+- **Solution settings** lists the number of modes, frequency range, title and the `PARAM`s `WTMASS`, `COUPMASS`, `AUTOSPC`, `K6ROT` and `GRDPNT`. Changes apply to all subcases from the next solve on. They last while the viewer runs, and the file is never changed.
+- **Reload file** reads the file again after you edit it, and drops the results and changed settings.
+
+From Python, `_nastran_rs.read_bdf_file("wing.bdf").solve({"modes": 20})` does the same.
 
 With results it has all of these:
 

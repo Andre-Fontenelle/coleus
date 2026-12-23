@@ -21,6 +21,7 @@
         <label class="menu-row"><select id="mode" aria-label="Mode"></select><span id="mode-count">Mode</span><output id="mode-text"></output></label>
         <button type="button" id="next-mode" title="Next mode" aria-label="Next mode" disabled><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 1.5 7 5 3.5 8.5"/></svg></button>
       </div>
+      <p id="stale" class="with-action" hidden>Settings changed <button type="button" id="solve-again">Solve again</button></p>
     </section>
     <section class="results">
       <h2>Shape</h2>
@@ -117,6 +118,8 @@
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 6h4l1.5-2.5h5L14 6h4v10.5H2z"/><circle cx="10" cy="11" r="3"/></svg><span role="status">Copy image</span></button>
       <button type="button" id="save-gif" class="action" title="Save one cycle of the motion as an animated GIF">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h16v12H2zM5.5 4v12M14.5 4v12M2 8h3.5M2 12h3.5M14.5 8H18M14.5 12H18"/></svg><span>Save GIF</span></button>
+      <button type="button" id="cancel-solve" class="action" title="Cancel solving; it stops at the end of the current step" hidden>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg><span role="status"></span></button>
       <button type="button" id="show-checks" class="action" aria-expanded="false" aria-controls="checks" title="Show the model checks" hidden>
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 18.5 17h-17zM10 7.5v5M10 14.2v.8"/></svg><span></span></button>
     </div>

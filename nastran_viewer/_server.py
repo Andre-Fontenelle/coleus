@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import re
 import socketserver
+import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, NamedTuple
@@ -30,11 +31,107 @@ class Subcase(NamedTuple):
     file: str = ""
 
 
+def solved_subcases(results: Any) -> list[Subcase]:
+    return [Subcase(r.subcase_id, r.label, r.result) for r in results]
+
+
+class Solver:
+    """Solves the model being shown, in the background, at the request of the page.
+
+    Only for a `RustModel`. It holds the settings that the user changed from those of the deck, and
+    those that the results being shown were solved with.
+    """
+
+    def __init__(self, server: ViewerServer) -> None:
+        self._server = server
+        self._lock = threading.Lock()
+        self._token: Any = None
+        self.status: dict[str, Any] = {"state": "idle"}
+        first = server.subcases[0].result
+        self.model: Any = None if _is_solved(first) else first
+        self.settings: dict[str, Any] = {}
+        self.solved_with: dict[str, Any] | None = None
+
+    def info(self) -> dict[str, Any] | None:
+        if self.model is None:
+            return None
+        error = self.model.setup_error
+        return {
+            "settings": self.settings,
+            "deck": None if error else self.model.settings,
+            "error": _plain(error) if error else None,
+            "stale": self.solved_with not in (None, self.settings),
+            "can_reload": self.model.path is not None,
+        }
+
+    def start(self) -> None:
+        """Does nothing if a solve is running, or if the results are up to date."""
+        import _nastran_rs
+
+        with self._lock:
+            if self.model is None or self._token is not None or self.solved_with == self.settings:
+                return
+            self._token = _nastran_rs.CancellationToken()
+            self.status = {"state": "running", "fraction": 0.0}
+            args = (self.model, self.settings, self._token)
+            threading.Thread(target=self._run, args=args, name="nastran-solve", daemon=True).start()
+
+    def cancel(self) -> None:
+        """The solve stops at the end of its current step."""
+        with self._lock:
+            if self._token is not None:
+                self._token.cancel()
+
+    def change(self, settings: dict[str, Any]) -> None:
+        """Replace the settings that differ from the deck. They count from the next solve on."""
+        with self._lock:
+            if self.model is None:
+                raise ValueError("these results were not solved here")
+            self.model.validate(settings)
+            deck = self.model.settings
+            self.settings = {k: v for k, v in settings.items() if any(v != d for d in deck[k])}
+
+    def reload(self) -> None:
+        """Read the file again, and drop the results and changed settings."""
+        import _nastran_rs
+
+        with self._lock:
+            if self._token is not None:
+                raise ValueError("the model is being solved")
+            if self.model is None or self.model.path is None:
+                raise ValueError("there is no file to read again")
+            path = self.model.path
+            self.model = _nastran_rs.read_bdf_file(path)
+            self._server.subcases = [Subcase(1, "", self.model, path.name)]
+            self.settings, self.solved_with, self.status = {}, None, {"state": "idle"}
+
+    def _run(self, model: Any, settings: dict[str, Any], token: Any) -> None:
+        import _nastran_rs
+
+        def progress(step: int, phase: str, detail: str, fraction: float) -> None:
+            self.status = {"state": "running", "fraction": fraction}
+
+        subcases = None
+        try:
+            subcases = solved_subcases(model.solve(settings, progress=progress, cancel_token=token))
+            status = {"state": "done"}
+        except _nastran_rs.SolveCancelled:
+            status = {"state": "cancelled"}
+        except Exception as e:  # shown in the page
+            status = {"state": "failed", "error": _plain(str(e))}
+        with self._lock:
+            if subcases is not None:
+                self._server.subcases, self.solved_with = subcases, settings
+            self._token = None
+            self.status = status
+
+
 class ViewerServer(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, subcases: list[Subcase]) -> None:
         self.subcases = subcases
+        self.solver = Solver(self)
         # Only these files can be served.
         self.files = {f"/{p.name}": p for p in STATIC.iterdir() if p.suffix in CONTENT_TYPES}
         self.files["/"] = self.files["/index.html"]
@@ -95,6 +192,10 @@ def _checks(r: Any) -> dict[str, Any]:
     }
 
 
+def _plain(message: str) -> str:
+    return re.sub(r"^USER FATAL MESSAGE \d+ \([\w/-]+\): ", "", message)
+
+
 def _is_solved(r: Any) -> bool:
     return hasattr(r, "n_modes")
 
@@ -106,20 +207,19 @@ _ELEMENT = re.compile(
 )
 
 
-def _model_checks(r: Any) -> dict[str, Any]:
+def _model_checks(r: Any, settings: dict[str, Any]) -> dict[str, Any]:
     """What `_checks` reports, as far as it needs no solution, and the grids that are not connected."""
-    checks = r.checks()
+    checks = r.checks(settings)
     missing = [f"{name}: {n} not shown, as this type is not supported." for name, n in r.skipped_cards if _ELEMENT.match(name)]
     return {
         **checks,
-        "warnings": missing + [re.sub(r"^USER FATAL MESSAGE \d+ \(\w+\): ", "", w) for w in checks["warnings"]],
+        "warnings": missing + [_plain(w) for w in checks["warnings"]],
         "skipped": [(name, n) for name, n in r.skipped_cards if not _ELEMENT.match(name)],
         "autospc": [],
-        "wtmass": r.wtmass,
     }
 
 
-def _info(subcases: list[Subcase]) -> dict[str, Any]:
+def _info(subcases: list[Subcase], solver: Solver) -> dict[str, Any]:
     """Subcases, their modes, and which of them share a mesh (`mesh` is a subcase index)."""
     first: dict[int, int] = {}
     out = []
@@ -129,7 +229,7 @@ def _info(subcases: list[Subcase]) -> dict[str, Any]:
             {
                 "id": sc.id,
                 "label": sc.label,
-                "title": r.title or sc.file,
+                "title": r.title if _is_solved(r) else solver.settings.get("title", r.title) or sc.file,
                 "mesh": first.setdefault(r.viewer_info()["model_key"], i),
                 "solved": _is_solved(r),
                 "frequencies": r.frequencies_hz.tolist() if _is_solved(r) else [],
@@ -137,7 +237,7 @@ def _info(subcases: list[Subcase]) -> dict[str, Any]:
                 "mass_percent": _mass_percent(r) if _is_solved(r) else [],
             }
         )
-    return {"subcases": out}
+    return {"subcases": out, "model": solver.info()}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -160,11 +260,49 @@ class _Handler(BaseHTTPRequestHandler):
     def _send_json(self, obj: object, status: int = 200) -> None:
         self._send(status, json.dumps(obj).encode(), "application/json")
 
-    def do_GET(self) -> None:
+    def _is_local(self) -> bool:
         # Another site can point its own host name at 127.0.0.1; refuse to answer to it.
         port = self.server.server_port
-        if self.headers.get("Host") not in (f"127.0.0.1:{port}", f"localhost:{port}"):
-            return self._send_json({"error": "unexpected Host header"}, 403)
+        if self.headers.get("Host") in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            return True
+        self._send_json({"error": "unexpected Host header"}, 403)
+        return False
+
+    def do_POST(self) -> None:
+        self.close_connection = True  # a body may be left unread
+        if not self._is_local():
+            return
+        # Browsers name the site a request comes from; only the viewer's own page may start anything.
+        if self.headers.get("Origin") != f"http://{self.headers['Host']}":
+            return self._send_json({"error": "unexpected Origin header"}, 403)
+        solver = self.server.solver
+        try:
+            if self.path == "/api/solve":
+                solver.start()
+            elif self.path == "/api/solve/cancel":
+                solver.cancel()
+            elif self.path == "/api/settings":
+                solver.change(self._read_settings())
+            elif self.path == "/api/reload":
+                solver.reload()
+            else:
+                return self._send_json({"error": f"no such page: {self.path}"}, 404)
+        except Exception as e:  # shown in the page
+            return self._send_json({"error": _plain(str(e))}, 400)
+        self._send_json(solver.status if self.path.startswith("/api/solve") else _info(self.server.subcases, solver))
+
+    def _read_settings(self) -> dict[str, Any]:
+        size = int(self.headers.get("Content-Length", 0))
+        if not 0 < size <= 10_000:
+            raise ValueError("unexpected size of the settings")
+        settings = json.loads(self.rfile.read(size))
+        if not isinstance(settings, dict):
+            raise ValueError("the settings must be an object")
+        return settings
+
+    def do_GET(self) -> None:
+        if not self._is_local():
+            return
         try:
             self._route()
         except (BrokenPipeError, ConnectionResetError):
@@ -180,7 +318,9 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, path.read_bytes(), CONTENT_TYPES[path.suffix])
         subcases = self.server.subcases
         if url.path == "/api/info":
-            return self._send_json(_info(subcases))
+            return self._send_json(_info(subcases, self.server.solver))
+        if url.path == "/api/solve":
+            return self._send_json(self.server.solver.status)
         m = re.fullmatch(r"/api/(\d+)/(tables|checks|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)
         if not m or (m[3] is None) != (m[2] in ("tables", "checks", "mesh")):
             raise KeyError(f"no such page: {url.path}")
@@ -189,7 +329,7 @@ class _Handler(BaseHTTPRequestHandler):
             info = res.viewer_info()
             return self._send_json({k: info[k] for k in ("types", "sections", "properties")})
         if what == "checks":
-            return self._send_json(_checks(res) if _is_solved(res) else _model_checks(res))
+            return self._send_json(_checks(res) if _is_solved(res) else _model_checks(res, self.server.solver.settings))
         if what == "element":
             if arg >= 2**32:
                 raise KeyError(f"no element with ID {arg}")

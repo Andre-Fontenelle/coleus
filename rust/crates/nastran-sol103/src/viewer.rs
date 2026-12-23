@@ -671,7 +671,7 @@ impl ViewerHandle {
         let mut failed = failed.into_inner().unwrap_or_else(PoisonError::into_inner);
         failed.sort_unstable();
         summarize(&mut out.warnings, failed.into_iter().map(|(_, text)| text).collect());
-        match compute_gpwg(model, &geom, &uset, &m_gg) {
+        match compute_gpwg(model, &self.params, &geom, &uset, &m_gg) {
             Ok(g) => out.mass = Some(g),
             Err(e) => out.warnings.push(e.to_string()),
         }

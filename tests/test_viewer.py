@@ -9,6 +9,7 @@ import signal
 import struct
 import subprocess
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -393,6 +394,134 @@ def test_model_only_of_an_unfinished_deck() -> None:
     assert checks["unconnected"] == [5] and checks["skipped"] == [["FORCE", 2]]
     for part, warning in zip(("CQUAD8: 1 not shown", "CTRIA3 3 references undefined GRID 99", "undefined material 9", "PSHELL/PCOMP 8"), checks["warnings"], strict=True):
         assert part in warning and "FATAL" not in warning
+
+
+def post(url: str, body: object = None, **headers: str) -> tuple[int, dict]:
+    host = url.split("/")[2]
+    c = http.client.HTTPConnection(host)
+    data = None if body is None else json.dumps(body)
+    c.request("POST", "/" + url.split("/", 3)[3], data, {"Origin": f"http://{host}", **headers})
+    r = c.getresponse()
+    out = r.status, json.loads(r.read())
+    c.close()
+    return out
+
+
+def wait_for_solve(url: str) -> dict:
+    for _ in range(600):
+        status = json.loads(get(url + "api/solve")[2])
+        if status["state"] != "running":
+            return status
+        time.sleep(0.05)
+    raise AssertionError("still solving")
+
+
+def test_solve_from_the_page(solved) -> None:
+    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+        assert json.loads(get(viewer.url + "api/solve")[2]) == {"state": "idle"}
+        # No other site can start it.
+        assert post(viewer.url + "api/solve", Origin="http://evil.example")[0] == 403
+        assert post(viewer.url + "api/solve", Host="evil.example")[0] == 403
+        assert post(viewer.url + "api/nope")[0] == 404
+        assert json.loads(get(viewer.url + "api/solve")[2]) == {"state": "idle"}
+        assert post(viewer.url + "api/solve")[0] == 200
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        info = json.loads(get(viewer.url + "api/info")[2])["subcases"]
+        assert [s["id"] for s in info] == [1, 2, 3] and all(s["solved"] for s in info)
+        for s, sc in zip(info, solved["shells"], strict=True):
+            assert np.allclose(s["frequencies"], sc.result.frequencies_hz, rtol=1e-9, atol=1e-3)
+        assert post(viewer.url + "api/solve")[1] == {"state": "done"}  # not again
+
+
+def test_solve_reports_errors_and_keeps_the_model() -> None:
+    with nastran_viewer.show(_nastran_rs.read_bdf_str(UNFINISHED), block=False, open_browser=False) as viewer:
+        post(viewer.url + "api/solve")
+        status = wait_for_solve(viewer.url)
+        assert status["state"] == "failed" and "FATAL" not in status["error"] and status["error"]
+        assert not json.loads(get(viewer.url + "api/info")[2])["subcases"][0]["solved"]
+
+
+def test_model_solve_without_eigrl_and_cancelled() -> None:
+    deck = (DECKS / "viewer_solids.bdf").read_text()
+    deck = "\n".join(line for line in deck.splitlines() if not line.startswith(("EIGRL", "METHOD")))
+    model = _nastran_rs.read_bdf_str(deck)
+    result = model.solve()[0].result
+    assert result.n_modes == 10 and any("No EIGRL" in w for w in result.warnings)
+    token = _nastran_rs.CancellationToken()
+    token.cancel()
+    with pytest.raises(_nastran_rs.SolveCancelled):
+        model.solve(cancel_token=token)
+
+
+def test_model_settings() -> None:
+    model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
+    assert model.setup_error is None
+    deck = model.settings
+    assert len(set(deck["k6rot"])) > 1  # one value per subcase
+    assert all(len(v) == 3 for v in deck.values())
+    plain = model.solve()
+    again = model.solve({"title": "Other", "modes": 3, "k6rot": 0.0, "wtmass": 4.0, "coupmass": True})
+    assert all(sc.result.n_modes == 3 and sc.result.title.startswith("Other") for sc in again)
+    assert all(sc.result.wtmass == 4.0 for sc in again)
+    assert model.settings == deck  # the deck keeps its values
+    assert [sc.result.n_modes for sc in model.solve()] == [sc.result.n_modes for sc in plain]
+    # Only the mass factor changed: frequencies go with 1 / sqrt(WTMASS).
+    factor = deck["wtmass"][0]
+    heavy = model.solve({"wtmass": 4 * factor})[0].result.frequencies_hz
+    f = plain[0].result.frequencies_hz
+    n = min(len(f), len(heavy))
+    assert np.allclose(heavy[:n], f[:n] / 2, rtol=1e-6, atol=1e-2)
+    for bad in (
+        {"modes": 0}, {"modes": 2.5}, {"modes": None, "v2": None}, {"v1": 9.0, "v2": 1.0}, {"wtmass": 0.0},
+        {"wtmass": math.nan}, {"k6rot": -1.0}, {"grdpnt": 999999}, {"autospc": "yes"}, {"nope": 1},
+    ):
+        with pytest.raises(ValueError):
+            model.validate(bad)
+
+
+def test_settings_and_solving_again(tmp_path) -> None:
+    path = tmp_path / "deck.bdf"
+    path.write_text((DECKS / "viewer_solids.bdf").read_text())
+    with nastran_viewer.show(path, block=False, open_browser=False) as viewer:
+        def info() -> dict:
+            return json.loads(get(viewer.url + "api/info")[2])
+
+        deck = info()["model"]["deck"]
+        assert post(viewer.url + "api/settings", {"modes": 2}, Origin="http://evil.example")[0] == 403
+        status, answer = post(viewer.url + "api/settings", {"modes": 2, "wtmass": deck["wtmass"][0]})
+        assert status == 200 and answer["model"]["settings"] == {"modes": 2}  # the other is as in the deck
+        assert not answer["model"]["stale"]  # nothing solved yet
+        status, answer = post(viewer.url + "api/settings", {"modes": -1})
+        assert status == 400 and "modes" in answer["error"]
+        assert info()["model"]["settings"] == {"modes": 2}
+        for body in ([1], None):
+            assert post(viewer.url + "api/settings", body)[0] == 400
+
+        path.write_text("broken")  # solving does not read the file
+        post(viewer.url + "api/solve")
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        assert len(info()["subcases"][0]["frequencies"]) == 2 and not info()["model"]["stale"]
+
+        assert post(viewer.url + "api/settings", {"modes": 4})[1]["model"]["stale"]
+        assert len(info()["subcases"][0]["frequencies"]) == 2  # until solved again
+        post(viewer.url + "api/solve")
+        wait_for_solve(viewer.url)
+        assert len(info()["subcases"][0]["frequencies"]) == 4 and not info()["model"]["stale"]
+
+        assert post(viewer.url + "api/reload")[0] == 400
+        assert info()["subcases"][0]["solved"]  # kept, as the file cannot be read
+        path.write_text("GRID,1,,0.,0.,0.\nGRID,2,,1.,0.,0.\nCONM2,1,1,,2.\n")
+        status, answer = post(viewer.url + "api/reload")
+        assert status == 200 and not answer["subcases"][0]["solved"] and answer["model"]["settings"] == {}
+
+
+def test_settings_change_the_mass_checks() -> None:
+    model = _nastran_rs.read_bdf_file(DECKS / "viewer_solids.bdf")
+    before, after = model.checks(), model.checks({"wtmass": 7.0, "grdpnt": 1})
+    assert (before["wtmass"], after["wtmass"]) == (model.settings["wtmass"][0], 7.0)
+    # In input units and about the center of gravity, so neither changes these.
+    assert after["mass"] == pytest.approx(before["mass"])
+    assert np.allclose(after["cg"], before["cg"]) and np.allclose(after["inertia"], before["inertia"])
 
 
 def test_show_takes_a_path(tmp_path) -> None:

@@ -233,11 +233,32 @@ class RustModel:
         """Packed element table, grids and display topology."""
     def element_info(self, eid: int) -> dict[str, Any]:
         """Element, property and material values of element `eid`; `KeyError` if there is none."""
-    def checks(self) -> dict[str, Any]:
+    def checks(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         """Warnings, mass properties in input units (`None` if unknown) and unconnected grids."""
+    @property
+    def path(self) -> Path | None:
+        """File the model was read from, if any."""
+    @property
+    def setup_error(self) -> str | None:
+        """Why the deck cannot be solved, as far as known from reading it."""
+    @property
+    def settings(self) -> dict[str, list[Any]]:
+        """Values in the deck, one per subcase, of all that `solve` can change: `title`, `modes`
+        (ND), `v1`, `v2`, `wtmass`, `coupmass` (coupled or not), `autospc`, `k6rot`, `grdpnt`."""
+    def validate(self, settings: dict[str, Any]) -> None:
+        """Raise `ValueError` if `solve` would not accept `settings`."""
+    def solve(
+        self,
+        settings: dict[str, Any] | None = None,
+        *,
+        progress: _Progress | None = None,
+        cancel_token: CancellationToken | None = None,
+    ) -> list[RustSubcaseResult]:
+        """Solve the deck as it was read for its modes; the 10 lowest if it has no `EIGRL`.
+        `settings` replaces values of the deck in all subcases."""
 
 def read_bdf_file(path: _StrPath) -> RustModel:
-    """Read the model of a `.bdf` file for any solution, without its constraints and loads."""
+    """Read the model of a `.bdf` file for any solution. It does not have to be ready to solve."""
 
 def read_bdf_str(content: str, *, base_dir: _StrPath | None = None) -> RustModel:
     """Read the model of an in-memory `.bdf` string (`base_dir` resolves relative `INCLUDE`)."""

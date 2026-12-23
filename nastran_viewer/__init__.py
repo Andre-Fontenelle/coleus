@@ -11,7 +11,7 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from ._server import Subcase, ViewerServer
+from ._server import Subcase, ViewerServer, solved_subcases
 
 __all__ = ["Viewer", "show"]
 
@@ -36,6 +36,7 @@ class Viewer:
         if self._closed.is_set():
             return
         self._closed.set()
+        self._server.solver.cancel()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()
@@ -76,7 +77,7 @@ def _subcases(results: object) -> list[Subcase]:
         )
     if not results:
         raise ValueError("no subcases to show")
-    return [Subcase(r.subcase_id, r.label, r.result) for r in results]
+    return solved_subcases(results)
 
 
 def show(results: object, *, block: bool = True, open_browser: bool = True) -> Viewer | None:
@@ -84,7 +85,7 @@ def show(results: object, *, block: bool = True, open_browser: bool = True) -> V
 
     `results` is one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. Given the
     path of a .bdf file, or a `RustModel` from `read_bdf_file` / `read_bdf_str`, it shows the model
-    without solving it.
+    without solving it, which can then be done from the page.
     By default this blocks until Ctrl-C. With `block=False` it returns a `Viewer` with `.url`
     and `.close()`; the viewer also stops when the Python process ends.
     """

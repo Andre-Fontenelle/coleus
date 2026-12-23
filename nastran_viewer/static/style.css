@@ -137,6 +137,9 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #commands > div { display: flex; align-items: center; gap: 12px; padding: 6px 9px; border-radius: 5px; cursor: pointer; }
 #commands [aria-selected="true"] { background: #2c4a63; }
 #commands .title { flex: 1; }
+#palette p.error { color: #ff9d5c; }
+#commands .changed .detail { color: #ffd479; }
+#stale { margin: 6px 0 0; color: #ffd479; }
 #commands .detail { color: var(--muted); font-variant-numeric: tabular-nums; }
 #view { position: relative; flex: 1; min-width: 0; overflow: hidden; }
 #view > canvas { position: absolute; inset: 0; display: block; touch-action: none; }
@@ -164,7 +167,9 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #busy { top: 12px; left: 50%; transform: translateX(-50%); }
 #busy::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 8px; vertical-align: -1px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-#error { top: 52px; left: 12px; right: 140px; border-color: #d6604d; }
+/* Below the buttons in the corner. */
+#error { top: 94px; left: 12px; right: 140px; border-color: #d6604d; }
+#error:not([hidden]) { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
 #info { top: 150px; right: 12px; width: 290px; max-height: calc(100% - 162px); overflow-y: auto; }
 #info strong { font-size: 14px; }
 #info h2, #checks h2 { margin: 10px 0 2px; }

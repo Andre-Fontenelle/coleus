@@ -334,7 +334,7 @@ fn audit_07_free_field_large_format_keeps_every_field() {
         "GRID*,50,0,1.,2.,*A\n*A,3.,0\n",
         "GRID*   50              0               1.              2.\n*       3.              0\n",
     ] {
-        let g = nastran_bdf::parse_bdf_str(&deck("", card), None).unwrap().base_model.grids;
+        let g = nastran_bdf::parse_bdf_str(&deck("", card), None).unwrap().base_model.grids.clone();
         assert_eq!((g.x[0], g.y[0], g.z[0]), (1.0, 2.0, 3.0), "{card}");
     }
 }

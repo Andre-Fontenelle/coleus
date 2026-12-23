@@ -3,7 +3,7 @@
 //! immediately after `GPWG` (when `m = empty`) or `MCE2`.
 
 use faer::{Mat, Side};
-use nastran_core::{Model, NastranError, ResolvedGeometry, USetTable};
+use nastran_core::{Model, ModelParams, NastranError, ResolvedGeometry, USetTable};
 use nastran_elements::skew3;
 use nastran_linalg::{SymCsc, symmetrize_dense};
 
@@ -160,14 +160,16 @@ impl GpwgResult {
     }
 }
 
-/// Build `D_g` (`ng x 6`) about `ref_point` and compute `GPWG` + `V_M = M_gg * D_g`.
+/// Build `D_g` (`ng x 6`) about `ref_point` and compute `GPWG` + `V_M = M_gg * D_g`. `params` are
+/// those that `m_gg` was assembled with.
 pub fn compute_gpwg(
     model: &Model,
+    params: &ModelParams,
     geom: &ResolvedGeometry,
     uset: &USetTable,
     m_gg: &SymCsc<u32>,
 ) -> Result<GpwgResult, NastranError> {
-    let ref_point = resolve_grdpnt(model.params.grdpnt, geom)?;
+    let ref_point = resolve_grdpnt(params.grdpnt, geom)?;
 
     let ng = uset.ng;
     let mut d_g = Mat::<f64>::zeros(ng, 6);
@@ -226,7 +228,7 @@ pub fn compute_gpwg(
     m_gg.spmv_dense(d_g.as_ref(), v_m.as_mut());
 
     // M_0 = D_g^T * (V_M / wtmass) in input weight/mass units per MSC Nastran GPWG
-    let inv_wt = 1.0 / model.params.wtmass;
+    let inv_wt = 1.0 / params.wtmass;
     let m0_mat = symmetrize_dense((d_g.transpose() * &v_m).as_ref());
     let mut m0 = [[0.0f64; 6]; 6];
     for i in 0..6 {

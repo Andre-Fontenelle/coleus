@@ -25,6 +25,7 @@ pub mod lexer;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use nastran_core::{
     CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CoordCard, CoordKind,
@@ -51,19 +52,24 @@ pub fn parse_bdf_str(content: &str, base_dir: Option<&Path>) -> Result<DeckReque
     parse_lines_to_deck(&lines)
 }
 
-/// The model of a deck that is only looked at, not solved.
-#[derive(Clone, Debug)]
+/// The model of a deck, which can be looked at even if the deck cannot be solved.
+#[derive(Debug)]
 pub struct ModelOnly {
     /// `TITLE` of the deck, or empty.
     pub title: String,
-    pub model: Model,
+    pub model: Arc<Model>,
+    /// `PARAM`s of the first subcase.
+    pub params: ModelParams,
     pub warnings: Vec<String>,
     /// Bulk Data cards that are not supported, with the number of each, by name.
     pub skipped: Vec<(String, usize)>,
+    /// The deck with its constraints and solution settings, or what is wrong with them. It shares
+    /// `model`.
+    pub deck: Result<DeckRequest, NastranError>,
 }
 
-/// Read only what describes the model. Constraints, loads and solution settings are left out, so
-/// decks for other solutions, or with an incomplete setup, can be read as well.
+/// Read a model for display. Errors in what does not describe the model itself end up in
+/// [`ModelOnly::deck`], so decks for other solutions, or with an incomplete setup, can be read as well.
 pub fn parse_bdf_file_model(path: &Path) -> Result<ModelOnly, NastranError> {
     parse_lines_to_model(&read_file_lines_with_includes(path)?)
 }
@@ -108,11 +114,16 @@ fn parse_lines_to_model(lines: &[(usize, String)]) -> Result<ModelOnly, NastranE
         }
         name.is_none()
     });
-    let mut model = deck.base_model;
-    model.params = deck.subcases[0].params;
+    let full = parse_lines_to_deck(lines);
+    let (model, params) = match &full {
+        Ok(d) => (d.base_model.clone(), d.subcases[0].params),
+        Err(_) => (deck.base_model, deck.subcases[0].params),
+    };
     Ok(ModelOnly {
         title: if has_title { deck.title } else { String::new() },
         model,
+        params,
+        deck: full,
         warnings: deck.parse_warnings,
         skipped: skipped.into_iter().collect(),
     })
@@ -129,7 +140,7 @@ pub fn parse_bdf_file_single(path: &Path) -> Result<Model, NastranError> {
 
 /// Materialize a specific [`SubcaseSpec`] on top of `deck.base_model` into a ready-to-solve [`Model`].
 pub fn materialize_subcase_model(deck: &DeckRequest, sc: &SubcaseSpec) -> Model {
-    let mut m = deck.base_model.clone();
+    let mut m = Model::clone(&deck.base_model);
     m.title = if sc.label.is_empty() {
         deck.title.clone()
     } else {
@@ -501,7 +512,7 @@ fn lexed_to_deck(lexed: LexedDeck) -> Result<DeckRequest, NastranError> {
     Ok(DeckRequest {
         title: cc.title,
         sol: lexed.sol,
-        base_model: base,
+        base_model: base.into(),
         subcases,
         parse_warnings: warnings,
     })

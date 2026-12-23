@@ -2,8 +2,8 @@
 
 export const NONE = 0xffffffff;
 
-async function request(url) {
-  const res = await fetch(url);
+async function request(url, options) {
+  const res = await fetch(url, options);
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error ?? `${url}: HTTP ${res.status}`);
@@ -12,6 +12,11 @@ async function request(url) {
 }
 
 export const getJson = async (url) => (await request(url)).json();
+export const postJson = async (url, body) => (await request(url, { method: "POST", body: body && JSON.stringify(body) })).json();
+
+/** Whether two meshes from `loadMesh` are the same in every number. */
+export const sameMesh = (a, b) => JSON.stringify(a.properties) === JSON.stringify(b.properties) && Object.keys(a).every((key) =>
+  !ArrayBuffer.isView(a[key]) || (a[key].length === b[key].length && a[key].every((v, i) => v === b[key][i])));
 
 /** Layout: see `ViewerData::pack` in viewer.rs. */
 function decodeMesh(buf, sections) {

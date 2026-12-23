@@ -2,7 +2,7 @@
 
 import * as THREE from "three";
 import { compose, download, drawLegend } from "./capture.js";
-import { NONE, getJson, loadEnergy, loadMesh, loadMode } from "./data.js";
+import { NONE, getJson, loadEnergy, loadMesh, loadMode, postJson, sameMesh } from "./data.js";
 import { Gif } from "./gif.js";
 import { createPalette, describeKeys } from "./palette.js";
 import { COLOR, FLAT, RAMPS, SceneView } from "./scene.js";
@@ -47,6 +47,13 @@ const current = () => state.info.subcases[state.subcase];
 const isSolved = () => state.info !== null && current().solved;
 const isRigid = () => current().rigid[state.mode];
 
+function showError(e) {
+  const text = e instanceof TypeError ? "The viewer is no longer running." : e.message;
+  const close = el("button", { type: "button", textContent: "×", ariaLabel: "Close", onclick: () => { $("error").hidden = true; } });
+  $("error").replaceChildren(el("span", { textContent: text }), close);
+  $("error").hidden = false;
+}
+
 // ---- loading ------------------------------------------------------------------------------
 
 /** Run a loading step; its result is dropped if a newer step started meanwhile. */
@@ -61,8 +68,7 @@ async function load(text, step) {
     if (!stale()) $("error").hidden = true;
   } catch (e) {
     if (!stale()) {
-      $("error").textContent = e instanceof TypeError ? "The viewer is no longer running." : e.message;
-      $("error").hidden = false;
+      showError(e);
     }
   } finally {
     clearTimeout(timer);
@@ -111,7 +117,7 @@ function showModes() {
   $("mode").replaceChildren(...frequencies.map((f, i) =>
     el("option", { value: i, textContent: `${i + 1}: ${short(f)} Hz${rigid[i] ? " (rigid body)" : ""}` })));
   state.mode = Math.min(state.mode, Math.max(0, frequencies.length - 1));
-  $("title").textContent = current().title || "NASTRAN viewer";
+  showTitle();
   $("subcase-text").textContent = $("subcase").selectedOptions[0].textContent;
   for (const part of document.querySelectorAll(".results")) part.hidden = !isSolved();
   $("save-gif").hidden = !isSolved();
@@ -135,6 +141,143 @@ function setMode(mode) {
   state.mode = mode;
   showMode();
   refresh();
+}
+
+// ---- solving -------------------------------------------------------------------------------
+
+/** Solves the model on the server and shows its modes. The model can be used meanwhile. */
+async function solve(start = true) {
+  const button = $("cancel-solve"), label = button.querySelector("span");
+  if (isSolving()) return;
+  let ran = start;
+  try {
+    let status = await (start ? postJson("/api/solve") : getJson("/api/solve"));
+    if (start) $("error").hidden = true;
+    button.disabled = false;
+    while (status.state === "running") {
+      ran = true;
+      button.hidden = false;
+      label.textContent = button.disabled ? "Cancelling…" : `Solving… ${Math.round(100 * status.fraction)} %`;
+      await new Promise((resolve) => { setTimeout(resolve, 300); });
+      status = await getJson("/api/solve");
+    }
+    if (status.state === "failed" && ran) throw new Error(`Not solved: ${status.error}`);
+    if (status.state === "done" && ran) await showModel(await getJson("/api/info"));
+  } catch (e) {
+    showError(e);
+  } finally {
+    button.hidden = true;
+  }
+}
+
+const isSolving = () => !$("cancel-solve").hidden;
+
+async function cancelSolve() {
+  $("cancel-solve").disabled = true;
+  $("cancel-solve").querySelector("span").textContent = "Cancelling…";
+  await postJson("/api/solve/cancel").catch(() => {}); // `solve` notices if the server is gone
+}
+
+/** Replaces what is shown, after solving or reading the file again. */
+async function showModel(info) {
+  const mesh = await loadMesh(0);
+  state.meshes.clear();
+  // Normally it is the same, and keeping it leaves the camera, groups and selection as they are.
+  state.meshes.set(0, state.mesh && sameMesh(state.mesh, mesh) ? state.mesh : mesh);
+  state.checks.clear();
+  state.marked.clear();
+  Object.assign(state, { info, subcase: Math.min(state.subcase, info.subcases.length - 1), shape: null, energy: null });
+  if (!isSolved()) $("overview").hidden = true;
+  showSubcases();
+  await refresh();
+  const { element, grid } = state.selection ?? {};
+  if (state.selection) select(grid === undefined ? { element } : { grid }); // its properties may have changed
+}
+
+async function reloadFile() {
+  try {
+    await showModel(await postJson("/api/reload"));
+    $("error").hidden = true;
+  } catch (e) {
+    showError(e);
+  }
+}
+
+// ---- solution settings -----------------------------------------------------------------------
+
+/** Keeps `settings`, which differ from the deck, for the next solve. Throws if they are not valid. */
+async function changeSettings(settings) {
+  const info = await postJson("/api/settings", settings);
+  state.info.model = info.model;
+  if (!isSolved()) {
+    // The rest of `info` can be about newer results, which `solve` is about to show.
+    if (!info.subcases[0].solved) state.info.subcases[0].title = info.subcases[0].title;
+    state.checks.clear();
+    state.marked.clear();
+    loadChecks();
+  }
+  showTitle();
+}
+
+/** A number as typed, also in the form 2.59-4. */
+function parseNumber(typed) {
+  const text = typed.trim().replace(/^([+-]?[\d.]+)([+-]\d+)$/, "$1e$2").replace(/d/i, "e");
+  if (text === "" || !Number.isFinite(Number(text))) throw new Error(`"${typed}" is not a number.`);
+  return Number(text);
+}
+
+/** The palette's list of settings, each with its value and, if changed, that of the deck. */
+function settingOptions() {
+  const { settings, deck } = state.info.model;
+  const inDeck = (key) => (deck[key].every((v) => v === deck[key][0]) ? deck[key][0] : undefined);
+  const value = (key) => (key in settings ? settings[key] : inDeck(key));
+  const setting = (title, key, words, format, how) => {
+    const show = (v) => (v === undefined ? "varies by subcase" : format(v));
+    const save = (v) => changeSettings({ ...state.info.model.settings, [key]: v }).catch((e) => {
+      throw new Error(e.message.replace(`${key} must`, `${title} must`));
+    });
+    return {
+      title, words, changed: () => key in settings,
+      detail: key in settings ? `${show(value(key))}  (file: ${show(inDeck(key))})` : show(value(key)),
+      ...how(save, value(key)),
+    };
+  };
+  const typed = (hint, parse = parseNumber) => (save, now) => ({
+    input: { hint, value: () => (now === undefined || now === null ? "" : String(now)), save: (text) => save(parse(text)) },
+  });
+  const toggled = (save, now) => ({ stay: true, run: () => save(!now) });
+  const orNothing = (text) => (text.trim() === "" ? null : parseNumber(text));
+  const hertz = (v) => (v === null ? "no limit" : `${num(v)} Hz`);
+  const cut = (v) => (v.length > 28 ? `${v.slice(0, 27)}…` : v || "none");
+  return [
+    { title: "Solve now", words: "run", available: canSolve, run: () => solve() },
+    setting("Number of modes", "modes", "eigrl nd roots", (v) => (v === null ? "all in range" : String(v)), typed("The lowest ones are found (EIGRL ND). Leave it empty for all in the frequency range.", orNothing)),
+    setting("Lowest frequency", "v1", "eigrl v1 range", hertz, typed("In Hz (EIGRL V1). Leave it empty for no limit.", orNothing)),
+    setting("Highest frequency", "v2", "eigrl v2 range", hertz, typed("In Hz (EIGRL V2). Leave it empty for no limit.", orNothing)),
+    setting("Mass factor", "wtmass", "param wtmass weight", num, typed("Masses are multiplied by it (PARAM,WTMASS).")),
+    setting("Mass matrix", "coupmass", "param coupmass lumped coupled consistent", (v) => (v ? "Coupled" : "Lumped"), toggled),
+    setting("Fix directions without stiffness", "autospc", "param autospc", (v) => (v ? "On" : "Off"), toggled),
+    setting("Shell drilling stiffness", "k6rot", "param k6rot", num, typed("PARAM,K6ROT.")),
+    setting("Mass reference point", "grdpnt", "param grdpnt grid", (v) => (v > 0 ? `Grid #${v}` : "Origin"), typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT).")),
+    setting("Title", "title", "name", cut, typed("Shown at the top of the page.", (text) => text.trim())),
+    { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).length > 0, run: () => changeSettings({}) },
+  ];
+}
+
+/** Whether there is a model that was not solved yet with the current settings. */
+const canSolve = () => state.info !== null && state.info.model !== null && !isSolving() && (!isSolved() || state.info.model.stale);
+
+/** Title of the page, and whether the results are out of date. */
+function showTitle() {
+  $("title").textContent = current().title || "NASTRAN viewer";
+  $("stale").hidden = !state.info.model?.stale;
+}
+
+function showSubcases() {
+  const { subcases } = state.info;
+  $("subcase").replaceChildren(...subcases.map((s, i) => el("option", { value: i, textContent: s.label ? `${s.id}: ${s.label}` : s.id })));
+  $("subcase-row").hidden = subcases.length < 2;
+  showModes();
 }
 
 // ---- mode overview ---------------------------------------------------------------------------
@@ -559,8 +702,7 @@ async function select(hit) {
       }
     }
   } catch (e) {
-    $("error").textContent = e instanceof TypeError ? "The viewer is no longer running." : e.message;
-    $("error").hidden = false;
+    showError(e);
   }
 }
 
@@ -1084,6 +1226,8 @@ $("cut-position").oninput = applyCut;
 $("close-cut").onclick = () => { toggleCut(false); $("open-palette").focus(); };
 $("flip-cut").onclick = () => { state.cut.sign *= -1; applyCut(); };
 for (const input of document.querySelectorAll('input[name="cut-axis"]')) input.onchange = () => { faceCut(); applyCut(); };
+$("cancel-solve").onclick = cancelSolve;
+$("solve-again").onclick = () => solve();
 $("show-checks").onclick = () => togglePanel("checks");
 for (const id of ["overview", "checks"]) $(`close-${id}`).onclick = () => { openPanel(null); $("open-palette").focus(); };
 $("color").onchange = () => {
@@ -1123,6 +1267,19 @@ const lookFrom = (direction) => { flight = null; view.view(direction); relabel()
 
 /** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
 const COMMANDS = [
+  {
+    title: () => (isSolving() ? "Cancel solving" : "Solve for modes (SOL 103)"), words: "run analysis sol 103 normal modes eigenvalues frequencies solver",
+    available: () => hasMesh() && (isSolving() || canSolve()), run: () => (isSolving() ? cancelSolve() : solve()),
+  },
+  {
+    title: "Solution settings", words: "parameters param eigrl modes frequency wtmass coupmass autospc k6rot grdpnt title",
+    available: () => hasMesh() && Boolean(state.info.model?.deck), options: settingOptions,
+  },
+  {
+    title: "Solution settings", words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info.model?.error),
+    run: () => showError(new Error(`This deck cannot be solved: ${state.info.model.error}`)),
+  },
+  { title: "Reload file", words: "read again open bdf refresh", available: () => hasMesh() && !isSolving() && Boolean(state.info.model?.can_reload), run: reloadFile },
   { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved(), run: () => togglePanel("overview") },
   { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: hasMesh, run: () => togglePanel("checks") },
   { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && !isRigid(), run: findHighestEnergy },
@@ -1180,9 +1337,9 @@ requestAnimationFrame(frame);
 
 await load("Loading…", async () => {
   state.info = await getJson("/api/info");
-  $("subcase").replaceChildren(...state.info.subcases.map((s, i) =>
-    el("option", { value: i, textContent: s.label ? `${s.id}: ${s.label}` : s.id })));
-  $("subcase-row").hidden = state.info.subcases.length < 2;
-  showModes();
+  showSubcases();
 });
-if (state.info) refresh();
+if (state.info) {
+  refresh();
+  if (state.info.model) solve(false); // the page may have been reloaded meanwhile
+}

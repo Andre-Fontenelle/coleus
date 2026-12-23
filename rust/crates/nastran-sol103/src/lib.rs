@@ -342,7 +342,7 @@ fn materialize_subcase(
     sc: &SubcaseSpec,
     strict: bool,
 ) -> Result<(Model, Vec<String>), NastranError> {
-    let mut m = deck.base_model.clone();
+    let mut m = Model::clone(&deck.base_model);
     m.title = if sc.label.is_empty() {
         deck.title.clone()
     } else {
@@ -553,7 +553,7 @@ fn assemble_steps1_to_4(
 
     prog.checkpoint(token, 3, "GPWG", String::new(), 0.15)?;
     // Step 3 GPWG: compute V_M = M_gg * D_g (48 MB at 1M DOFs) & M_0 so M_gg can be dropped!
-    let gpwg = gpwg::compute_gpwg(model, &geom, &uset, &m_gg)?;
+    let gpwg = gpwg::compute_gpwg(model, &model.params, &geom, &uset, &m_gg)?;
     recorder.record_note(3, format!("GPWG total_mass={:.6}", gpwg.total_mass));
     prog.checkpoint(token, 4, "MCE1/MCE2", format!("m={}", uset.m_set.len()), 0.20)?;
 

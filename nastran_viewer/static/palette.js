@@ -1,14 +1,19 @@
 // Command palette and keyboard shortcuts.
 //
-// A command is `{ title, run, options, keys, words, detail, available }`. It needs a title, and either
-// `run` or `options`:
+// A command is `{ title, run, options, input, stay, keys, words, detail, changed, available }`. It needs
+// a title, and one of `run`, `options` and `input`:
 //   title      text in the list, or a function that returns it
 //   run        called without arguments
-//   options    commands to choose from in a second list, which may have shortcuts of their own
+//   options    commands to choose from in a second list, which may have shortcuts of their own, or a
+//              function that returns them
+//   input      asks for a text: `{ value, hint, save }`, with functions for the text to start from and
+//              for what to do with the new one. If `save` throws, its message is shown instead of closing.
+//   stay       true to keep the list open after `run`, for example to change more
 //   keys       shortcut such as "Mod+Shift+O"; "Mod" is Cmd on a Mac and Ctrl elsewhere. The last
 //              part is a `KeyboardEvent.key`. Setting it is all it takes to add a shortcut.
 //   words      more words to find it by
-//   detail     text at the right of the title
+//   detail     text at the right of the title, or a function that returns it
+//   changed    function that returns true to highlight the detail
 //   available  function that returns false while the command cannot be used
 
 const MAC = /^(Mac|iP)/.test(navigator.platform);
@@ -53,6 +58,8 @@ export function createPalette(dialog, commands, search, openKeys) {
   const placeholder = input.placeholder;
   let shown = [], active = 0;
   let parent = null; // the command whose options are listed
+  let asking = null; // the command whose input is being typed
+  let busy = false;
 
   const activate = (i) => {
     active = i;
@@ -61,26 +68,59 @@ export function createPalette(dialog, commands, search, openKeys) {
     if (shown.length) input.setAttribute("aria-activedescendant", `command-${i}`);
     else input.removeAttribute("aria-activedescendant");
   };
+  const say = (message, error = false) => {
+    none.textContent = message;
+    none.className = error ? "error" : "";
+    none.hidden = false;
+  };
   /** Lists the options of `command`, or all commands if it is null. */
-  const show = (command) => {
+  const show = (command, selected = 0) => {
     parent = command;
+    asking = null;
     input.value = "";
     input.placeholder = command ? text(command.title) : placeholder;
-    none.textContent = command ? "Nothing found. Press Backspace to go back." : nothing;
     if (!dialog.open) dialog.showModal();
     update();
+    activate(Math.min(selected, shown.length - 1));
+  };
+  const ask = (command) => {
+    asking = command;
+    shown = [];
+    list.replaceChildren();
+    input.removeAttribute("aria-activedescendant");
+    input.placeholder = text(command.title);
+    input.value = command.input.value();
+    input.select();
+    say(`${text(command.title)}. ${command.input.hint} Enter saves, Esc goes back.`);
+    if (!dialog.open) dialog.showModal();
+  };
+  /** Does `step`, then shows the list again with the same command selected. */
+  const stay = async (step) => {
+    if (busy) return;
+    busy = true;
+    const selected = active;
+    try {
+      await step();
+      if (dialog.open) show(parent, selected);
+    } catch (e) {
+      say(e.message, true);
+    } finally {
+      busy = false;
+    }
   };
   const run = (command) => {
     if (command.options) return show(command);
+    if (command.input) return ask(command);
+    if (command.stay) return stay(command.run);
     dialog.close();
     command.run();
   };
   const span = (className, textContent) => Object.assign(document.createElement("span"), { className, textContent });
   const update = () => {
     const typed = input.value;
-    shown = parent ? filter(parent.options.filter(usable), typed) : [...search(typed), ...filter(commands.filter(usable), typed)];
+    shown = parent ? filter(text(parent.options).filter(usable), typed) : [...search(typed), ...filter(commands.filter(usable), typed)];
     list.replaceChildren(...shown.map((command, i) => {
-      const row = Object.assign(document.createElement("div"), { id: `command-${i}`, role: "option", onclick: () => run(command) });
+      const row = Object.assign(document.createElement("div"), { id: `command-${i}`, role: "option", className: command.changed?.() ? "changed" : "", onclick: () => run(command) });
       row.append(span("title", text(command.title)));
       if (command.detail) row.append(span("detail", text(command.detail)));
       if (command.options) row.append(span("detail", "›"));
@@ -89,6 +129,7 @@ export function createPalette(dialog, commands, search, openKeys) {
       row.onpointermove = () => { if (active !== i) activate(i); };
       return row;
     }));
+    say(parent ? "Nothing found. Press Backspace to go back." : nothing);
     none.hidden = shown.length > 0;
     activate(0);
   };
@@ -97,8 +138,15 @@ export function createPalette(dialog, commands, search, openKeys) {
     else show(null);
   };
 
-  input.oninput = update;
+  input.oninput = () => { if (!asking) update(); };
   dialog.onkeydown = (e) => {
+    if (asking) {
+      if (e.key === "Escape") show(parent, active);
+      else if (e.key === "Enter" && !e.isComposing) stay(() => asking.input.save(input.value));
+      else return;
+      e.preventDefault();
+      return;
+    }
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
     if (step && shown.length) activate((active + step + shown.length) % shown.length);
     else if (e.key === "Backspace" && parent && !input.value) show(null);
@@ -113,7 +161,7 @@ export function createPalette(dialog, commands, search, openKeys) {
   window.addEventListener("keydown", (e) => {
     const open = pressed(e, openKeys);
     // While the palette is open, keys such as Cmd+Left belong to its text field.
-    const command = open || dialog.open ? null : commands.flatMap((c) => [c, ...(c.options ?? [])]).find((c) => c.keys && pressed(e, c.keys));
+    const command = open || dialog.open ? null : commands.flatMap((c) => [c, ...(Array.isArray(c.options) ? c.options : [])]).find((c) => c.keys && pressed(e, c.keys));
     if (!open && !command) return;
     e.preventDefault();
     e.stopPropagation();

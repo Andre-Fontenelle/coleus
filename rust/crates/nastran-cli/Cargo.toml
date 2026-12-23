@@ -17,3 +17,4 @@ nastran-sol103.workspace = true
 
 [dev-dependencies]
 nastran-elements.workspace = true
+faer.workspace = true

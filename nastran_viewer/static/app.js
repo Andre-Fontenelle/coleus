@@ -39,12 +39,15 @@ const state = {
 let dirty = true;
 let labelsStale = true;
 let latest = 0;
+let sweep = null; // the panel of sweep.js, if this is a sweep
 
 const redraw = () => { dirty = true; };
 const relabel = () => { dirty = labelsStale = true; };
 const current = () => state.info.subcases[state.subcase];
 /** False for a model that was only read: it has no modes. */
 const isSolved = () => state.info !== null && current().solved;
+/** Only a sweep that was read from a folder has none. */
+const hasEnergies = () => isSolved() && state.info.sweep?.energies !== false;
 const isRigid = () => current().rigid[state.mode];
 
 function showError(e) {
@@ -76,6 +79,15 @@ async function load(text, step) {
   }
 }
 
+/** The sign of a mode is arbitrary: keep the one that is most like the shape shown before. */
+function alignSign(shape, before) {
+  let dot = 0;
+  for (let i = 0; i < shape.disp.length; i++) if (i % 4 !== 3) dot += shape.disp[i] * before.disp[i];
+  if (dot >= 0) return;
+  for (let i = 0; i < shape.disp.length; i++) if (i % 4 !== 3) shape.disp[i] = -shape.disp[i];
+  for (let k = 0; k < 3; k++) [shape.lowest[k], shape.highest[k]] = [-shape.highest[k], -shape.lowest[k]];
+}
+
 /** Bring mesh, mode shape and energy in line with the selected subcase, mode and coloring. */
 const refresh = () => load("Loading…", async (stale) => {
   const { subcase, mode } = state;
@@ -96,6 +108,7 @@ const refresh = () => load("Loading…", async (stale) => {
     showMarks();
     applyCut();
   }
+  if (sweep && shape && state.shape) alignSign(shape, state.shape);
   state.shape = shape;
   state.energy = null;
   if (shape) view.setMode(shape);
@@ -136,6 +149,16 @@ function showMode() {
   $("previous-mode").disabled = mode === 0;
   $("next-mode").disabled = mode >= count - 1;
   markMode();
+  sweep?.update(state.subcase, mode);
+}
+
+/** Shows mode `mode` of point `point` of a sweep. */
+function goToPoint(point, mode) {
+  if (point === state.subcase) return setMode(mode);
+  $("subcase").value = state.subcase = point;
+  state.mode = mode;
+  showModes();
+  refresh();
 }
 
 function setMode(mode) {
@@ -527,7 +550,7 @@ function showTitle() {
 function showSubcases() {
   const { subcases } = state.info;
   $("subcase").replaceChildren(...subcases.map((s, i) => el("option", { value: i, textContent: s.label ? `${s.id}: ${s.label}` : s.id })));
-  $("subcase-row").hidden = subcases.length < 2;
+  $("subcase-row").hidden = Boolean(sweep) || subcases.length < 2;
   showModes();
 }
 
@@ -589,6 +612,7 @@ const isLoose = ([directions]) => directions === "" || /[123]/.test(directions);
 const MAX_LINKS = 24;
 
 async function loadChecks() {
+  if (sweep) return; // these need the normal result of the point, which takes long
   const { subcase } = state;
   if (!state.checks.has(subcase)) {
     try {
@@ -1186,7 +1210,7 @@ function showInfo() {
     head(withHash(title)),
     list([
       ["Grids", grids], ["Property ID", pid],
-      ...(isSolved() ? [[`Strain energy, mode ${state.mode + 1}`, energyRow(e)]] : []),
+      ...(hasEnergies() ? [[`Strain energy, mode ${state.mode + 1}`, energyRow(e)]] : []),
       ...(isDrawn(e) ? [] : [["Not drawn", "inside the model"]]),
     ]),
     ...cards,
@@ -1718,9 +1742,9 @@ const COMMANDS = [
     run: () => showError(new Error(`This cannot be solved: ${state.info.model.error}`)),
   })),
   { title: "Reload file", words: "read again open bdf refresh", available: () => hasMesh() && !isSolving() && Boolean(state.info?.model.can_reload), run: reloadFile },
-  { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved(), run: () => togglePanel("overview") },
-  { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: hasMesh, run: () => togglePanel("checks") },
-  { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && !isRigid(), run: findHighestEnergy },
+  { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved() && !sweep, run: () => togglePanel("overview") },
+  { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: () => hasMesh() && !sweep, run: () => togglePanel("checks") },
+  { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && hasEnergies() && !isRigid(), run: findHighestEnergy },
   { title: "Next mode", keys: "Mod+ArrowRight", available: () => state.info !== null && state.mode < current().frequencies.length - 1, run: () => setMode(state.mode + 1) },
   { title: "Previous mode", keys: "Mod+ArrowLeft", available: () => state.info !== null && state.mode > 0, run: () => setMode(state.mode - 1) },
   { title: () => (state.cut.on ? "Turn off section cut" : "Section cut"), words: "plane slice clip inside", available: hasMesh, run: () => toggleCut() },
@@ -1776,6 +1800,12 @@ requestAnimationFrame(frame);
 
 await load("Loading…", async () => {
   state.info = await getJson("/api/info");
+  if (state.info.sweep) {
+    if (!hasEnergies()) $("color").querySelector('[value="energy"]').remove();
+    const { SweepPanel } = await import("./sweep.js");
+    sweep = new SweepPanel($("sweep"), state.info, goToPoint);
+    state.subcase = sweep.nominal;
+  }
   showSubcases();
 });
 if (state.info) {

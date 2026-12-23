@@ -19,6 +19,7 @@ def _stub_signature(fn: ast.FunctionDef) -> Signature:
     pos = [*a.posonlyargs, *a.args]
     pos_defaults = [None] * (len(pos) - len(a.defaults)) + list(a.defaults)
     pairs = [(p, "positional", d) for p, d in zip(pos, pos_defaults)]
+    pairs += [(a.vararg, "positional", None)] if a.vararg else []
     pairs += [(p, "keyword", d) for p, d in zip(a.kwonlyargs, a.kw_defaults)]
     return [
         (p.arg, kind, inspect.Parameter.empty if d is None else ast.literal_eval(d))

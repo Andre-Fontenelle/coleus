@@ -25,7 +25,7 @@ CONTENT_TYPES = {
 
 
 class Subcase(NamedTuple):
-    id: int
+    id: int | str
     label: str
     result: Any  # a RustSol103Result, or a RustModel, which has no modes
     file: str = ""
@@ -64,9 +64,9 @@ class Solver:
         self.edited: list[str] = []
         self.incomplete: dict[str, list[str]] = {}
         self.solved_with: dict[str, Any] | None = None
-        # None if the results being shown are from different runs.
-        self.model: Any = server.subcases[0].result
-        if _is_solved(self.model):
+        # None if the results being shown are from different runs or a sweep.
+        self.model: Any = None if server.sweep else server.subcases[0].result
+        if self.model is not None and _is_solved(self.model):
             import _nastran_rs
 
             self.solved_with = {}
@@ -82,10 +82,12 @@ class Solver:
         self.properties = self.model.properties(added) if self.model else []
 
     def info(self) -> dict[str, Any]:
-        error = self.model.setup_error if self.model else "the results are from different runs."
+        # The page does not offer to solve a sweep, so there is nothing to explain.
+        why = None if self._server.sweep else "the results are from different runs."
+        error = self.model.setup_error if self.model else why
         return {
             "settings": self.settings,
-            "deck": None if error else self.model.settings,
+            "deck": None if error or not self.model else self.model.settings,
             "error": _plain(error) if error else None,
             "edited": self.edited,
             "incomplete": self.incomplete,
@@ -238,8 +240,9 @@ class Solver:
 class ViewerServer(ThreadingHTTPServer):
     daemon_threads = True
 
-    def __init__(self, subcases: list[Subcase]) -> None:
+    def __init__(self, subcases: list[Subcase], sweep: dict[str, Any] | None = None) -> None:
         self.subcases = subcases
+        self.sweep = sweep
         self.solver = Solver(self)
         # Only these files can be served.
         self.files = {f"/{p.name}": p for p in STATIC.iterdir() if p.suffix in CONTENT_TYPES}
@@ -343,7 +346,7 @@ def _info(subcases: list[Subcase], solver: Solver) -> dict[str, Any]:
                 "solved": _is_solved(r),
                 "frequencies": r.frequencies_hz.tolist() if _is_solved(r) else [],
                 "rigid": r.is_rigid_body.tolist() if _is_solved(r) else [],
-                "mass_percent": _mass_percent(r) if _is_solved(r) else [],
+                "mass_percent": _mass_percent(r) if hasattr(r, "effective_mass") else [],
             }
         )
     return {"subcases": out, "model": solver.info()}
@@ -427,7 +430,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, path.read_bytes(), CONTENT_TYPES[path.suffix])
         subcases = self.server.subcases
         if url.path == "/api/info":
-            return self._send_json(_info(subcases, self.server.solver))
+            return self._send_json({**_info(subcases, self.server.solver), "sweep": self.server.sweep})
         if url.path == "/api/solve":
             return self._send_json(self.server.solver.status)
         if m := re.fullmatch(r"/api/card/([A-Z]+\d?)/(\d+)", url.path, re.ASCII):
@@ -447,8 +450,9 @@ class _Handler(BaseHTTPRequestHandler):
             # The values as they are now and, if they may have changed since, those of the results.
             solver = self.server.solver
             info = solver.model.element_info(arg, solver.settings) if solver.model else res.element_info(arg)
-            solved = res.element_info(arg) if _is_solved(res) and solver.solved_with != solver.settings else None
-            return self._send_json({**info, "solved": solved})
+            if solver.model and _is_solved(res) and solver.solved_with != solver.settings:
+                info["solved"] = res.element_info(arg)
+            return self._send_json(info)
         if what == "mesh":
             return self._send(200, res.viewer_mesh_bytes())
         if not _is_solved(res):

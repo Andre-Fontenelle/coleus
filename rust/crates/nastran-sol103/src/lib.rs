@@ -10,6 +10,7 @@ pub mod ofp;
 pub mod rbmg;
 pub mod output;
 pub mod smp;
+pub mod sweep;
 pub mod viewer;
 pub mod viz;
 
@@ -29,7 +30,7 @@ use nastran_elements::{
 };
 use nastran_linalg::{
     Csc, ElemEval, FaerSpdCholesky, FaerSymbolic,
-    OrderingKind, SpdFactor, SymCsc, UnionSymPattern, assemble_batched_ema, default_core_ordering,
+    OrderingKind, ReadOutput, SpdFactor, SymCsc, UnionSymPattern, assemble_batched_ema, default_core_ordering,
     dense_step8_solve, sparse_mce_eliminate, sparse_step8_multi_shift_lanczos, symmetrize_dense,
 };
 use rayon::prelude::*;
@@ -447,6 +448,7 @@ fn run_sol103_deck_inner(
                 m_nn,
                 &group_state.g_m,
                 base_warnings,
+                None,
                 config,
                 token,
                 par,
@@ -598,6 +600,7 @@ fn run_sol103_inner(
         st.m_nn,
         &st.g_m,
         warnings,
+        None,
         config,
         token,
         par,
@@ -632,6 +635,64 @@ fn round_off_warning(k_diag: &[f64], phi: &Mat<f64>, k_hh: &Mat<f64>, is_rigid_b
     ))
 }
 
+/// Step 8 (`READ`): the sparse path when a pattern and its symbolic factor are given, else dense.
+#[allow(clippy::too_many_arguments)]
+fn read_modes(
+    model: &Model,
+    uset: &USetTable,
+    smp: &SparseSmpResult,
+    gpwg: &GpwgResult,
+    union: Option<&UnionSymPattern>,
+    symbolic: Option<FaerSymbolic>,
+    config: &SolveConfig,
+    token: &CancellationToken,
+    par: Par,
+) -> Result<ReadOutput, NastranError> {
+    let na = smp.a_global.len();
+    let a_dof_labels: Vec<String> = smp.a_global.iter().map(|&g| uset.dof_label(g)).collect();
+    let mut d_a = Mat::<f64>::zeros(na, 6);
+    for (ai, &g) in smp.a_global.iter().enumerate() {
+        for c in 0..6 {
+            d_a[(ai, c)] = gpwg.d_g[(g.as_usize(), c)];
+        }
+    }
+
+    if let (Some(union), Some(symbolic)) = (union, symbolic) {
+        // Build structural node-block ID per a-set DOF for exact per-node mass rank detection
+        let node_block_id: Vec<u32> = smp
+            .a_global
+            .iter()
+            .map(|&g| {
+                let (id, _, is_sp) = uset.index_dof[g.as_usize()];
+                if is_sp { id | 0x8000_0000 } else { id }
+            })
+            .collect();
+        sparse_step8_multi_shift_lanczos(
+            &smp.k_aa,
+            &smp.m_aa,
+            union,
+            symbolic,
+            &model.eigrl,
+            &node_block_id,
+            &a_dof_labels,
+            Some(d_a.as_ref()),
+            config.max_sturm_probes,
+            par,
+            config.seed,
+            config.memory_budget_bytes,
+            token,
+        )
+    } else {
+        dense_step8_solve(
+            &smp.k_aa,
+            &smp.m_aa,
+            &model.eigrl,
+            &a_dof_labels,
+            Some(d_a.as_ref()),
+        )
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_steps5_to_12(
     model: &Model,
@@ -642,6 +703,8 @@ fn solve_steps5_to_12(
     m_nn: SymCsc<u32>,
     g_m: &Csc,
     mut warnings: Vec<String>,
+    // Modes of a sweep and its shift. Step 8 then only has to refine them.
+    known: Option<(ReadOutput, f64)>,
     config: &SolveConfig,
     token: &CancellationToken,
     par: Par,
@@ -699,47 +762,23 @@ fn solve_steps5_to_12(
     // =========================================================================
     // STEP 8: Real Eigenvalue Extraction (READ / REIGL) — drops factor before Step 9
     // =========================================================================
-    let a_dof_labels: Vec<String> = smp.a_global.iter().map(|&g| uset.dof_label(g)).collect();
-    let mut d_a = Mat::<f64>::zeros(na, 6);
-    for (ai, &g) in smp.a_global.iter().enumerate() {
-        for c in 0..6 {
-            d_a[(ai, c)] = gpwg.d_g[(g.as_usize(), c)];
-        }
-    }
-
-    let mut read_out = if use_sparse_path {
-        // Build structural node-block ID per a-set DOF for exact per-node mass rank detection
-        let node_block_id: Vec<u32> = smp
-            .a_global
-            .iter()
-            .map(|&g| {
-                let (id, _, is_sp) = uset.index_dof[g.as_usize()];
-                if is_sp { id | 0x8000_0000 } else { id }
-            })
-            .collect();
-        sparse_step8_multi_shift_lanczos(
-            &smp.k_aa,
-            &smp.m_aa,
-            union_opt.as_ref().unwrap(),
-            symbolic_opt.take().unwrap(),
-            &model.eigrl,
-            &node_block_id,
-            &a_dof_labels,
-            Some(d_a.as_ref()),
-            config.max_sturm_probes,
-            par,
-            config.seed,
-            config.memory_budget_bytes,
+    let refined = match (known, &union_opt) {
+        (Some(modes), Some(union)) => sweep::refined(modes, &smp, union, &mut symbolic_opt, config, par)?,
+        _ => None,
+    };
+    let mut read_out = match refined {
+        Some(modes) => modes,
+        None => read_modes(
+            model,
+            uset,
+            &smp,
+            &gpwg,
+            union_opt.as_ref(),
+            symbolic_opt.take(),
+            config,
             token,
-        )?
-    } else {
-        dense_step8_solve(
-            &smp.k_aa,
-            &smp.m_aa,
-            &model.eigrl,
-            &a_dof_labels,
-            Some(d_a.as_ref()),
-        )?
+            par,
+        )?,
     };
 
     if read_out.sturm_status != SturmStatus::Verified {

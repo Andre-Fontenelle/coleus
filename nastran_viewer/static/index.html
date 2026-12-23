@@ -108,6 +108,8 @@
     <header><strong>Model checks</strong><button type="button" id="close-checks" aria-label="Close">×</button></header>
     <div id="checks-list"></div>
   </aside>
+  <div id="stage">
+  <section id="sweep" aria-label="Sweep" hidden></section>
   <main id="view">
     <canvas id="labels"></canvas>
     <div id="gizmo" role="group" aria-label="Standard views"></div>
@@ -128,6 +130,7 @@
     <div id="error" role="alert" hidden></div>
     <aside id="info" hidden></aside>
   </main>
+  </div>
   <dialog id="palette" aria-label="Commands">
     <input type="text" role="combobox" aria-expanded="true" aria-controls="commands" aria-label="Command, or ID of a grid or element" placeholder="Type a command, or the ID of a grid or element" autocomplete="off" spellcheck="false">
     <div id="commands" role="listbox" aria-label="Commands"></div>

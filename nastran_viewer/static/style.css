@@ -97,6 +97,7 @@ input { accent-color: var(--accent); }
 #groups .off input::-webkit-color-swatch { visibility: hidden; }
 #groups .off input::-moz-color-swatch { visibility: hidden; }
 
+#stage { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 #overview { flex: none; width: 420px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); padding: 10px 12px; }
 #overview header, #checks header, #info header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
 #overview p { margin: 0; color: var(--muted); }
@@ -151,7 +152,7 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #commands .changed .detail { color: #ffd479; }
 #stale { margin: 6px 0 0; color: #ffd479; }
 #commands .detail { color: var(--muted); font-variant-numeric: tabular-nums; }
-#view { position: relative; flex: 1; min-width: 0; overflow: hidden; }
+#view { position: relative; flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
 #view > canvas { position: absolute; inset: 0; display: block; touch-action: none; }
 #labels { pointer-events: none; }
 #gizmo { position: absolute; top: 10px; right: 10px; width: 110px; height: 130px; }
@@ -197,3 +198,32 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #info tbody tr:first-child td { padding-top: 3px; }
 #info td:first-child { color: var(--muted); }
 #info th:last-child, #info td:last-child { text-align: right; }
+
+/* Sweep panel, above the view. */
+#sweep { flex: 0 0 46%; min-height: 250px; margin: 0; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; background: var(--panel); border-bottom: 1px solid var(--line); }
+#sweep header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+#sweep header strong { margin-right: auto; }
+#sweep .slider-row { width: 230px; }
+#sweep .segmented { margin: 0; flex: none; white-space: nowrap; }
+#sweep .charts { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 16px; }
+#sweep .charts > div { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 4px; }
+#sweep .plot { position: relative; flex: 1; min-height: 0; }
+#sweep .plot svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+#sweep .plot text { fill: var(--muted); font-size: 11px; font-variant-numeric: tabular-nums; }
+#sweep .plot text.on { fill: var(--accent); font-weight: 700; }
+#sweep .plot .pickable { cursor: pointer; }
+#sweep p { margin: 0; color: var(--muted); font-size: 12px; }
+#sweep .grid { stroke: var(--line); }
+#sweep .here { stroke: var(--muted); stroke-dasharray: 2 3; }
+#sweep .track { fill: none; stroke: #75818f; stroke-width: 1.25; }
+#sweep .track.weak { stroke-dasharray: 4 4; }
+#sweep .track.hover { stroke: var(--text); stroke-width: 2; }
+#sweep .track.on { stroke: var(--accent); stroke-width: 2.5; }
+#sweep .dot { fill: #75818f; }
+#sweep .dot.on { fill: var(--accent); }
+#sweep .dot.now { stroke: var(--text); stroke-width: 2; }
+#sweep .cell.now { stroke: #fff; stroke-width: 2.5; }
+#sweep .bar { fill: #5f6c7a; }
+#sweep .bar.falls { fill: #b0705f; }
+#sweep .bar.on { fill: var(--accent); }
+#sweep-tip { position: fixed; z-index: 5; pointer-events: none; padding: 5px 8px; background: #0c1015f2; border: 1px solid var(--line); border-radius: 5px; font-size: 12px; white-space: pre-line; font-variant-numeric: tabular-nums; }

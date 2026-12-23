@@ -277,6 +277,97 @@ class RustModel:
         element, property and material cards, as in `{"MAT1 1": {"E": 7e10}}`; `None` makes one blank.
         Its `added` holds the titles of new property and material cards, each with the number of plies
         for a `PCOMP` and 0 for others, as in `{"MAT1 5": 0}`. Their values go in `cards`."""
+    def sweep(
+        self,
+        vary: dict[str, dict[str, tuple[float, float]]],
+        *,
+        points: int | Sequence[int] | None = None,
+        spacing: str | Sequence[str] | None = None,
+        relative: bool = False,
+        tolerance: float = 1e-3,
+        settings: dict[str, Any] | None = None,
+        subcase: int | None = None,
+        progress: _Progress | None = None,
+        cancel_token: CancellationToken | None = None,
+    ) -> RustSweepResult:
+        """Find the modes for a grid of values of one or two material properties, with far fewer full
+        solves than points.
+
+        `vary` has the lowest and highest value of each, on `MAT1` or `MAT8` cards, as in
+        `{"MAT1 1": {"E": (7e9, 7e11), "RHO": (2500, 3000)}}`; with `relative`, as factors of the
+        value in the deck. `points` is the number of values (9 by default) and `spacing` `"log"`
+        (default) or `"linear"`, for both or one per property. `tolerance` is the largest estimated
+        relative error of a frequency. `settings` are as for `solve`; all else on the cards keeps
+        its value, except that a blank `G` follows `E` and `NU`. `subcase` is only needed if there
+        are several."""
+
+@final
+class RustSweepResult:
+    """Modes for a grid of values of one or two material properties, from `RustModel.sweep`.
+    Arrays have one axis per property, in the order given, and then one for the modes."""
+
+    @property
+    def title(self) -> str:
+        """`TITLE` of the deck, or empty."""
+    @property
+    def file(self) -> str:
+        """Name of the file the model was read from, or empty."""
+    @property
+    def properties(self) -> list[tuple[str, str]]:
+        """What was varied, as `(card, name)`, such as `("MAT1 1", "E")`."""
+    @property
+    def values(self) -> list[NDArray[np.float64]]:
+        """The values of each property."""
+    @property
+    def deck_values(self) -> list[float]:
+        """The value of each property in the deck."""
+    @property
+    def relative(self) -> bool:
+        """Whether the ranges were given relative to the deck."""
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Number of values of each property."""
+    @property
+    def frequencies_hz(self) -> NDArray[np.float64]:
+        """Frequencies in Hz, ascending at each point; `NaN` where a point has fewer modes."""
+    @property
+    def frequency_errors(self) -> NDArray[np.float64]:
+        """Estimated relative error of each frequency; 0 at full solves."""
+    @property
+    def is_rigid_body(self) -> NDArray[np.bool_]: ...
+    @property
+    def tracks(self) -> NDArray[np.int64]:
+        """Which modes of different points have the same shape: equal numbers, or -1 for no mode."""
+    @property
+    def track_mac(self) -> NDArray[np.float64]:
+        """Likeness (MAC) of each mode to the same track at the next value of each property, with
+        one more axis for the property before that of the modes. `NaN` if it is not there."""
+    @property
+    def is_full_solve(self) -> NDArray[np.bool_]:
+        """Which points were solved fully, instead of with the reduced basis."""
+    @property
+    def is_verified(self) -> NDArray[np.bool_]:
+        """Which points are proven to lack no mode. Only full solves can be."""
+    def settings(self, *index: int) -> dict[str, Any]:
+        """`settings` with which `RustModel.solve` solves a point fully."""
+    def result(
+        self,
+        *index: int,
+        progress: _Progress | None = None,
+        cancel_token: CancellationToken | None = None,
+    ) -> RustSol103Result:
+        """The normal result of a point, with forces, stresses and all else. The modes that the
+        sweep found are refined to the accuracy of a normal solve. Worked out anew in every call."""
+    def viewer_info(self) -> dict[str, Any]:
+        """Element type names, properties, mesh section names and `model_key`."""
+    def viewer_mesh_bytes(self) -> bytes:
+        """Packed element table, grids and display topology."""
+    def element_info(self, eid: int, *index: int) -> dict[str, Any]:
+        """Element, property and material values of element `eid` at a point."""
+    def viewer_basis(self) -> NDArray[np.float32]:
+        """`(n_basis, 3 * n_grids)` Basic translations of the shapes that all modes are made of."""
+    def viewer_coefficients(self) -> NDArray[np.float64]:
+        """Mode shapes in terms of `viewer_basis`, with the basis as the last axis."""
 
 def read_bdf_file(path: _StrPath) -> RustModel:
     """Read the model of a `.bdf` file for any solution. It does not have to be ready to solve."""

@@ -1,9 +1,9 @@
 //! Regression tests for the bugs confirmed in the second audit,
-//! `reviews/RUST_SOL103_AUDIT_ROUND2.md` (review of commit `aafed80`, 2026-12-22), as
+//! `reviews/RUST_SOL103_AUDIT_ROUND2.md` (review of commit `b461b85`, 2026-12-22), as
 //! classified in `reviews/RUST_SOL103_AUDIT_ROUND2_CLASSIFICATION.md`.
 //!
 //! Every test was written before its fix and failed on the unfixed code. Each doc comment
-//! records the finding: severity, location (at commit `aafed80`), defect, consequence, and
+//! records the finding: severity, location (at commit `b461b85`), defect, consequence, and
 //! where the expected value comes from. Expected values never come from this solver, except
 //! for C-4, where the dense path plus the Sturm count is the reference.
 //!

@@ -1,6 +1,6 @@
 # Consolidated adversarial review: Rust SOL 103 solver
 
-- Commit: aafed80e3ceb9c76e8bdd0974f263d73d044520e
+- Commit: b461b8531ef0f97d889579482d69f834ec739017
 - Method: two independent reviews, then two critique rounds. No code was changed.
 - Paths are relative to `rust/crates/`. Full decks, numbers and disproof attempts
   are in the source files listed at the end, under the original IDs.

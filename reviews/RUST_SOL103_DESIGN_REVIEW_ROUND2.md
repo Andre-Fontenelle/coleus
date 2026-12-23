@@ -1,6 +1,6 @@
 # Round 2 Adversarial Design Review: `RUST_SOL103_IMPLEMENTATION_PLAN.md`
 
-Reviewed against: the revised plan (commit `17d1447`), `RUST_SOL103_DESIGN_REVIEW.md` (Round 1), `sol103_beam.py` (notably `sturm_count_ldl` L81–104, `step7_rigid_body_support` L882–985, `step8_read_eigensolver` L1012–1500), `tests/test_round1..5_bucket1.py`, and `docs/step01–12`.
+Reviewed against: the revised plan (commit `29097bd`), `RUST_SOL103_DESIGN_REVIEW.md` (Round 1), `sol103_beam.py` (notably `sturm_count_ldl` L81–104, `step7_rigid_body_support` L882–985, `step8_read_eigensolver` L1012–1500), `tests/test_round1..5_bucket1.py`, and `docs/step01–12`.
 
 Round 1 issues that the revision fixed are not repeated. This round looks for problems the patches created and for promises the plan can't keep.
 

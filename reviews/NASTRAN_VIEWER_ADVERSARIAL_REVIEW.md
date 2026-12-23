@@ -1,7 +1,7 @@
 # Nastran viewer: adversarial review
 
 Reviewed: `nastran_viewer/`, `rust/crates/nastran-sol103/src/viewer.rs` and the editing and sweep code behind
-them, at commit 1146388. The older app in `web/` and the numerical core of the solver were not in scope.
+them, at commit 17b3593. The older app in `web/` and the numerical core of the solver were not in scope.
 
 Reviewer A looked for bugs, reviewer B for style and UX problems, without seeing each other's work. They then
 criticized each other's findings in three rounds. The last column gives their original numbers. No finding was
@@ -13,7 +13,7 @@ Severity: **high** = a main feature is broken or misleading in realistic use; **
 or with a workaround; **low** = minor or rare. Nothing was rated critical in the end.
 
 `app.js`, `scene.js`, `sweep.js`, `capture.js`, `palette.js` and `style.css` are in `nastran_viewer/static/`.
-Line numbers are those of commit 1146388.
+Line numbers are those of commit 17b3593.
 
 ## 1. Bugs and correctness
 
@@ -42,7 +42,7 @@ Line numbers are those of commit 1146388.
 ### Fixes
 
 V1 to V19 are fixed on the branch `viewer-review-fixes`. For each, a test was written first and failed on the unfixed code; the
-comment at each test has the finding. The coordinator ran the new tests against commit 1146388 and its own build of the
+comment at each test has the finding. The coordinator ran the new tests against commit 17b3593 and its own build of the
 extension: 46 cases fail there, at least one for each of V1 to V19, and all pass now. "P" is `tests/test_viewer_page.py` (the page in
 Chrome, with Playwright), "T" is `tests/test_viewer.py`.
 

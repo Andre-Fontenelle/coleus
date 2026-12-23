@@ -1,7 +1,7 @@
 # SOL 103 Comparison Against MSC Nastran
 
 **Date:** 2026-12-22
-**Solver revision:** `5ecaf10` (after audit round 2), release build of `nastran-cli`. First run on `aafed80`; "before audit" below means that revision.
+**Solver revision:** `49f2bd4` (after audit round 2), release build of `nastran-cli`. First run on `b461b85`; "before audit" below means that revision.
 **Scope:** eight public SOL 103 decks with published MSC Nastran `.f06` outputs
 
 ## Summary
@@ -83,7 +83,7 @@ Both rod models stop with `USER FATAL MESSAGE 2101 (READ): No eigenvalues found`
 
 From a shift that far away, Lanczos cannot separate the lowest modes. With a shift of -10, both models solve and their Sturm count is `VERIFIED`.
 
-Audit round 2 did not address this. The same masses and the same shift are still present at `5ecaf10`.
+Audit round 2 did not address this. The same masses and the same shift are still present at `49f2bd4`.
 
 **Proposed fix:** ignore rounding-level masses when computing `lam_diag_max`, and add a regression test with a tiny rotational mass. A temporary copy that ignored masses below `1e-20` of the largest one solved both models with no manual shift, with a `VERIFIED` count and the same frequencies. The largest remaining ratio was still 1.1e22, so the cutoff needs care: rotational and translational masses have different units.
 

@@ -1,7 +1,7 @@
 # Adversarial review: Rust NASTRAN SOL 103 solver
 
 - **Date:** 2026-12-22
-- **Reviewed:** `rust/` at commit `5c4c226` on `main`
+- **Reviewed:** `rust/` at commit `2e8793e` on `main`
 - **Reviewer:** Claude (Opus 5.6), using scratch decks and tests kept outside the repo
 - **Result:** 9 critical, 5 high, 11 medium or low
 

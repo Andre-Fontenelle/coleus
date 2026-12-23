@@ -2,7 +2,7 @@
 Pytest regression suite for Adversarial Audit Round 5 — Bucket 1 (True Bugs / Math Errors).
 
 Every test documents the exact finding ID, severity, code location, reported reproducer,
-and mathematical root cause from the Round 5 adversarial audit (commit 0f42506).
+and mathematical root cause from the Round 5 adversarial audit (commit 61fa9cb).
 Written test-first (TDD): all tests fail prior to applying the Round 5 Bucket 1 fixes.
 """
 from pathlib import Path

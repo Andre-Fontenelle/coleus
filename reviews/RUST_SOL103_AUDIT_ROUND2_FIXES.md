@@ -19,26 +19,26 @@ STATUS: every approved item is committed. See section 5 for the final check.
 
 | ID | Commit | Test (audit2_...) | Before | After (expected value and source) | Files |
 |---|---|---|---|---|---|
-| C-1 | 5633ac8 | c01_ctria3_without_shear_material_does_not_lock | 79.970 Hz | 49.171 Hz, thin-plate theory (within the test tolerance) | shell.rs, plan |
-| C-2 | 0455456 | c02_neutral_axis_offset_does_not_twist_the_beam | 19.206 Hz | 38.985 Hz, sqrt(3EI/mL^3), no twist | line.rs |
-| C-3 | 4f35bbc | c03_case_control_commands_are_not_dropped | STATSUB = 1 accepted, no warning | fatal; METH accepted; other unknown commands warn | case_control.rs, bdf lib.rs |
-| C-4 | 992b214, 767dc81 | c04_sparse_solver_returns_every_mode | mode 24 = 500.44 Hz | 489.53 Hz, dense path plus Sturm count | multi_shift.rs, lanczos.rs, sol103 lib.rs |
-| C-5 | 8219a12, 8b4aab1 | c05_suport_accepts_fine_meshes...; Python test_audit2_c05 | fatal, rcond 4.00e-12 | accepted; singular models still fatal | rbmg.rs, sol103_beam.py, server.py, docs step07 and step12 |
-| C-6 | 8219a12, 8b4aab1 | c06_suport_check_does_not_mistake_round_off...; Python test_audit2_c06 | FAIL, 1.165e-10 | PASS; real grounding still FAIL | same |
-| C-7a | 2e8a650 | c07_spc1_thru_skips_missing_grids | fatal, undefined DOF of grid 3 | same result as the explicit list, plus a warning | bdf lib.rs |
-| C-8 | b899695 | c08_cquad4_in_plane_bending_one_element_deep | 1.584 Hz | 0.484 Hz, beam theory (within the test tolerance) | shell.rs, plan |
-| C-9 | 451f4fa | c09_duplicate_ids_are_fatal | accepted, 59.22 Hz | fatal, names the ID | bdf lib.rs |
-| C-10 | c6812f7 | c10_lumped_shell_mass_includes_the_offset | CG z = 0 | 0.05 (the offset) | shell.rs, plan, phase5 report |
-| C-11 | e056eec | c11_bending_stress_uses_mid2 | 1.836e8 | 3.672e8, from MID2 | shell.rs |
-| C-12 | 801ea20 | c12_mat1_without_g_and_nu_is_refused | accepted, 19.74 Hz | fatal | bdf lib.rs |
-| C-13 | b0838ff | c13_blank_eigrl_returns_the_lowest_mode | 3 modes | 1 mode | bdf lib.rs |
-| C-14 | da1940d | c14_missing_method_is_reported | accepted, 3 modes | fatal with several EIGRL; warning with one | bdf lib.rs |
-| C-15 | 8c9ecf2 | c15_bare_plus_continues_the_card_above | 1 mode (5.033 Hz) | 2 modes, spring formulas | lexer.rs |
-| C-16 | bb43f52 | c16_negative_corner_jacobian_is_a_warning | fatal, CHEXA 3, -1.581e-3 | warning; patch test passes; inverted element fatal | solid.rs |
-| C-17b | 58cc3f7 | c17_round_off_loss_is_reported | 36.16 Hz (exact 12.63), no round-off warning | warning in result, stderr and f06. The frequency is still wrong | sol103 lib.rs |
-| C-18 | 5633ac8 | c18_rigid_shear_does_not_amplify_round_off | 0.8967 | 0.8355 | with C-1 |
-| C-19 | 2dbc4fd | c19_f06_reports_missing_tables_spoints_and_small_masses | no SPOINT rows, no notices, mass 0.000046 | rows, NOTICE lines, 7 digits | ofp.rs, case_control.rs, plan |
-| C-20 | f49699a | c20_mpc_component_with_several_digits_is_fatal | accepted | fatal | bdf lib.rs |
+| C-1 | 7eef235 | c01_ctria3_without_shear_material_does_not_lock | 79.970 Hz | 49.171 Hz, thin-plate theory (within the test tolerance) | shell.rs, plan |
+| C-2 | 22ba926 | c02_neutral_axis_offset_does_not_twist_the_beam | 19.206 Hz | 38.985 Hz, sqrt(3EI/mL^3), no twist | line.rs |
+| C-3 | d39ad7d | c03_case_control_commands_are_not_dropped | STATSUB = 1 accepted, no warning | fatal; METH accepted; other unknown commands warn | case_control.rs, bdf lib.rs |
+| C-4 | d7c0a8b, afb484d | c04_sparse_solver_returns_every_mode | mode 24 = 500.44 Hz | 489.53 Hz, dense path plus Sturm count | multi_shift.rs, lanczos.rs, sol103 lib.rs |
+| C-5 | 54225eb, c7ff35a | c05_suport_accepts_fine_meshes...; Python test_audit2_c05 | fatal, rcond 4.00e-12 | accepted; singular models still fatal | rbmg.rs, sol103_beam.py, server.py, docs step07 and step12 |
+| C-6 | 54225eb, c7ff35a | c06_suport_check_does_not_mistake_round_off...; Python test_audit2_c06 | FAIL, 1.165e-10 | PASS; real grounding still FAIL | same |
+| C-7a | 5e52065 | c07_spc1_thru_skips_missing_grids | fatal, undefined DOF of grid 3 | same result as the explicit list, plus a warning | bdf lib.rs |
+| C-8 | 61a4598 | c08_cquad4_in_plane_bending_one_element_deep | 1.584 Hz | 0.484 Hz, beam theory (within the test tolerance) | shell.rs, plan |
+| C-9 | d7b09ee | c09_duplicate_ids_are_fatal | accepted, 59.22 Hz | fatal, names the ID | bdf lib.rs |
+| C-10 | dd09f99 | c10_lumped_shell_mass_includes_the_offset | CG z = 0 | 0.05 (the offset) | shell.rs, plan, phase5 report |
+| C-11 | 39fa686 | c11_bending_stress_uses_mid2 | 1.836e8 | 3.672e8, from MID2 | shell.rs |
+| C-12 | c4747b9 | c12_mat1_without_g_and_nu_is_refused | accepted, 19.74 Hz | fatal | bdf lib.rs |
+| C-13 | a0409d7 | c13_blank_eigrl_returns_the_lowest_mode | 3 modes | 1 mode | bdf lib.rs |
+| C-14 | cb92c48 | c14_missing_method_is_reported | accepted, 3 modes | fatal with several EIGRL; warning with one | bdf lib.rs |
+| C-15 | 23ff5c5 | c15_bare_plus_continues_the_card_above | 1 mode (5.033 Hz) | 2 modes, spring formulas | lexer.rs |
+| C-16 | 67ef9b3 | c16_negative_corner_jacobian_is_a_warning | fatal, CHEXA 3, -1.581e-3 | warning; patch test passes; inverted element fatal | solid.rs |
+| C-17b | a207413 | c17_round_off_loss_is_reported | 36.16 Hz (exact 12.63), no round-off warning | warning in result, stderr and f06. The frequency is still wrong | sol103 lib.rs |
+| C-18 | 7eef235 | c18_rigid_shear_does_not_amplify_round_off | 0.8967 | 0.8355 | with C-1 |
+| C-19 | f5d23e7 | c19_f06_reports_missing_tables_spoints_and_small_masses | no SPOINT rows, no notices, mass 0.000046 | rows, NOTICE lines, 7 digits | ofp.rs, case_control.rs, plan |
+| C-20 | d04d105 | c20_mpc_component_with_several_digits_is_fatal | accepted | fatal | bdf lib.rs |
 
 - `c10_offset_mass_leaves_no_round_off` passed before the fix as well. It guards against rounding-level mass from C-10.
 - The Python C-5/C-6 tests were written after the Rust fix, but were run and failed on the old `sol103_beam.py`.
@@ -85,7 +85,7 @@ One run each, on a machine with other load (load average about 19), so times are
 
 ## 5. Final check
 
-Last commit 5283e63. `check_all.sh full` (real release profile): cargo rc 0, 114 passed; pytest rc 0, 89 passed; MSC rc 0; no compiler warnings. Worktree clean.
+Last commit eb6b761. `check_all.sh full` (real release profile): cargo rc 0, 114 passed; pytest rc 0, 89 passed; MSC rc 0; no compiler warnings. Worktree clean.
 
 Two existing cancellation tests are timing races and each failed once in a check on the loaded machine, then passed on rerun without a change:
 - `test_p4_cancellation_via_token_callback_error_and_precancelled_token`: the solve takes about 1 ms and can end before the cancel arrives. Under artificial load, the same sequence missed the cancel in 274 of 3000 runs with this branch and 532 of 3000 with the older build in the owner's .venv; without load, 0 of 3000 for both. So the race is not caused by these fixes.

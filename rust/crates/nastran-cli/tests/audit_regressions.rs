@@ -1,10 +1,10 @@
 //! Regression tests for the bugs confirmed in `RUST_SOL103_ADVERSARIAL_REVIEW.md`
-//! (review of commit `5c4c226`, 2026-12-22).
+//! (review of commit `2e8793e`, 2026-12-22).
 //!
 //! Every bug test here was written before its fix and failed on the unfixed code (the one
 //! companion check that already passed says so in its comment). Each doc
 //! comment records the audit finding: severity, location, defect, consequence, evidence
-//! and what the test expects. Line numbers refer to commit `5c4c226`.
+//! and what the test expects. Line numbers refer to commit `2e8793e`.
 //!
 //! Finding 20 (incomplete indefinite factor) is tested in
 //! `crates/nastran-linalg/tests/audit_regressions.rs` because a deck cannot reach it.

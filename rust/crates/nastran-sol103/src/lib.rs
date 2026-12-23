@@ -3,6 +3,7 @@
 //! By architectural contract, `nastran-sol103` consumes [`nastran_core::Model`] directly
 //! and MUST NOT depend on `nastran-bdf`.
 
+pub mod edit;
 pub mod gpsp_sce;
 pub mod gpwg;
 pub mod ofp;

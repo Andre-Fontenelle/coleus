@@ -17,6 +17,7 @@ use nastran_linalg::{ElemEval, assemble_batched_ema};
 use rayon::prelude::*;
 
 use crate::Sol103Result;
+use crate::edit::{CardEdit, edited};
 use crate::gpwg::{GpwgResult, compute_gpwg};
 use crate::viz::solid_faces;
 
@@ -78,6 +79,17 @@ impl ViewerSource {
     /// use [`ViewerHandle::params`] for the values of a subcase.
     pub fn model(&self) -> &Model {
         &self.model
+    }
+
+    /// The same source with other values on the cards of its model, sharing the display data.
+    pub fn with_values(&self, edits: &[CardEdit]) -> Result<Arc<Self>, String> {
+        let data = self.data().map_err(|e| e.to_string())?;
+        Ok(Arc::new(Self {
+            model: RetainedModel::Model(Arc::new(edited(&self.model, edits)?)),
+            config: self.config.clone(),
+            data: OnceLock::from(data),
+            build: Mutex::new(()),
+        }))
     }
 
     /// Options of the solve.

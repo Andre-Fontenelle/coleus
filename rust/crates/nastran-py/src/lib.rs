@@ -4,7 +4,7 @@
 //! Free-threaded builds (`3.13t` / `3.14t`) are explicitly unsupported until `abi3t`
 //! or dedicated free-threaded wheel builds land.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use nastran_core::{
     SolveConfig, SolveMode,
 };
 use nastran_sol103::output::{flatbin, npy, op2};
+use nastran_sol103::edit::{CardEdit, card_values, edited, materials_of, users_of};
 use nastran_sol103::viewer::{Card, RetainedModel, SECTION_NAMES, TYPE_NAMES, Value, ViewerData, ViewerHandle, ViewerSource};
 use nastran_sol103::{Sol103Result, SubcaseResult, viz};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
@@ -534,6 +535,9 @@ impl PyModel {
         if let Some(t) = &settings.title {
             deck.title = t.clone();
         }
+        if !settings.cards.is_empty() {
+            deck.base_model = Arc::new(edited(&deck.base_model, &settings.cards).map_err(PyValueError::new_err)?);
+        }
         for sc in &mut deck.subcases {
             settings.apply_params(&mut sc.params);
             let e = &mut sc.eigrl;
@@ -555,6 +559,18 @@ impl PyModel {
             deck.parse_warnings.push(format!("No EIGRL card: solved for the {DEFAULT_MODES} lowest modes."));
         }
         Ok(deck)
+    }
+
+    /// The viewer data with `settings`.
+    fn handle_with(&self, settings: Option<&Bound<'_, PyDict>>) -> PyResult<ViewerHandle> {
+        let settings = self.settings_from(settings)?;
+        let mut params = *self.handle.params();
+        settings.apply_params(&mut params);
+        let mut source = self.handle.source().clone();
+        if !settings.cards.is_empty() {
+            source = source.with_values(&settings.cards).map_err(PyValueError::new_err)?;
+        }
+        Ok(ViewerHandle::new(source, params))
     }
 
     fn settings_from(&self, given: Option<&Bound<'_, PyDict>>) -> PyResult<Settings> {
@@ -584,11 +600,24 @@ impl PyModel {
                     let known = |g: &i32| *g == 0 || u32::try_from(*g).is_ok_and(|g| self.handle.source().model().grids.ids.contains(&g));
                     s.grdpnt = Some(v.extract::<i32>().ok().filter(known).ok_or_else(|| bad("0 or the ID of a grid"))?);
                 }
+                "cards" => {
+                    let cards: BTreeMap<String, BTreeMap<String, Option<f64>>> = v.extract().map_err(|_| bad("values by card and name"))?;
+                    for (title, values) in cards {
+                        let (card, id) = split_title(&title)?;
+                        s.cards.push(CardEdit { card: card.into(), id, values: values.into_iter().collect() });
+                    }
+                }
                 _ => return Err(PyValueError::new_err(format!("unknown setting: {key}"))),
             }
         }
         Ok(s)
     }
+}
+
+/// Card name and ID of a title such as "PSHELL 11".
+fn split_title(title: &str) -> PyResult<(&str, u32)> {
+    let parts = title.split_once(' ').and_then(|(card, id)| Some((card, id.parse().ok()?)));
+    parts.ok_or_else(|| PyValueError::new_err(format!("not a card and its ID: {title}")))
 }
 
 /// Values that replace those of the deck, in all subcases. `Some(None)` clears a field.
@@ -603,6 +632,7 @@ struct Settings {
     autospc: Option<bool>,
     k6rot: Option<f64>,
     grdpnt: Option<i32>,
+    cards: Vec<CardEdit>,
 }
 
 impl Settings {
@@ -655,9 +685,45 @@ impl PyModel {
         Ok(PyBytes::new(py, &buf))
     }
 
-    /// Element, property and material values of element `eid`.
-    fn element_info<'py>(&self, py: Python<'py>, eid: u32) -> PyResult<Bound<'py, PyDict>> {
-        element_info_to_py(py, &self.handle, eid)
+    /// Element, property and material values of element `eid`, with `settings` as for `solve`.
+    #[pyo3(signature = (eid, settings = None))]
+    fn element_info<'py>(
+        &self,
+        py: Python<'py>,
+        eid: u32,
+        settings: Option<&Bound<'py, PyDict>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        element_info_to_py(py, &self.handle_with(settings)?, eid)
+    }
+
+    /// Titles of the property `title`, such as "PSHELL 11", and of its materials.
+    fn cards_of(&self, title: &str) -> PyResult<Vec<String>> {
+        let (card, id) = split_title(title)?;
+        let materials = materials_of(self.handle.source().model(), card, id);
+        let materials = materials.ok_or_else(|| PyKeyError::new_err(format!("there is no {title}")))?;
+        let titles = materials.into_iter().map(|(card, id)| format!("{card} {id}"));
+        Ok(std::iter::once(title.to_string()).chain(titles).collect())
+    }
+
+    /// Titles of the properties that refer to a material, and the number of `CONROD`s that do.
+    fn users_of(&self, mid: u32) -> (Vec<String>, usize) {
+        let (properties, elements) = users_of(self.handle.source().model(), mid);
+        (properties.into_iter().map(|(card, id)| format!("{card} {id}")).collect(), elements)
+    }
+
+    /// The numbers on a card, with `settings` as for `solve`: `(name, value, implied, can be blank)`.
+    /// The value is `None` if it is blank, and `implied` is what the solver then uses.
+    #[pyo3(signature = (title, settings = None))]
+    #[allow(clippy::type_complexity)]
+    fn card_values(
+        &self,
+        title: &str,
+        settings: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Vec<(String, Option<f64>, Option<f64>, bool)>> {
+        let (card, id) = split_title(title)?;
+        let values = card_values(self.handle_with(settings)?.source().model(), card, id);
+        let values = values.ok_or_else(|| PyKeyError::new_err(format!("there is no {title}")))?;
+        Ok(values.into_iter().map(|v| (v.name, v.value, v.implied, v.can_be_blank)).collect())
     }
 
     /// File the model was read from, if any.
@@ -717,14 +783,12 @@ impl PyModel {
     /// `settings` as for `solve`.
     #[pyo3(signature = (settings = None))]
     fn checks<'py>(&self, py: Python<'py>, settings: Option<&Bound<'py, PyDict>>) -> PyResult<Bound<'py, PyDict>> {
-        let mut params = *self.handle.params();
-        self.settings_from(settings)?.apply_params(&mut params);
-        let handle = ViewerHandle::new(self.handle.source().clone(), params);
+        let handle = self.handle_with(settings)?;
         let c = py.detach(|| handle.model_checks()).map_err(map_nastran_err)?;
         let d = PyDict::new(py);
         d.set_item("warnings", self.warnings.iter().chain(&c.warnings).collect::<Vec<_>>())?;
         d.set_item("mass", c.mass.as_ref().map(|g| g.total_mass))?;
-        d.set_item("wtmass", params.wtmass)?;
+        d.set_item("wtmass", handle.params().wtmass)?;
         d.set_item("cg", c.mass.as_ref().map(|g| g.cg))?;
         d.set_item("inertia", c.mass.as_ref().map(|g| g.i_cg))?;
         d.set_item("unconnected", c.unconnected)?;

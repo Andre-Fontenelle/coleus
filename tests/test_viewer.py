@@ -577,6 +577,90 @@ def test_settings_for_results_from_python() -> None:
         assert post(viewer.url + "api/solve")[1] == {"state": "idle"}
 
 
+@pytest.mark.parametrize(
+    ("name", "old", "new", "cards"),
+    [
+        ("shells", "PSHELL,11,1,.01,1", "PSHELL,11,1,.02,1", {"PSHELL 11": {"T": 0.02}}),
+        ("shells", "MAT8,2,1.35+11", "MAT8,2,2.+11", {"MAT8 2": {"E1": 2e11}}),
+        ("shells", "PCOMP,12,,", "PCOMP,12,-.01,", {"PCOMP 12": {"Z0": -0.01}}),
+        ("solids", "MAT1,2,2.+11,,.3,7850.", "MAT1,2,1.+11,,.2,5000.", {"MAT1 2": {"E": 1e11, "NU": 0.2, "RHO": 5e3}}),
+        ("lines", "PBAR,1,1,1.-3,2.-7", "PBAR,1,1,2.-3,4.-7", {"PBAR 1": {"A": 2e-3, "I1": 4e-7}}),
+        ("lines", "PBEAM,2,2,1.-3", "PBEAM,2,2,3.-3", {"PBEAM 2": {"A": 3e-3}}),
+        ("lines", "PROD,3,2,1.-4", "PROD,3,2,3.-4", {"PROD 3": {"A": 3e-4}}),
+        ("lines", "PELAS,4,3.+5", "PELAS,4,6.+5", {"PELAS 4": {"K": 6e5}}),
+        ("lines", "PBUSH,5,K,1.+6", "PBUSH,5,K,2.+6", {"PBUSH 5": {"K1": 2e6}}),
+        ("lines", "MAT1,1,7.+10,,.33", "MAT1,1,7.+10,3.+10,.33", {"MAT1 1": {"G": 3e10}}),
+    ],
+)
+def test_changed_values_are_like_editing_the_file(name, old, new, cards) -> None:
+    deck = (DECKS / f"viewer_{name}.bdf").read_text()
+    assert deck.count(old) == 1
+    model = _nastran_rs.read_bdf_str(deck)
+    file = _nastran_rs.read_bdf_str(deck.replace(old, new))
+    changed = {"cards": cards}
+    for title in cards:
+        assert model.card_values(title, changed) == file.card_values(title) != model.card_values(title)
+    before, after, expected = (m.solve(*s)[0].result for m, s in ((model, ()), (model, (changed,)), (file, ())))
+    assert np.allclose(after.frequencies_hz, expected.frequencies_hz, rtol=1e-9, atol=1e-3)
+    assert not np.allclose(after.frequencies_hz, before.frequencies_hz, rtol=1e-6, atol=1e-3)
+    assert model.checks(changed)["mass"] == pytest.approx(file.checks()["mass"])
+    eid = int(mesh_of(model)["elem_ids"][0])
+    assert model.element_info(eid, changed) == file.element_info(eid)
+    assert after.element_info(eid) == file.element_info(eid)
+
+
+def test_card_values() -> None:
+    model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
+    assert model.cards_of("PCOMP 12") == ["PCOMP 12", "MAT8 2"]
+    assert model.users_of(1) == (["PSHELL 11"], 0)
+    assert _nastran_rs.read_bdf_file(DECKS / "viewer_lines.bdf").users_of(1)[1] == 1  # the CONROD
+    g = 7e10 / 2.66
+    assert model.card_values("MAT1 1")[1] == ("G", None, pytest.approx(g), True)
+    # A blank G follows E, and can be set and made blank again.
+    assert model.card_values("MAT1 1", {"cards": {"MAT1 1": {"E": 14e10}}})[1][2] == pytest.approx(2 * g)
+    assert model.card_values("MAT1 1", {"cards": {"MAT1 1": {"G": 1e10}}})[1][1] == 1e10
+    assert model.card_values("MAT1 1", {"cards": {"MAT1 1": {"G": None}}}) == model.card_values("MAT1 1")
+    for cards in (
+        {"MAT1 1": {"E": 0.0}}, {"MAT1 1": {"E": None}}, {"MAT1 1": {"NU": 0.6}}, {"MAT1 1": {"RHO": -1.0}},
+        {"MAT1 1": {"E": math.inf}}, {"MAT1 1": {"E": "much"}}, {"MAT1 1": {"MID": 3.0}}, {"MAT1 99": {"E": 1.0}},
+        {"PSHELL 11": {"T": 0.0}}, {"PSHELL": {"T": 1.0}}, {"NOPE 1": {"T": 1.0}},
+    ):
+        with pytest.raises(ValueError):
+            model.validate({"cards": cards})
+    with pytest.raises(KeyError):
+        model.cards_of("PSHELL 99")
+
+
+def test_edit_property_from_the_page() -> None:
+    with nastran_viewer.show(solve("solids"), block=False, open_browser=False) as viewer:
+        def info() -> dict:
+            return json.loads(get(viewer.url + "api/info")[2])
+
+        def values(prop: str) -> dict:
+            cards = json.loads(get(viewer.url + "api/property/" + prop)[2])
+            return {c["title"]: {v["name"]: (v["value"], v["deck"]) for v in c["values"]} for c in cards}
+
+        old = info()["subcases"][0]["frequencies"]
+        assert values("PSOLID/1")["MAT1 1"]["E"] == (7e10, 7e10)
+        cards = {"MAT1 1": {"E": 28e10, "RHO": 2700.0}, "MAT1 2": {"E": 8e11}}
+        model = post(viewer.url + "api/settings", {"modes": None, "v2": 1e9, "cards": cards})[1]["model"]
+        model = post(viewer.url + "api/settings", {"cards": cards})[1]["model"]
+        assert model["settings"] == {"cards": {"MAT1 1": {"E": 28e10}, "MAT1 2": {"E": 8e11}}}  # RHO is as in the deck
+        assert model["edited"] == ["PSOLID 1", "PSOLID 2", "PSOLID 3"] and model["stale"]
+        assert values("PSOLID/1")["MAT1 1"]["E"] == (28e10, 7e10)
+        post(viewer.url + "api/solve")
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        # All moduli are four times as high.
+        assert np.allclose(info()["subcases"][0]["frequencies"], 2 * np.array(old), rtol=1e-6, atol=1e-2)
+        assert values("PSOLID/1")["MAT1 1"]["E"] == (28e10, 7e10)  # still compared to the deck
+        status, answer = post(viewer.url + "api/settings", {"cards": {"MAT1 1": {"E": -1}}})
+        assert status == 400 and answer["error"] == "E must be above 0."
+        for bad in ("PSOLID/99", "NOPE/1"):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                values(bad)
+            assert e.value.code == 404
+
+
 def test_settings_change_the_mass_checks() -> None:
     model = _nastran_rs.read_bdf_file(DECKS / "viewer_solids.bdf")
     before, after = model.checks(), model.checks({"wtmass": 7.0, "grdpnt": 1})

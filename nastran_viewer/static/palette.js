@@ -1,11 +1,13 @@
 // Command palette and keyboard shortcuts.
 //
-// A command is `{ title, run, options, input, stay, keys, words, detail, changed, available }`. It needs
+// A command is `{ title, run, options, load, prompt, input, stay, keys, words, detail, changed, available }`. It needs
 // a title, and one of `run`, `options` and `input`:
 //   title      text in the list, or a function that returns it
 //   run        called without arguments
 //   options    commands to choose from in a second list, which may have shortcuts of their own, or a
-//              function that returns them
+//              function that returns them. An option can have options of its own.
+//   load       async function to call before `options` are listed
+//   prompt     what to type while the options are listed, if it is not the title
 //   input      asks for a text: `{ value, hint, save }`, with functions for the text to start from and
 //              for what to do with the new one. If `save` throws, its message is shown instead of closing.
 //   stay       true to keep the list open after `run`, for example to change more
@@ -42,7 +44,9 @@ function filter(commands, typed) {
   const rank = (command) => {
     const title = text(command.title).toLowerCase(), all = `${title} ${command.words ?? ""}`.toLowerCase();
     if (!words.every((w) => all.includes(w))) return null;
-    return title.startsWith(query) ? 0 : words.every((w) => ` ${title}`.includes(` ${w}`)) ? 1 : 2;
+    if (title.startsWith(query)) return 0;
+    if ((command.words ?? "").toLowerCase().split(" ").includes(query)) return 0.5;
+    return words.every((w) => ` ${title}`.includes(` ${w}`)) ? 1 : 2;
   };
   return commands.map((command) => ({ command, rank: rank(command) })).filter((c) => c.rank !== null)
     .sort((a, b) => a.rank - b.rank).map((c) => c.command);
@@ -57,7 +61,8 @@ export function createPalette(dialog, commands, search, openKeys) {
   const none = dialog.querySelector("p"), nothing = none.textContent;
   const placeholder = input.placeholder;
   let shown = [], active = 0;
-  let parent = null; // the command whose options are listed
+  let path = []; // the commands that led to this list
+  let parent = null; // the last of them, whose options are listed
   let asking = null; // the command whose input is being typed
   let busy = false;
 
@@ -73,15 +78,16 @@ export function createPalette(dialog, commands, search, openKeys) {
     none.className = error ? "error" : "";
     none.hidden = false;
   };
-  /** Lists the options of `command`, or all commands if it is null. */
-  const show = (command, selected = 0) => {
-    parent = command;
+  /** Lists the options of the last command in `to`, or all commands. Selects the one called `selected`. */
+  const show = (to, selected) => {
+    path = to;
+    parent = path.at(-1) ?? null;
     asking = null;
     input.value = "";
-    input.placeholder = command ? text(command.title) : placeholder;
+    input.placeholder = parent ? parent.prompt ?? text(parent.title) : placeholder;
     if (!dialog.open) dialog.showModal();
     update();
-    activate(Math.min(selected, shown.length - 1));
+    activate(Math.max(0, shown.findIndex((c) => text(c.title) === selected)));
   };
   const ask = (command) => {
     asking = command;
@@ -91,17 +97,16 @@ export function createPalette(dialog, commands, search, openKeys) {
     input.placeholder = text(command.title);
     input.value = command.input.value();
     input.select();
-    say(`${text(command.title)}. ${command.input.hint} Enter saves, Esc goes back.`);
+    say(`${text(command.title)}. ${command.input.hint} Enter saves, Esc closes.`);
     if (!dialog.open) dialog.showModal();
   };
-  /** Does `step`, then shows the list again with the same command selected. */
-  const stay = async (step) => {
+  /** Does `step`, then shows a list: this one, with the same command selected, or another. */
+  const stay = async (step, to = path, selected = text((asking ?? shown[active]).title)) => {
     if (busy) return;
     busy = true;
-    const selected = active;
     try {
       await step();
-      if (dialog.open) show(parent, selected);
+      if (dialog.open) show(to, selected);
     } catch (e) {
       say(e.message, true);
     } finally {
@@ -109,7 +114,10 @@ export function createPalette(dialog, commands, search, openKeys) {
     }
   };
   const run = (command) => {
-    if (command.options) return show(command);
+    if (command.options) {
+      const to = [...(dialog.open ? path : []), command];
+      return command.load ? stay(command.load, to, "") : show(to);
+    }
     if (command.input) return ask(command);
     if (command.stay) return stay(command.run);
     dialog.close();
@@ -135,13 +143,13 @@ export function createPalette(dialog, commands, search, openKeys) {
   };
   const toggle = () => {
     if (dialog.open) dialog.close();
-    else show(null);
+    else show([]);
   };
 
   input.oninput = () => { if (!asking) update(); };
   dialog.onkeydown = (e) => {
     if (asking) {
-      if (e.key === "Escape") show(parent, active);
+      if (e.key === "Backspace" && !input.value) show(path, text(asking.title));
       else if (e.key === "Enter" && !e.isComposing) stay(() => asking.input.save(input.value));
       else return;
       e.preventDefault();
@@ -149,7 +157,7 @@ export function createPalette(dialog, commands, search, openKeys) {
     }
     const step = { ArrowDown: 1, ArrowUp: -1 }[e.key];
     if (step && shown.length) activate((active + step + shown.length) % shown.length);
-    else if (e.key === "Backspace" && parent && !input.value) show(null);
+    else if (e.key === "Backspace" && parent && !input.value) show(path.slice(0, -1), text(parent.title));
     else if (e.key === "Enter" && !e.isComposing) { if (shown[active]) run(shown[active]); }
     else return;
     e.preventDefault();
@@ -159,6 +167,12 @@ export function createPalette(dialog, commands, search, openKeys) {
 
   // Before anything else sees the key: sliders use the arrows, and browsers go back or forward.
   window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && dialog.open && !e.isComposing) {
+      e.preventDefault();
+      e.stopPropagation();
+      dialog.close();
+      return;
+    }
     const open = pressed(e, openKeys);
     // While the palette is open, keys such as Cmd+Left belong to its text field.
     const command = open || dialog.open ? null : commands.flatMap((c) => [c, ...(Array.isArray(c.options) ? c.options : [])]).find((c) => c.keys && pressed(e, c.keys));

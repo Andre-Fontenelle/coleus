@@ -215,6 +215,7 @@ async function changeSettings(settings) {
     state.checks.clear();
     state.marked.clear();
     loadChecks();
+    if (state.selection?.element !== undefined) select(state.selection); // its panel lists the values
   }
   showTitle();
 }
@@ -260,7 +261,76 @@ function settingOptions() {
     setting("Shell drilling stiffness (K6ROT)", "k6rot", "param k6rot", num, typed("PARAM,K6ROT.")),
     setting("Mass reference point (GRDPNT)", "grdpnt", "param grdpnt grid", (v) => (v > 0 ? `Grid #${v}` : "Origin"), typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT).")),
     setting("Title", "title", "name", cut, typed("Shown at the top of the page.", (text) => text.trim())),
-    { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).length > 0, run: () => changeSettings({}) },
+    { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).some((key) => key !== "cards"), run: () => changeSettings(settings.cards ? { cards: settings.cards } : {}) },
+  ];
+}
+
+// ---- property values -------------------------------------------------------------------------
+
+/** What to know about a value before changing it. */
+const VALUE_HINTS = [
+  [/^MAT1 /, "G", "Used for torsion and transverse shear only."],
+  [/^PSHELL /, "Z1", "For stresses only, so it does not change the modes."],
+  [/^PSHELL /, "Z2", "For stresses only, so it does not change the modes."],
+  [/^PELAS /, "GE", "Damping, which does not change the modes."],
+];
+
+/** All properties with elements, to choose from by ID. */
+const propertyOptions = () => [
+  ...state.mesh.properties.map(([card, pid]) => {
+    const edited = () => state.info.model.edited.includes(`${card} ${pid}`);
+    const load = async () => { state.property = await getJson(`/api/property/${card}/${pid}`); };
+    return { title: `${card} #${pid}`, words: String(pid), changed: edited, detail: () => (edited() ? "changed" : ""), load, options: () => valueOptions(load) };
+  }),
+  {
+    title: "Reset all properties to the file's values", words: "undo", stay: true, available: () => Boolean(state.info.model.settings.cards),
+    run: () => { const { cards, ...others } = state.info.model.settings; return changeSettings(others); },
+  },
+];
+
+/** The numbers on the cards in `state.property`, which `load` reads again. */
+function valueOptions(load) {
+  const cards = state.property;
+  const change = async (edit) => {
+    const settings = structuredClone(state.info.model.settings);
+    settings.cards ??= {};
+    edit(settings.cards);
+    await changeSettings(settings);
+    await load();
+  };
+  const plural = (n, what) => `${n} other ${n === 1 ? what : what.replace(/y$/, "ie") + "s"}`;
+  const rows = cards.flatMap(({ title: card, values, others, elements }, i) => values.map((v) => {
+    const names = SCIENTIFIC.find(([cardNames]) => cardNames.test(card))?.[1];
+    const format = names?.test(v.name) ? scientific : num;
+    const show = (value, implied) => (value ?? implied) === null ? "blank" : format(value ?? implied);
+    // "auto" is a blank field for which the solver works out a number.
+    const now = show(v.value, v.implied) + (v.value === null && v.implied !== null ? " auto" : "");
+    const same = v.value === v.deck && v.implied === v.deck_implied;
+    const users = [others && plural(others, "property"), elements && `${elements} CONROD${elements === 1 ? "" : "s"}`].filter(Boolean).join(" and ");
+    const hint = [
+      VALUE_HINTS.find(([cardNames, name]) => cardNames.test(card) && name === v.name)?.[2],
+      card.startsWith("MAT1 ") && v.name === "G" ? "Leave it empty to follow E and NU." : v.can_be_blank && "Leave it empty for a blank field.",
+      users && `${withHash(card)} is also used by ${users}, which change too.`,
+    ].filter(Boolean).join(" ");
+    return {
+      title: i === 0 ? v.name : `${v.name} (${withHash(card)})`, words: card,
+      changed: () => !same, detail: same ? now : `${now}  (file: ${show(v.deck, v.deck_implied)})`,
+      input: {
+        hint, value: () => (v.value === null ? "" : names?.test(v.name) ? v.value.toExponential() : String(v.value)),
+        save: (typed) => {
+          const value = v.can_be_blank && typed.trim() === "" ? null : parseNumber(typed);
+          return change((all) => { (all[card] ??= {})[v.name] = value; });
+        },
+      },
+    };
+  }));
+  return [
+    { title: "Solve now", words: "run", available: canSolve, run: () => solve() },
+    ...rows,
+    {
+      title: "Reset to the file's values", words: "undo", stay: true, available: () => cards.some((c) => c.title in (state.info.model.settings.cards ?? {})),
+      run: () => change((all) => { for (const c of cards) delete all[c.title]; }),
+    },
   ];
 }
 
@@ -1330,9 +1400,13 @@ const COMMANDS = [
     available: () => hasMesh() && Boolean(state.info?.model.deck), options: settingOptions,
   },
   {
-    title: "Solution settings", words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info?.model.error),
-    run: () => showError(new Error(`This cannot be solved: ${state.info.model.error}`)),
+    title: "Edit property", words: "change values material thickness area stiffness e g nu rho pid mid", prompt: "ID of a property",
+    available: () => hasMesh() && Boolean(state.info?.model.deck) && state.mesh.properties.length > 0, options: propertyOptions,
   },
+  ...["Solution settings", "Edit property"].map((title) => ({
+    title, words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info?.model.error),
+    run: () => showError(new Error(`This cannot be solved: ${state.info.model.error}`)),
+  })),
   { title: "Reload file", words: "read again open bdf refresh", available: () => hasMesh() && !isSolving() && Boolean(state.info?.model.can_reload), run: reloadFile },
   { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved(), run: () => togglePanel("overview") },
   { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: hasMesh, run: () => togglePanel("checks") },

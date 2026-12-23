@@ -66,9 +66,39 @@ class Solver:
             "settings": self.settings,
             "deck": None if error else self.model.settings,
             "error": _plain(error) if error else None,
+            "edited": self._edited(),
             "stale": self.solved_with not in (None, self.settings),
             "can_reload": self.model is not None and self.model.path is not None,
         }
+
+    def _edited(self) -> list[str]:
+        """Properties with changed values, their own or those of a material."""
+        out: set[str] = set()
+        for title in self.settings.get("cards", {}):
+            card, _, number = title.partition(" ")
+            out.update(self.model.users_of(int(number))[0] if card.startswith("MAT") else [title])
+        return sorted(out)
+
+    def property(self, title: str) -> list[dict[str, Any]]:
+        """A property and its materials, with each value as it is now and in the deck."""
+        if self.model is None:
+            raise KeyError("the results are from different runs")
+        out = []
+        for card in self.model.cards_of(title):
+            users, elements = self.model.users_of(int(card.split()[1])) if card.startswith("MAT") else ([title], 0)
+            now, deck = self.model.card_values(card, self.settings), self.model.card_values(card)
+            out.append(
+                {
+                    "title": card,
+                    "others": len(users) - 1,
+                    "elements": elements,
+                    "values": [
+                        {"name": n, "value": v, "implied": i, "deck": dv, "deck_implied": di, "can_be_blank": blank}
+                        for (n, v, i, blank), (_, dv, di, _) in zip(now, deck, strict=True)
+                    ],
+                }
+            )
+        return out
 
     def start(self) -> None:
         """Does nothing if a solve is running, or if the results are up to date."""
@@ -95,7 +125,14 @@ class Solver:
                 raise ValueError("the results are from different runs")
             self.model.validate(settings)
             deck = self.model.settings
-            self.settings = {k: v for k, v in settings.items() if any(v != d for d in deck[k])}
+            cards = {}
+            for title, values in settings.get("cards", {}).items():
+                original = {name: value for name, value, _, _ in self.model.card_values(title)}
+                if kept := {name: v for name, v in values.items() if v != original[name]}:
+                    cards[title] = kept
+            self.settings = {k: v for k, v in settings.items() if k != "cards" and any(v != d for d in deck[k])}
+            if cards:
+                self.settings["cards"] = cards
 
     def reload(self) -> None:
         """Read the file again, and drop the results and changed settings."""
@@ -299,7 +336,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def _read_settings(self) -> dict[str, Any]:
         size = int(self.headers.get("Content-Length", 0))
-        if not 0 < size <= 10_000:
+        if not 0 < size <= 10_000_000:
             raise ValueError("unexpected size of the settings")
         settings = json.loads(self.rfile.read(size))
         if not isinstance(settings, dict):
@@ -327,6 +364,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(_info(subcases, self.server.solver))
         if url.path == "/api/solve":
             return self._send_json(self.server.solver.status)
+        if m := re.fullmatch(r"/api/property/([A-Z]+)/(\d+)", url.path, re.ASCII):
+            return self._send_json(self.server.solver.property(f"{m[1]} {int(m[2])}"))
         m = re.fullmatch(r"/api/(\d+)/(tables|checks|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)
         if not m or (m[3] is None) != (m[2] in ("tables", "checks", "mesh")):
             raise KeyError(f"no such page: {url.path}")
@@ -339,7 +378,9 @@ class _Handler(BaseHTTPRequestHandler):
         if what == "element":
             if arg >= 2**32:
                 raise KeyError(f"no element with ID {arg}")
-            return self._send_json(res.element_info(arg))
+            # Results have the values they were solved with.
+            changes = () if _is_solved(res) else (self.server.solver.settings,)
+            return self._send_json(res.element_info(arg, *changes))
         if what == "mesh":
             return self._send(200, res.viewer_mesh_bytes())
         if not _is_solved(res):

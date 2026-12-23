@@ -620,6 +620,10 @@ fn split_title(title: &str) -> PyResult<(&str, u32)> {
     parts.ok_or_else(|| PyValueError::new_err(format!("not a card and its ID: {title}")))
 }
 
+fn titles(cards: Vec<(&str, u32)>) -> Vec<String> {
+    cards.into_iter().map(|(card, id)| format!("{card} {id}")).collect()
+}
+
 /// Values that replace those of the deck, in all subcases. `Some(None)` clears a field.
 #[derive(Default)]
 struct Settings {
@@ -696,22 +700,32 @@ impl PyModel {
         element_info_to_py(py, &self.handle_with(settings)?, eid)
     }
 
-    /// Titles of the property `title`, such as "PSHELL 11", and of its materials.
-    fn cards_of(&self, title: &str) -> PyResult<Vec<String>> {
+    /// Titles of all materials, such as "MAT1 3".
+    #[getter]
+    fn materials(&self) -> Vec<String> {
+        let model = self.handle.source().model();
+        let mut all: Vec<(&str, u32)> = model.materials.keys().map(|&mid| ("MAT1", mid)).collect();
+        all.extend(model.mat8s.keys().map(|&mid| ("MAT8", mid)));
+        all.sort_unstable_by_key(|&(card, mid)| (mid, card));
+        titles(all)
+    }
+
+    /// Titles of the card `title`, such as "PSHELL 11", and of the materials it refers to.
+    #[pyo3(signature = (title, settings = None))]
+    fn cards_of(&self, title: &str, settings: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<String>> {
         let (card, id) = split_title(title)?;
-        let materials = materials_of(self.handle.source().model(), card, id);
+        let materials = materials_of(self.handle_with(settings)?.source().model(), card, id);
         let materials = materials.ok_or_else(|| PyKeyError::new_err(format!("there is no {title}")))?;
-        let titles = materials.into_iter().map(|(card, id)| format!("{card} {id}"));
-        Ok(std::iter::once(title.to_string()).chain(titles).collect())
+        Ok(std::iter::once(title.to_string()).chain(titles(materials)).collect())
     }
 
-    /// Titles of the properties that refer to a material, and the number of `CONROD`s that do.
-    fn users_of(&self, mid: u32) -> (Vec<String>, usize) {
-        let (properties, elements) = users_of(self.handle.source().model(), mid);
-        (properties.into_iter().map(|(card, id)| format!("{card} {id}")).collect(), elements)
+    /// Titles of the properties and `CONROD`s that refer to a material.
+    #[pyo3(signature = (mid, settings = None))]
+    fn users_of(&self, mid: u32, settings: Option<&Bound<'_, PyDict>>) -> PyResult<Vec<String>> {
+        Ok(titles(users_of(self.handle_with(settings)?.source().model(), mid)))
     }
 
-    /// The numbers on a card, with `settings` as for `solve`: `(name, value, implied, can be blank)`.
+    /// The values on a card, with `settings` as for `solve`: `(name, value, implied, can be blank, kind)`.
     /// The value is `None` if it is blank, and `implied` is what the solver then uses.
     #[pyo3(signature = (title, settings = None))]
     #[allow(clippy::type_complexity)]
@@ -719,11 +733,11 @@ impl PyModel {
         &self,
         title: &str,
         settings: Option<&Bound<'_, PyDict>>,
-    ) -> PyResult<Vec<(String, Option<f64>, Option<f64>, bool)>> {
+    ) -> PyResult<Vec<(String, Option<f64>, Option<f64>, bool, &'static str)>> {
         let (card, id) = split_title(title)?;
         let values = card_values(self.handle_with(settings)?.source().model(), card, id);
         let values = values.ok_or_else(|| PyKeyError::new_err(format!("there is no {title}")))?;
-        Ok(values.into_iter().map(|v| (v.name, v.value, v.implied, v.can_be_blank)).collect())
+        Ok(values.into_iter().map(|v| (v.name, v.value, v.implied, v.can_be_blank, v.kind)).collect())
     }
 
     /// File the model was read from, if any.

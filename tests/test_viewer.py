@@ -590,6 +590,23 @@ def test_settings_for_results_from_python() -> None:
         ("lines", "PELAS,4,3.+5", "PELAS,4,6.+5", {"PELAS 4": {"K": 6e5}}),
         ("lines", "PBUSH,5,K,1.+6", "PBUSH,5,K,2.+6", {"PBUSH 5": {"K1": 2e6}}),
         ("lines", "MAT1,1,7.+10,,.33", "MAT1,1,7.+10,3.+10,.33", {"MAT1 1": {"G": 3e10}}),
+        ("lines", "PBAR,1,1,", "PBAR,1,2,", {"PBAR 1": {"MID": 2}}),
+        ("lines", "PBEAM,2,2,", "PBEAM,2,1,", {"PBEAM 2": {"MID": 1}}),
+        ("lines", "PROD,3,2,", "PROD,3,1,", {"PROD 3": {"MID": 1}}),
+        ("solids", "PSOLID,1,1", "PSOLID,1,2", {"PSOLID 1": {"MID": 2}}),
+        ("shells", "PSHELL,11,1,.01,1,,1", "PSHELL,11,2,.01,2,,2", {"PSHELL 11": {"MID1": 2, "MID2": 2, "MID3": 2}}),
+        ("shells", "PSHELL,11,1,.01,1,,1", "PSHELL,11,1,.01,1", {"PSHELL 11": {"MID3": None}}),
+        ("shells", "CQUAD4,103,12,3,4,9,8", "CQUAD4,103,12,3,4,9,8,30.,.02", {"CQUAD4 103": {"THETA": 30, "ZOFFS": 0.02}}),
+        ("shells", "CQUAD4,101,11,1,2,7,6", "CQUAD4,101,11,1,2,7,6,,,\n,,,.02,.02,.02,.02", {"CQUAD4 101": dict.fromkeys(("T1", "T2", "T3", "T4"), 0.02)}),
+        ("shells", "CTRIA3,116,12,19,20,25", "CTRIA3,116,12,19,20,25,45.", {"CTRIA3 116": {"THETA": 45}}),
+        ("lines", "CBAR,2,1,2,3,0.,1.,0.", "CBAR,2,1,2,3,0.,0.,1.,,\n,5,56,0.,.1,0.,0.,.1,0.", {"CBAR 2": {"X2": 0, "X3": 1, "PA": 5, "PB": 56, "W2A": 0.1, "W2B": 0.1}}),
+        ("lines", "CBEAM,4,2,4,5,0.,1.,0.", "CBEAM,4,2,4,5,0.,1.,0.,,\n,,45,0.,0.,.1", {"CBEAM 4": {"PB": 45, "W3A": 0.1}}),
+        ("lines", "CONROD,6,4,7,1,2.-4", "CONROD,6,4,7,2,4.-4", {"CONROD 6": {"MID": 2, "A": 4e-4}}),
+        ("lines", "CELAS2,8,2.+4", "CELAS2,8,9.+4", {"CELAS2 8": {"K": 9e4}}),
+        ("lines", "CBUSH,11,5,8,9,0.,1.,0.", "CBUSH,11,5,8,9,0.,1.,0.,,\n,.1", {"CBUSH 11": {"S": 0.1}}),
+        ("lines", "CONM2,30,13,,25.,.1,", "CONM2,30,13,,50.,.3,", {"CONM2 30": {"M": 50, "X1": 0.3}}),
+        ("lines", "RBE2,20,9,123456,", "RBE2,20,9,23456,", {"RBE2 20": {"CM": 23456}}),
+        ("lines", "RBE3,21,,13,123456,", "RBE3,21,,13,123,", {"RBE3 21": {"REFC": 123}}),
     ],
 )
 def test_changed_values_are_like_editing_the_file(name, old, new, cards) -> None:
@@ -609,20 +626,40 @@ def test_changed_values_are_like_editing_the_file(name, old, new, cards) -> None
     assert after.element_info(eid) == file.element_info(eid)
 
 
+def test_every_value_of_every_card_can_be_set() -> None:
+    for name in ("lines", "shells", "solids"):
+        model = _nastran_rs.read_bdf_file(DECKS / f"viewer_{name}.bdf")
+        info, elements = model.viewer_info(), mesh_of(model)
+        titles = [f"{info['types'][t]} {i}" for t, i in zip(elements["elem_type"], elements["elem_ids"], strict=True)]
+        titles += [f"{card} {pid}" for card, pid in info["properties"]] + model.materials
+        for title in titles:
+            for field, value, _, can_be_blank, kind in model.card_values(title):
+                new = {"MAT1": 1, "MAT1 or MAT8": 1, "digits": 5, "number": 0.25}[kind]
+                changed = {v[0]: v[1] for v in model.card_values(title, {"cards": {title: {field: new}}})}
+                assert changed == {v[0]: v[1] for v in model.card_values(title)} | {field: new}, (title, field)
+                if can_be_blank and field != "MID1":
+                    model.validate({"cards": {title: {field: None}}})
+
+
 def test_card_values() -> None:
     model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
     assert model.cards_of("PCOMP 12") == ["PCOMP 12", "MAT8 2"]
-    assert model.users_of(1) == (["PSHELL 11"], 0)
-    assert _nastran_rs.read_bdf_file(DECKS / "viewer_lines.bdf").users_of(1)[1] == 1  # the CONROD
+    assert model.users_of(1) == ["PSHELL 11"]
+    assert model.materials == ["MAT1 1", "MAT8 2"]
+    assert _nastran_rs.read_bdf_file(DECKS / "viewer_lines.bdf").users_of(1) == ["CONROD 6", "PBAR 1"]
     g = 7e10 / 2.66
-    assert model.card_values("MAT1 1")[1] == ("G", None, pytest.approx(g), True)
+    assert model.card_values("MAT1 1")[1] == ("G", None, pytest.approx(g), True, "number")
+    to_mat8 = {"cards": {"PSHELL 11": {"MID1": 2}}}
+    assert model.cards_of("PSHELL 11", to_mat8) == ["PSHELL 11", "MAT1 1", "MAT8 2"]
+    assert model.users_of(2, to_mat8) == ["PCOMP 12", "PSHELL 11"]
     # A blank G follows E, and can be set and made blank again.
     assert model.card_values("MAT1 1", {"cards": {"MAT1 1": {"E": 14e10}}})[1][2] == pytest.approx(2 * g)
     assert model.card_values("MAT1 1", {"cards": {"MAT1 1": {"G": 1e10}}})[1][1] == 1e10
     assert model.card_values("MAT1 1", {"cards": {"MAT1 1": {"G": None}}}) == model.card_values("MAT1 1")
     for cards in (
         {"MAT1 1": {"E": 0.0}}, {"MAT1 1": {"E": None}}, {"MAT1 1": {"NU": 0.6}}, {"MAT1 1": {"RHO": -1.0}},
-        {"MAT1 1": {"E": math.inf}}, {"MAT1 1": {"E": "much"}}, {"MAT1 1": {"MID": 3.0}}, {"MAT1 99": {"E": 1.0}},
+        {"MAT1 1": {"E": math.inf}}, {"MAT1 1": {"E": "much"}}, {"MAT1 1": {"MID": 3.0}}, {"PSHELL 11": {"MID1": 99}}, {"PSHELL 11": {"MID1": None, "MID2": None}},
+        {"PCOMP 12": {"Ply 1 MID": None}}, {"PCOMP 12": {"Ply 1 MID": 1.5}}, {"CQUAD4 999": {"ZOFFS": 1.0}}, {"CTRIA3 101": {"ZOFFS": 1.0}}, {"MAT1 99": {"E": 1.0}},
         {"PSHELL 11": {"T": 0.0}}, {"PSHELL": {"T": 1.0}}, {"NOPE 1": {"T": 1.0}},
     ):
         with pytest.raises(ValueError):
@@ -636,8 +673,8 @@ def test_edit_property_from_the_page() -> None:
         def info() -> dict:
             return json.loads(get(viewer.url + "api/info")[2])
 
-        def values(prop: str) -> dict:
-            cards = json.loads(get(viewer.url + "api/property/" + prop)[2])
+        def values(title: str) -> dict:
+            cards = json.loads(get(viewer.url + "api/card/" + title)[2])
             return {c["title"]: {v["name"]: (v["value"], v["deck"]) for v in c["values"]} for c in cards}
 
         old = info()["subcases"][0]["frequencies"]
@@ -646,7 +683,7 @@ def test_edit_property_from_the_page() -> None:
         model = post(viewer.url + "api/settings", {"modes": None, "v2": 1e9, "cards": cards})[1]["model"]
         model = post(viewer.url + "api/settings", {"cards": cards})[1]["model"]
         assert model["settings"] == {"cards": {"MAT1 1": {"E": 28e10}, "MAT1 2": {"E": 8e11}}}  # RHO is as in the deck
-        assert model["edited"] == ["PSOLID 1", "PSOLID 2", "PSOLID 3"] and model["stale"]
+        assert model["edited"] == ["MAT1 1", "MAT1 2", "PSOLID 1", "PSOLID 2", "PSOLID 3"] and model["stale"]
         assert values("PSOLID/1")["MAT1 1"]["E"] == (28e10, 7e10)
         post(viewer.url + "api/solve")
         assert wait_for_solve(viewer.url) == {"state": "done"}
@@ -655,6 +692,8 @@ def test_edit_property_from_the_page() -> None:
         assert values("PSOLID/1")["MAT1 1"]["E"] == (28e10, 7e10)  # still compared to the deck
         status, answer = post(viewer.url + "api/settings", {"cards": {"MAT1 1": {"E": -1}}})
         assert status == 400 and answer["error"] == "E must be above 0."
+        assert post(viewer.url + "api/settings", {"cards": {"PSOLID 1": {"MID": 2}}})[1]["model"]["edited"] == ["PSOLID 1"]
+        assert list(values("PSOLID/1")) == ["PSOLID 1", "MAT1 2"]
         for bad in ("PSOLID/99", "NOPE/1"):
             with pytest.raises(urllib.error.HTTPError) as e:
                 values(bad)

@@ -48,6 +48,7 @@ class Solver:
         self._token: Any = None
         self.status: dict[str, Any] = {"state": "idle"}
         self.settings: dict[str, Any] = {}
+        self.edited: list[str] = []
         self.solved_with: dict[str, Any] | None = None
         # None if the results being shown are from different runs.
         self.model: Any = server.subcases[0].result
@@ -66,35 +67,50 @@ class Solver:
             "settings": self.settings,
             "deck": None if error else self.model.settings,
             "error": _plain(error) if error else None,
-            "edited": self._edited(),
+            "edited": self.edited,
+            "materials": self.model.materials if self.model else [],
             "stale": self.solved_with not in (None, self.settings),
             "can_reload": self.model is not None and self.model.path is not None,
         }
 
     def _edited(self) -> list[str]:
-        """Properties with changed values, their own or those of a material."""
+        """Cards with changed values, their own or those of a material."""
         out: set[str] = set()
         for title in self.settings.get("cards", {}):
             card, _, number = title.partition(" ")
-            out.update(self.model.users_of(int(number))[0] if card.startswith("MAT") else [title])
+            out.add(title)
+            if card.startswith("MAT"):
+                out.update(self.model.users_of(int(number), self.settings))
         return sorted(out)
 
-    def property(self, title: str) -> list[dict[str, Any]]:
-        """A property and its materials, with each value as it is now and in the deck."""
+    def card(self, title: str) -> list[dict[str, Any]]:
+        """A card and the materials it refers to, with each value as it is now and in the deck."""
         if self.model is None:
             raise KeyError("the results are from different runs")
         out = []
-        for card in self.model.cards_of(title):
-            users, elements = self.model.users_of(int(card.split()[1])) if card.startswith("MAT") else ([title], 0)
+        for card in self.model.cards_of(title, self.settings):
+            users = self.model.users_of(int(card.split()[1]), self.settings) if card.startswith("MAT") else []
+            others = [u for u in users if u != title]
+            elements = sum(u.startswith("CONROD") for u in others)
             now, deck = self.model.card_values(card, self.settings), self.model.card_values(card)
             out.append(
                 {
                     "title": card,
-                    "others": len(users) - 1,
+                    "properties": len(others) - elements,
                     "elements": elements,
                     "values": [
-                        {"name": n, "value": v, "implied": i, "deck": dv, "deck_implied": di, "can_be_blank": blank}
-                        for (n, v, i, blank), (_, dv, di, _) in zip(now, deck, strict=True)
+                        {
+                            "name": name,
+                            "value": value,
+                            "implied": implied,
+                            "deck": deck_value,
+                            "deck_implied": deck_implied,
+                            "can_be_blank": can_be_blank,
+                            "kind": kind,
+                        }
+                        for (name, value, implied, can_be_blank, kind), (_, deck_value, deck_implied, _, _) in zip(
+                            now, deck, strict=True
+                        )
                     ],
                 }
             )
@@ -127,12 +143,13 @@ class Solver:
             deck = self.model.settings
             cards = {}
             for title, values in settings.get("cards", {}).items():
-                original = {name: value for name, value, _, _ in self.model.card_values(title)}
+                original = {name: value for name, value, *_ in self.model.card_values(title)}
                 if kept := {name: v for name, v in values.items() if v != original[name]}:
                     cards[title] = kept
             self.settings = {k: v for k, v in settings.items() if k != "cards" and any(v != d for d in deck[k])}
             if cards:
                 self.settings["cards"] = cards
+            self.edited = self._edited()
 
     def reload(self) -> None:
         """Read the file again, and drop the results and changed settings."""
@@ -146,7 +163,7 @@ class Solver:
             path = self.model.path
             self.model = _nastran_rs.read_bdf_file(path)
             self._server.subcases = [Subcase(1, "", self.model, path.name)]
-            self.settings, self.solved_with, self.status = {}, None, {"state": "idle"}
+            self.settings, self.edited, self.solved_with, self.status = {}, [], None, {"state": "idle"}
 
     def _run(self, model: Any, settings: dict[str, Any], token: Any) -> None:
         import _nastran_rs
@@ -364,8 +381,8 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(_info(subcases, self.server.solver))
         if url.path == "/api/solve":
             return self._send_json(self.server.solver.status)
-        if m := re.fullmatch(r"/api/property/([A-Z]+)/(\d+)", url.path, re.ASCII):
-            return self._send_json(self.server.solver.property(f"{m[1]} {int(m[2])}"))
+        if m := re.fullmatch(r"/api/card/([A-Z]+\d?)/(\d+)", url.path, re.ASCII):
+            return self._send_json(self.server.solver.card(f"{m[1]} {int(m[2])}"))
         m = re.fullmatch(r"/api/(\d+)/(tables|checks|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)
         if not m or (m[3] is None) != (m[2] in ("tables", "checks", "mesh")):
             raise KeyError(f"no such page: {url.path}")

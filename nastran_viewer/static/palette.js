@@ -1,16 +1,19 @@
 // Command palette and keyboard shortcuts.
 //
-// A command is `{ title, run, options, load, prompt, input, stay, keys, words, detail, changed, available }`. It needs
+// A command is `{ title, run, options, search, load, prompt, input, stay, back, keys, words, detail, changed, available }`. It needs
 // a title, and one of `run`, `options` and `input`:
 //   title      text in the list, or a function that returns it
 //   run        called without arguments
 //   options    commands to choose from in a second list, which may have shortcuts of their own, or a
 //              function that returns them. An option can have options of its own.
+//   search     function that returns the options for a typed text, instead of `options`, if there are
+//              too many to list
 //   load       async function to call before `options` are listed
 //   prompt     what to type while the options are listed, if it is not the title
 //   input      asks for a text: `{ value, hint, save }`, with functions for the text to start from and
 //              for what to do with the new one. If `save` throws, its message is shown instead of closing.
 //   stay       true to keep the list open after `run`, for example to change more
+//   back       true to return to the list before this one after `run`, for options that set a value
 //   keys       shortcut such as "Mod+Shift+O"; "Mod" is Cmd on a Mac and Ctrl elsewhere. The last
 //              part is a `KeyboardEvent.key`. Setting it is all it takes to add a shortcut.
 //   words      more words to find it by
@@ -114,11 +117,12 @@ export function createPalette(dialog, commands, search, openKeys) {
     }
   };
   const run = (command) => {
-    if (command.options) {
+    if (command.options || command.search) {
       const to = [...(dialog.open ? path : []), command];
       return command.load ? stay(command.load, to, "") : show(to);
     }
     if (command.input) return ask(command);
+    if (command.back) return stay(command.run, path.slice(0, -1), text(parent.title));
     if (command.stay) return stay(command.run);
     dialog.close();
     command.run();
@@ -126,12 +130,12 @@ export function createPalette(dialog, commands, search, openKeys) {
   const span = (className, textContent) => Object.assign(document.createElement("span"), { className, textContent });
   const update = () => {
     const typed = input.value;
-    shown = parent ? filter(text(parent.options).filter(usable), typed) : [...search(typed), ...filter(commands.filter(usable), typed)];
+    shown = parent?.search ? parent.search(typed).filter(usable) : parent ? filter(text(parent.options).filter(usable), typed) : [...search(typed), ...filter(commands.filter(usable), typed)];
     list.replaceChildren(...shown.map((command, i) => {
       const row = Object.assign(document.createElement("div"), { id: `command-${i}`, role: "option", className: command.changed?.() ? "changed" : "", onclick: () => run(command) });
       row.append(span("title", text(command.title)));
       if (command.detail) row.append(span("detail", text(command.detail)));
-      if (command.options) row.append(span("detail", "›"));
+      if (command.options || command.search) row.append(span("detail", "›"));
       if (command.keys) row.append(Object.assign(document.createElement("kbd"), { textContent: describeKeys(command.keys) }));
       // Only when the pointer moves: a list that changes under a resting pointer must not select.
       row.onpointermove = () => { if (active !== i) activate(i); };

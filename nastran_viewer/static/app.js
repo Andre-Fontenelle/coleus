@@ -265,32 +265,57 @@ function settingOptions() {
   ];
 }
 
-// ---- property values -------------------------------------------------------------------------
+// ---- editing cards ---------------------------------------------------------------------------
 
 /** What to know about a value before changing it. */
 const VALUE_HINTS = [
-  [/^MAT1 /, "G", "Used for torsion and transverse shear only."],
-  [/^PSHELL /, "Z1", "For stresses only, so it does not change the modes."],
-  [/^PSHELL /, "Z2", "For stresses only, so it does not change the modes."],
-  [/^PELAS /, "GE", "Damping, which does not change the modes."],
+  [/^MAT1 /, /^G$/, "Used for torsion and transverse shear only."],
+  [/^PSHELL /, /^Z/, "For stresses only, so it does not change the modes."],
+  [/^PELAS /, /^GE$/, "Damping, which does not change the modes."],
+  [/^(CBAR|CBEAM|CBUSH) /, /^X/, "Part of the orientation vector, in basic axes."],
+  [/^(CBAR|CBEAM) /, /^W/, "Offset of the end from its grid, in the displacement axes of the grid."],
+  [/^(CBAR|CBEAM) /, /^P/, "Released directions of the end, such as 456."],
+  [/^CONM2 /, /^X/, "Offset of the mass from its grid, in the axes of its CID."],
+  [/^(CQUAD4|CTRIA3) /, /^T\d/, "Thickness at a corner. The element uses the average, and T of the PSHELL for blank corners."],
+  [/^RBE/, /^(CM|REFC|C\d)/, "Directions from 1 to 6, such as 123."],
 ];
 
-/** All properties with elements, to choose from by ID. */
-const propertyOptions = () => [
-  ...state.mesh.properties.map(([card, pid]) => {
-    const edited = () => state.info.model.edited.includes(`${card} ${pid}`);
-    const load = async () => { state.property = await getJson(`/api/property/${card}/${pid}`); };
-    return { title: `${card} #${pid}`, words: String(pid), changed: edited, detail: () => (edited() ? "changed" : ""), load, options: () => valueOptions(load) };
-  }),
-  {
-    title: "Reset all properties to the file's values", words: "undo", stay: true, available: () => Boolean(state.info.model.settings.cards),
-    run: () => { const { cards, ...others } = state.info.model.settings; return changeSettings(others); },
-  },
-];
+/** The command that lists the values of the card `title`, such as "PSHELL 11", and of its materials. */
+function cardCommand(title) {
+  let cards = null;
+  const load = async () => { cards = await getJson(`/api/card/${title.replace(" ", "/")}`); };
+  const edited = () => state.info.model.edited.includes(title);
+  return {
+    title: withHash(title), words: title.split(" ")[1], changed: edited, detail: () => (edited() ? "changed" : ""),
+    load, options: () => valueOptions(cards, load),
+  };
+}
 
-/** The numbers on the cards in `state.property`, which `load` reads again. */
-function valueOptions(load) {
-  const cards = state.property;
+const resetCards = {
+  title: "Reset all properties, materials and elements", words: "undo file values", stay: true, available: () => Boolean(state.info.model.settings.cards),
+  run: () => { const { cards, ...others } = state.info.model.settings; return changeSettings(others); },
+};
+
+const propertyOptions = () => [...state.mesh.properties.map((p) => cardCommand(p.join(" "))), resetCards];
+const materialOptions = () => [...state.info.model.materials.map(cardCommand), resetCards];
+
+/** The element with the typed ID. Without one, the selected element and those with changed values. */
+function elementOptions(typed) {
+  const { mesh } = state;
+  const title = (e) => `${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`;
+  const listed = (e) => {
+    const property = mesh.elem_prop[e] === NONE ? [] : [cardCommand(mesh.properties[mesh.elem_prop[e]].join(" "))];
+    const command = cardCommand(title(e));
+    return { ...command, options: () => [...command.options(), ...property.map((p) => ({ ...p, words: "property", detail: () => p.detail() || "property" }))] };
+  };
+  if (typed.trim()) return (matches(typed) ?? []).filter((m) => m.hit.element !== undefined).map((m) => listed(m.hit.element));
+  const selected = state.selection?.element;
+  const changed = state.info.model.edited.filter((t) => /^(C|RBE)/.test(t)).map((t) => mesh.elem_ids.indexOf(Number(t.split(" ")[1])));
+  return [...new Set([...(selected === undefined ? [] : [selected]), ...changed])].filter((e) => e >= 0).map(listed).concat(resetCards);
+}
+
+/** The values on `cards`, which `load` reads again. */
+function valueOptions(cards, load) {
   const change = async (edit) => {
     const settings = structuredClone(state.info.model.settings);
     settings.cards ??= {};
@@ -298,35 +323,46 @@ function valueOptions(load) {
     await changeSettings(settings);
     await load();
   };
-  const plural = (n, what) => `${n} other ${n === 1 ? what : what.replace(/y$/, "ie") + "s"}`;
-  const rows = cards.flatMap(({ title: card, values, others, elements }, i) => values.map((v) => {
+  const row = ({ title: card, properties, elements }, own, v) => {
     const names = SCIENTIFIC.find(([cardNames]) => cardNames.test(card))?.[1];
-    const format = names?.test(v.name) ? scientific : num;
+    const format = v.kind !== "number" ? String : names?.test(v.name) ? scientific : num;
     const show = (value, implied) => (value ?? implied) === null ? "blank" : format(value ?? implied);
     // "auto" is a blank field for which the solver works out a number.
     const now = show(v.value, v.implied) + (v.value === null && v.implied !== null ? " auto" : "");
     const same = v.value === v.deck && v.implied === v.deck_implied;
-    const users = [others && plural(others, "property"), elements && `${elements} CONROD${elements === 1 ? "" : "s"}`].filter(Boolean).join(" and ");
+    const set = (value) => change((all) => { (all[card] ??= {})[v.name] = value; });
+    const command = {
+      title: own ? v.name : `${v.name} (${withHash(card)})`, words: card,
+      changed: () => !same, detail: same ? now : `${now}  (file: ${show(v.deck, v.deck_implied)})`,
+    };
+    if (v.kind.startsWith("MAT")) {
+      const materials = state.info.model.materials.filter((m) => v.kind.split(" or ").includes(m.split(" ")[0]));
+      const choice = (title, value) => ({
+        title, words: String(value ?? ""), back: true, detail: value === v.value ? "current" : value === v.deck ? "file" : "", run: () => set(value),
+      });
+      return {
+        ...command, prompt: `Material for ${v.name}`,
+        options: [...materials.map((m) => choice(withHash(m), Number(m.split(" ")[1]))), ...(v.can_be_blank ? [choice("None (blank)", null)] : [])],
+      };
+    }
+    const count = (n, one, many) => n && `${n} ${own ? "" : "other "}${n === 1 ? one : many}`;
+    const users = [count(properties, "property", "properties"), count(elements, "CONROD", "CONRODs")].filter(Boolean).join(" and ");
     const hint = [
-      VALUE_HINTS.find(([cardNames, name]) => cardNames.test(card) && name === v.name)?.[2],
+      VALUE_HINTS.find(([cardNames, name]) => cardNames.test(card) && name.test(v.name))?.[2],
       card.startsWith("MAT1 ") && v.name === "G" ? "Leave it empty to follow E and NU." : v.can_be_blank && "Leave it empty for a blank field.",
-      users && `${withHash(card)} is also used by ${users}, which change too.`,
+      users && `${withHash(card)} is ${own ? "" : "also "}used by ${users}, which change${properties + elements === 1 ? "s" : ""} too.`,
     ].filter(Boolean).join(" ");
     return {
-      title: i === 0 ? v.name : `${v.name} (${withHash(card)})`, words: card,
-      changed: () => !same, detail: same ? now : `${now}  (file: ${show(v.deck, v.deck_implied)})`,
+      ...command,
       input: {
         hint, value: () => (v.value === null ? "" : names?.test(v.name) ? v.value.toExponential() : String(v.value)),
-        save: (typed) => {
-          const value = v.can_be_blank && typed.trim() === "" ? null : parseNumber(typed);
-          return change((all) => { (all[card] ??= {})[v.name] = value; });
-        },
+        save: (typed) => set(v.can_be_blank && typed.trim() === "" ? null : parseNumber(typed)),
       },
     };
-  }));
+  };
   return [
     { title: "Solve now", words: "run", available: canSolve, run: () => solve() },
-    ...rows,
+    ...cards.flatMap((card, i) => card.values.map((v) => row(card, i === 0, v))),
     {
       title: "Reset to the file's values", words: "undo", stay: true, available: () => cards.some((c) => c.title in (state.info.model.settings.cards ?? {})),
       run: () => change((all) => { for (const c of cards) delete all[c.title]; }),
@@ -1390,6 +1426,9 @@ const hasMesh = () => state.mesh !== null, hasShape = () => state.shape !== null
 const lookFrom = (direction) => { flight = null; view.view(direction); relabel(); };
 
 /** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
+/** Whether the model can be solved again with other values. */
+const canEdit = () => hasMesh() && Boolean(state.info?.model.deck);
+
 const COMMANDS = [
   {
     title: () => (isSolving() ? "Cancel solving" : "Solve for modes (SOL 103)"), words: "run analysis sol 103 normal modes eigenvalues frequencies solver",
@@ -1400,10 +1439,18 @@ const COMMANDS = [
     available: () => hasMesh() && Boolean(state.info?.model.deck), options: settingOptions,
   },
   {
-    title: "Edit property", words: "change values material thickness area stiffness e g nu rho pid mid", prompt: "ID of a property",
-    available: () => hasMesh() && Boolean(state.info?.model.deck) && state.mesh.properties.length > 0, options: propertyOptions,
+    title: "Edit property", words: "change values material thickness area stiffness pid mid", prompt: "ID of a property",
+    available: () => canEdit() && state.mesh.properties.length > 0, options: propertyOptions,
   },
-  ...["Solution settings", "Edit property"].map((title) => ({
+  {
+    title: "Edit material", words: "change values e g nu rho modulus density mid mat1 mat8", prompt: "ID of a material",
+    available: () => canEdit() && state.info.model.materials.length > 0, options: materialOptions,
+  },
+  {
+    title: "Edit element", words: "change values offset orientation theta mass conm2 conrod celas2 rbe eid", prompt: "ID of an element",
+    available: () => canEdit(), search: elementOptions,
+  },
+  ...["Solution settings", "Edit property", "Edit material", "Edit element"].map((title) => ({
     title, words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info?.model.error),
     run: () => showError(new Error(`This cannot be solved: ${state.info.model.error}`)),
   })),

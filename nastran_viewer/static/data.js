@@ -100,8 +100,12 @@ export async function loadMesh(subcase, revision) {
 }
 
 /** Translations scaled to a peak magnitude of 1, as `[x, y, z, magnitude]` per grid. */
-export async function loadMode(subcase, mode, revision) {
-  const raw = new Float32Array(await getBuffer(`/api/${subcase}/mode/${mode}`, revision));
+export const loadMode = (subcase, mode, revision) => loadShape(`/api/${subcase}/mode/${mode}`, revision);
+/** The same for any solve that was kept. These do not change, so there is no revision. */
+export const loadRunMode = (run, subcase, mode) => loadShape(`/api/runs/${run}/${subcase}/mode/${mode}`);
+
+async function loadShape(url, revision) {
+  const raw = new Float32Array(await getBuffer(url, revision));
   const n = raw.length / 3;
   let peak = 0;
   for (let i = 0; i < n; i++) peak = Math.max(peak, Math.hypot(raw[3 * i], raw[3 * i + 1], raw[3 * i + 2]));

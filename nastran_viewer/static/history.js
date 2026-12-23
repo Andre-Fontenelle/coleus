@@ -1,16 +1,15 @@
 // The panel with the changes from the file and all solves so far. Both are kept on the server.
 
 import { download } from "./capture.js";
-import { $, cardNumber, count, el, short, withHash } from "./common.js";
+import { $, cardNumber, count, el, runName, short, withHash } from "./common.js";
 import { getJson, postJson } from "./data.js";
 import { SETTINGS, cardCommand, edit, removeCard } from "./editing.js";
+import { ALIKE, runColor, runLines } from "./nodal.js";
 import { tell } from "./pictures.js";
 import { app, canEdit, isSolved, isSolving, state } from "./state.js";
 
 /** Changes to list in the panel. */
 const MAX_LISTED = 200;
-/** Shapes less alike than this are probably not the same mode. */
-const ALIKE = 0.5;
 
 const button = (textContent, title, onclick, props = {}) => el("button", { type: "button", textContent, title, onclick, ...props });
 const attempt = (step) => () => Promise.resolve(step()).catch(app.showError);
@@ -84,8 +83,6 @@ function changeRow(change) {
 
 // ---- solves ----------------------------------------------------------------------------------
 
-const runName = (run) => (run.nominal ? "Nominal" : `Solve ${run.number}`);
-
 /** What the settings of a solve were, in a few words. */
 function runText(run) {
   if (run.nominal) return "Values of the file";
@@ -107,7 +104,8 @@ function runRow(run) {
   const here = run.shown && !stale;
   const row = button("", here ? "The model as it is now" : `Go back to the model as it was solved here${run.kept ? "" : "; its results were dropped to save memory, so solve it again to see them"}`,
     attempt(() => goToRun(run)), { disabled: isSolving(), className: ["run", run.nominal ? "nominal" : "", run.shown ? "shown" : ""].join(" ") });
-  row.append(el("strong", { textContent: runName(run) }), el("span", { className: "first", textContent: first < 0 ? "" : `${short(run.frequencies[i][first])} Hz`, title: "Lowest frequency, without rigid-body modes" }),
+  row.dataset.number = run.number;
+  row.append(el("strong", {}, el("span", { className: "swatch", hidden: true }), runName(run)), el("span", { className: "first", textContent: first < 0 ? "" : `${short(run.frequencies[i][first])} Hz`, title: "Lowest frequency, without rigid-body modes" }),
     el("span", { className: "text", textContent: runText(run) }));
   if (run.shown) row.setAttribute("aria-current", "true");
   return el("li", {}, row);
@@ -151,6 +149,17 @@ async function showComparison() {
   markRow();
 }
 
+/** Gives the solves that have a nodal line on the model its color. */
+export function markLines() {
+  const solves = state.info && !$("history").hidden ? runLines() : null;
+  const drawn = solves ? [solves.shown, ...solves.lines.map((l) => l.run)] : [];
+  for (const row of $("history-list").querySelectorAll(".run")) {
+    const run = drawn.find((r) => r.number === Number(row.dataset.number)), mark = row.querySelector(".swatch");
+    mark.hidden = !run;
+    if (run) mark.style.background = runColor(run);
+  }
+}
+
 /** Highlights the mode that is shown. */
 export function markRow() {
   $("comparison").querySelectorAll("tbody tr").forEach((row, i) => { if (i === state.mode) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current"); });
@@ -181,5 +190,6 @@ export function showHistory() {
     el("h2", { textContent: "Solves" }),
     ...(runs.length ? [el("ul", { className: "runs" }, ...runs.map(runRow))] : [el("p", { textContent: "None yet." })]),
   );
+  markLines();
   showComparison();
 }

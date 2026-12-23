@@ -26,4 +26,7 @@ export const isScientific = (title, name) => Boolean(SCIENTIFIC.find(([cards]) =
 export const cardNumber = (title, name, v) => (isScientific(title, name) ? scientific(v) : num(v));
 
 /** A list of names and values. */
+/** What a solve is called. */
+export const runName = (run) => (run.nominal ? "Nominal" : `Solve ${run.number}`);
+
 export const list = (rows) => el("dl", {}, ...rows.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", {}, typeof v === "number" ? num(v) : v)]));

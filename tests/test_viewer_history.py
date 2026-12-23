@@ -9,6 +9,7 @@ import os
 import signal
 import subprocess
 import sys
+import urllib.error
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -165,6 +166,39 @@ def test_modes_are_compared_with_the_nominal_solve(page) -> None:  # U14
     assert np.allclose(np.array(c["frequencies"]) / c["reference_frequencies"], np.sqrt(2), rtol=0.02)
     free = page.compare(1, 2)
     assert sum(free["rigid"]) == 6 and min(m["mac"] for m in free["modes"]) > 0.95
+
+
+def test_modes_of_other_solves_are_found_by_their_shape(page, monkeypatch) -> None:
+    page.solve()
+    page.change({"modes": 2})
+    page.solve()
+    page.change(THIN)
+    page.solve()
+
+    def similar(number: int, mode: int) -> list[dict[str, Any]]:
+        return json.loads(get(f"{page.url}api/runs/{number}/0/similar/{mode}")[2])
+
+    def missing(path: str) -> bool:
+        with pytest.raises(urllib.error.HTTPError, match="404"):
+            get(page.url + path)
+        return True
+
+    # The same model with fewer modes: the first two are equal, and there is none for the third.
+    assert [(s["number"], s["mode"]) for s in similar(1, 1)] == [(2, 1), (3, 1)]
+    assert similar(1, 1)[0]["mac"] > 0.999 > similar(1, 1)[1]["mac"] > 0.5
+    assert similar(1, 2)[0] == {"number": 2, "mode": None, "mac": None}
+    # The shapes are those that the page gets for a solve that is shown.
+    third = get(page.url + "api/0/mode/1")[2]
+    assert get(page.url + "api/runs/3/0/mode/1")[2] == third != get(page.url + "api/runs/1/0/mode/1")[2]
+    page.post("runs/1")
+    assert get(page.url + "api/runs/3/0/mode/1")[2] == third
+    assert missing("api/runs/2/0/mode/2") and missing("api/runs/9/0/mode/0")
+    assert missing("api/runs/2/0/similar/2")
+    monkeypatch.setattr(_server, "KEEP_RESULTS", 0)
+    page.change({"modes": 3})
+    page.solve()
+    assert [s["mode"] for s in similar(1, 0)] == [None, None, 0]
+    assert missing("api/runs/3/0/mode/1")
 
 
 def test_dropped_results_keep_frequencies_and_mac(page, monkeypatch) -> None:  # U14

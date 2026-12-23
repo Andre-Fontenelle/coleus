@@ -217,7 +217,7 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #legend { left: 12px; bottom: 12px; width: 250px; }
 #legend canvas { display: block; width: 100%; height: 12px; margin: 6px 0 3px; border-radius: 2px; }
 #legend .ticks { display: flex; justify-content: space-between; font-variant-numeric: tabular-nums; }
-#legend .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+.swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
 #legend .with-action { gap: 10px; }
 #legend p { margin: 3px 0 0; color: var(--muted); }
 #actions { position: absolute; top: 12px; left: 12px; max-width: calc(100% - 150px); display: flex; flex-wrap: wrap; gap: 6px; }

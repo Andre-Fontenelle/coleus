@@ -32,6 +32,8 @@ export const RAMPS = {
 export const FLAT = { positive: "#d6604d", negative: "#4393c3", neutral: "#9aa3ad" };
 /** The line where a displacement is zero, and the rest of the model beside it. */
 export const NODAL = { line: "#d81b60", model: "#d3d7dc" };
+/** Nodal lines that can be drawn over that of the shape on the screen: 4 in each texture. */
+export const MAX_LINES = 8;
 export const STYLE = { GRADIENT: 0, FLAT: 1, NODAL: 2 };
 
 const COMMON = /* glsl */ `
@@ -39,9 +41,9 @@ const COMMON = /* glsl */ `
   uniform int uPass;
 `;
 const VERTEX = COMMON + /* glsl */ `
-  uniform sampler2D uPos, uDisp, uElem, uEnergy, uGrid;
+  uniform sampler2D uPos, uDisp, uElem, uEnergy, uGrid, uLinesA, uLinesB;
   uniform float uScale;
-  uniform int uComponent;
+  uniform int uComponent, uLineCount;
   uniform vec2 uViewport;
   uniform bool uOpaqueOnly; // leave transparent elements out of the ID buffer
   uniform float uPixelRatio;
@@ -52,6 +54,7 @@ const VERTEX = COMMON + /* glsl */ `
   flat out float vEnergy;
   flat out uint vId;
   out float vValue;
+  out vec4 vLinesA, vLinesB; // the displacement in other solves
 
   ivec2 texel(uint i) { return ivec2(int(i) % ${TEX_W}, int(i) / ${TEX_W}); }
   vec3 viewPosition(uint g) {
@@ -64,6 +67,8 @@ const VERTEX = COMMON + /* glsl */ `
   float cut(uint g) { return dot(uCut.xyz, texelFetch(uPos, texel(g), 0).xyz) - uCut.w; }
   // Round-off counts as zero. Otherwise there would be nodal lines all over the parts that do not move.
   float value(uint g) { float v = texelFetch(uDisp, texel(g), 0)[uComponent]; return abs(v) < 1e-6 ? 0.0 : v; }
+  vec4 linesA(uint g) { return uLineCount > 0 ? texelFetch(uLinesA, texel(g), 0) : vec4(0.0); }
+  vec4 linesB(uint g) { return uLineCount > 4 ? texelFetch(uLinesB, texel(g), 0) : vec4(0.0); }
   // Loads the element's look; false if this pass does not draw it.
   bool element(uint e) {
     vId = e;
@@ -78,7 +83,8 @@ const VERTEX = COMMON + /* glsl */ `
   const vec4 CLIPPED = vec4(2.0, 2.0, 2.0, 1.0);
 `;
 const FRAGMENT = COMMON + /* glsl */ `
-  uniform int uColorMode, uComponent, uStyle;
+  uniform int uColorMode, uComponent, uStyle, uLineCount;
+  uniform vec3 uLineColors[${MAX_LINES}];
   uniform float uPixelRatio;
   uniform float uRange; // peak of the motion, so the scale does not move
   uniform float uPhase; // instant shown: 1 at the peak, -1 at the opposite one
@@ -89,6 +95,7 @@ const FRAGMENT = COMMON + /* glsl */ `
   flat in float vEnergy;
   flat in uint vId;
   in float vValue;
+  in vec4 vLinesA, vLinesB;
   in float vCut;
   out vec4 outColor;
 
@@ -111,13 +118,20 @@ const FRAGMENT = COMMON + /* glsl */ `
     }
     return vId == uSelected ? mix(c, vec3(1.0, 0.85, 0.1), 0.7) : c;
   }
-  // "c" with the nodal line over it, if this is closer to it than "reach" pixels. The displacement is linear in a
-  // face, so its gradient gives the distance. The line does not depend on the phase: all points move in step.
-  vec3 withNodalLine(vec3 c, float reach) {
-    float gradient = length(vec2(dFdx(vValue), dFdy(vValue)));
-    if (uColorMode != ${COLOR.DISPLACEMENT} || uStyle != ${STYLE.NODAL} || uRange <= 0.0 || gradient == 0.0) return c;
-    float d = abs(vValue) / gradient, r = reach * uPixelRatio;
-    return mix(uNodalLine, c, smoothstep(r - 0.5, r + 0.5, d));
+  // "c" with a line over it where "v" is zero, if this is closer to it than "reach" pixels. The displacement is linear
+  // in a face, so its gradient gives the distance. The line does not depend on the phase: all points move in step.
+  vec3 withLine(vec3 c, float v, vec3 color, float reach) {
+    float gradient = length(vec2(dFdx(v), dFdy(v)));
+    if (gradient == 0.0) return c;
+    float d = abs(v) / gradient, r = reach * uPixelRatio;
+    return mix(color, c, smoothstep(r - 0.5, r + 0.5, d));
+  }
+  // The line of the shape on the screen is wider than those of other solves over it, so that it is seen behind them.
+  vec3 withNodalLines(vec3 c, float widen) {
+    if (uColorMode != ${COLOR.DISPLACEMENT} || uStyle != ${STYLE.NODAL}) return c;
+    c = withLine(c, vValue, uNodalLine, widen * (uLineCount > 0 ? 3.0 : 1.7));
+    for (int k = 0; k < uLineCount; k++) c = withLine(c, k < 4 ? vLinesA[k] : vLinesB[k - 4], uLineColors[k], widen * 1.2);
+    return c;
   }
 `;
 
@@ -137,6 +151,7 @@ const FACE = {
       vBary = vec3(corner == 0, corner == 1, corner == 2);
       for (int k = 0; k < 3; k++) if ((aEdges >> k & 1u) == 0u) vBary[(k + 2) % 3] = 1.0;
       vValue = value(aGrid);
+      vLinesA = linesA(aGrid); vLinesB = linesB(aGrid);
       vCut = cut(aGrid);
       vView = viewPosition(aGrid);
       gl_Position = draw ? projectionMatrix * vec4(vView, 1.0) : CLIPPED;
@@ -163,7 +178,7 @@ const FACE = {
         float strength = 0.75 * (1.0 - smoothstep(0.12, 0.4, max(d.x, max(d.y, d.z))));
         c = mix(c, vec3(0.05, 0.07, 0.1), strength * (1.0 - min(a.x, min(a.y, a.z))));
       }
-      if (uPass != ${PASS.SELECTED}) c = withNodalLine(c, 1.7); // over the edges, which it often runs along
+      if (uPass != ${PASS.SELECTED}) c = withNodalLines(c, 1.0); // over the edges, which it often runs along
       outColor = vec4(c, vElem.a);
     }`,
 };
@@ -179,6 +194,7 @@ const CAP = {
       vBary = vec3(corner == 0, corner == 1, corner == 2);
       for (int k = 0; k < 3; k++) if ((aEdges >> k & 1u) == 0u) vBary[(k + 2) % 3] = 1.0;
       vValue = mix(value(aA), value(aB), aT);
+      vLinesA = mix(linesA(aA), linesA(aB), aT); vLinesB = mix(linesB(aA), linesB(aB), aT);
       vCut = 0.0;
       vView = mix(viewPosition(aA), viewPosition(aB), aT);
       gl_Position = element(aElem) ? projectionMatrix * vec4(vView, 1.0) : CLIPPED;
@@ -195,9 +211,9 @@ const LINE = {
       vec4 a = project(aA, 0.0), b = project(aB, 0.0);
       float va = value(aA), vb = value(aB), ca = cut(aA), cb = cut(aB);
       // Cut at the near plane, behind which the division by w is meaningless.
-      float da = a.z + a.w, db = b.z + b.w;
-      if (da < 0.0 && db > 0.0) { float t = da / (da - db); a = mix(a, b, t); va = mix(va, vb, t); ca = mix(ca, cb, t); }
-      else if (db < 0.0 && da > 0.0) { float t = db / (db - da); b = mix(b, a, t); vb = mix(vb, va, t); cb = mix(cb, ca, t); }
+      float da = a.z + a.w, db = b.z + b.w, at = float(gl_VertexID % 4 >= 2); // place of this end on the line
+      if (da < 0.0 && db > 0.0) { float t = da / (da - db); a = mix(a, b, t); va = mix(va, vb, t); ca = mix(ca, cb, t); at = max(at, t); }
+      else if (db < 0.0 && da > 0.0) { float t = db / (db - da); b = mix(b, a, t); vb = mix(vb, va, t); cb = mix(cb, ca, t); at = min(at, 1.0 - t); }
       vec2 d = (b.xy / b.w - a.xy / a.w) * uViewport;
       float len = length(d);
       d = len > 1e-6 ? d / len : vec2(1.0, 0.0);
@@ -207,12 +223,13 @@ const LINE = {
       p.xy += vec2(-d.y, d.x) * side * aWidth * uPixelRatio / uViewport * p.w;
       vValue = corner < 2 ? va : vb;
       vCut = corner < 2 ? ca : cb;
+      vLinesA = mix(linesA(aA), linesA(aB), at); vLinesB = mix(linesB(aA), linesB(aB), at);
       gl_Position = p;
     }`,
   fragmentShader: FRAGMENT + /* glsl */ `
     void main() {
       if (vCut > 0.0) discard;
-      outColor = uPass == ${PASS.PICK} ? packId(${KIND.ELEMENT}) : vec4(withNodalLine(surfaceColor(), 4.0), vElem.a); // a point on a line, so make it larger
+      outColor = uPass == ${PASS.PICK} ? packId(${KIND.ELEMENT}) : vec4(withNodalLines(surfaceColor(), 2.4), vElem.a); // a point on a line, so make it larger
     }`,
 };
 
@@ -318,7 +335,8 @@ export class SceneView {
     const c = (hex) => new THREE.Vector3(...[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255));
     this.uniforms = {
       uPos: { value: null }, uDisp: { value: null }, uElem: { value: null }, uEnergy: { value: null },
-      uGrid: { value: null }, uScale: { value: 0 }, uComponent: { value: 3 },
+      uGrid: { value: null }, uLinesA: { value: null }, uLinesB: { value: null }, uLineCount: { value: 0 },
+      uLineColors: { value: Array.from({ length: MAX_LINES }, () => new THREE.Vector3()) }, uScale: { value: 0 }, uComponent: { value: 3 },
       uViewport: { value: new THREE.Vector2(1, 1) }, uPixelRatio: { value: 1 },
       uColorMode: { value: COLOR.GROUP }, uStyle: { value: STYLE.GRADIENT }, uRange: { value: 0 }, uPhase: { value: 1 },
       uSequential: { value: rampTexture(RAMPS.sequential) }, uDiverging: { value: rampTexture(RAMPS.diverging) },
@@ -348,7 +366,7 @@ export class SceneView {
     const same = equal("positions") && equal("elem_ids");
     for (const o of [...this.geometries, ...this.materials]) o.dispose();
     this.capGeometry?.dispose();
-    for (const k of ["uPos", "uDisp", "uElem", "uEnergy", "uGrid"]) this.uniforms[k].value?.dispose();
+    for (const k of ["uPos", "uDisp", "uElem", "uEnergy", "uGrid", "uLinesA", "uLinesB"]) this.uniforms[k].value?.dispose();
     this.geometries = [];
     this.materials = [];
     this.mesh = mesh;
@@ -359,6 +377,9 @@ export class SceneView {
     for (let i = 0; i < mesh.nGrids; i++) u.uPos.value.image.data.set(mesh.positions.subarray(3 * i, 3 * i + 3), 4 * i);
     u.uDisp.value = f32(mesh.nGrids, 4);
     u.uEnergy.value = f32(mesh.nElems, 1);
+    u.uLinesA.value = f32(mesh.nGrids, 4);
+    u.uLinesB.value = f32(mesh.nGrids, 4);
+    u.uLineCount.value = 0;
     u.uElem.value = texture(mesh.nElems, THREE.RGBAFormat, THREE.UnsignedByteType, Uint8Array, 4);
     u.uGrid.value = texture(mesh.nGrids, THREE.RedFormat, THREE.UnsignedByteType, Uint8Array, 1);
 
@@ -476,6 +497,22 @@ export class SceneView {
     const t = this.uniforms.uDisp.value;
     t.image.data.set(mode.disp);
     t.needsUpdate = true;
+  }
+
+  /** Color of the nodal line, and at most `MAX_LINES` others over it: `{ color, shape }`, for displacement `component`. */
+  setNodalLines(color, lines, component) {
+    const u = this.uniforms, set = (v, hex) => v.set(...[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255));
+    set(u.uNodalLine.value, color);
+    u.uLineCount.value = lines.length;
+    lines.forEach((line, k) => {
+      set(u.uLineColors.value[k], line.color);
+      const t = (k < 4 ? u.uLinesA : u.uLinesB).value, to = t.image.data, from = line.shape.disp;
+      for (let g = 0; g < this.mesh.nGrids; g++) {
+        const v = from[4 * g + component];
+        to[4 * g + (k % 4)] = Math.abs(v) < 1e-6 ? 0 : v; // as in the shaders
+      }
+      t.needsUpdate = true;
+    });
   }
 
   /** Percentages per element (NaN: no stiffness), or null to show every element as neutral. */

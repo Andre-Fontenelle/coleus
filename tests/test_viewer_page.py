@@ -1040,3 +1040,101 @@ def test_nodal_line_is_drawn_where_the_displacement_is_zero(show) -> None:
     settled(page)
     assert page.locator("input[name=style][value=nodal]").is_disabled() and "Nodal" not in legend.inner_text()
     assert page.errors == []
+
+
+# Colors at the points where the displacement of the given lines changes sign along a side of an element.
+CROSSINGS = """async (key) => {
+    const { view, state: { mesh } } = nastranViewer, u = view.uniforms, own = key === "own", c = own ? u.uComponent.value : key % 4;
+    document.querySelector("input[name=style]:checked").dispatchEvent(new Event("change")); // draws again, as only that frame can be read
+    const image = await createImageBitmap(await new Promise((r) => requestAnimationFrame(() => view.canvas.toBlob(r))));
+    const ctx = new OffscreenCanvas(image.width, image.height).getContext("2d");
+    ctx.drawImage(image, 0, 0);
+    const data = (own ? u.uDisp : key < 4 ? u.uLinesA : u.uLinesB).value.image.data, v = (g) => data[4 * g + c];
+    const out = [];
+    for (let t = 0; t < mesh.tris.length; t += 3) for (let k = 0; k < 3; k++) {
+        const a = mesh.tris[t + k], b = mesh.tris[t + ((k + 1) % 3)];
+        if (!(Math.abs(v(a)) > 1e-6 && Math.abs(v(b)) > 1e-6 && v(a) * v(b) < 0)) continue;
+        const p = view.gridPosition(a, view.camera.position.clone()).lerp(view.gridPosition(b, view.camera.position.clone()), v(a) / (v(a) - v(b))).project(view.camera);
+        out.push(Array.from(ctx.getImageData(Math.floor(((p.x + 1) / 2) * image.width), Math.floor(((1 - p.y) / 2) * image.height), 1, 1).data));
+    }
+    return out;
+}"""
+
+
+def test_solves_have_nodal_lines_of_their_own_while_they_are_listed(show) -> None:
+    def near(color: str, pixels: list[list[int]]) -> int:
+        rgb = [int(color[i : i + 2], 16) for i in (1, 3, 5)]
+        return sum(all(abs(a - b) < 40 for a, b in zip(rgb, p)) for p in pixels)
+
+    # A band across the plate has a property of its own, so that a change there moves the line of the third mode.
+    deck = _plate(8).replace("PSHELL,1,1,.01,1", "PSHELL,1,1,.01,1\nPSHELL,2,1,.01,1")
+    deck = re.sub(r"CQUAD4,(\d+),1,", lambda m: f"CQUAD4,{m[1]},{2 if int(m[1]) % 8 in (5, 6, 7, 0) else 1},", deck)
+    page = show(_nastran_rs.read_bdf_str(deck))
+    solve(page)
+    for thickness in (".02", ".005"):
+        choose(page, "Edit property", "PSHELL #2", "T")
+        enter(page, thickness)
+        close_palette(page)
+        solve(page)
+    page.evaluate("nastranViewer.view.view([0, 0, 1], true)")
+    page.locator("label", has=page.locator("#edges")).click()
+    page.select_option("#color", "2")
+    page.locator("input[name=style][value=nodal]").check(force=True)
+    page.evaluate("nastranViewer.state && document.querySelector('input[name=shape][value=undeformed]').click()")
+    for _ in range(2):
+        page.click("#next-mode")
+    settled(page)
+    count = "nastranViewer.view.uniforms.uLineCount.value"
+    legend, marks = page.locator("#legend"), page.locator("#history .run .swatch:visible")
+    assert page.evaluate(count) == 0 and "Nominal" not in legend.inner_text()
+
+    page.click("#run-shown")
+    settled(page)
+    page.wait_for_function(f"{count} === 2")
+    green, magenta, blue = "#1a7f37", "#d81b60", "#2563eb"
+    text = legend.inner_text()
+    assert "Nominal: mode" in text and "Solve 2: mode" in text and "Solve 3: mode 3" in text
+    assert marks.count() == 3
+    lines = [page.evaluate(CROSSINGS, key) for key in ("own", 0, 1)]
+    for color, pixels in zip((blue, green, magenta), lines):
+        assert len(pixels) >= 8 and near(color, pixels) >= 0.7 * len(pixels), (color, pixels)
+
+    # Another solve on the screen: every solve keeps its color.
+    page.locator("#history .run").nth(1).click()
+    settled(page)
+    page.wait_for_function(f"{count} === 2")
+    assert "Solve 2: mode 3" in legend.inner_text()
+    pixels = page.evaluate(CROSSINGS, "own")
+    assert near(magenta, pixels) >= 0.7 * len(pixels) > 0
+
+    # Only in this style, and only with the panel.
+    page.locator("input[name=style][value=flat]").check(force=True)
+    settled(page)
+    assert "Solve 2" not in legend.inner_text() and marks.count() == 0
+    page.locator("input[name=style][value=nodal]").check(force=True)
+    page.wait_for_function(f"{count} === 2")
+    page.click("#close-history")
+    settled(page)
+    assert page.evaluate(count) == 0 and "Solve 2" not in legend.inner_text()
+    assert page.errors == []
+
+
+def test_solves_without_a_similar_mode_have_no_nodal_line(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(_plate()))
+    solve(page)
+    choose(page, "Solve settings", "Number of modes (ND)")
+    enter(page, "1")
+    close_palette(page)
+    solve(page)
+    page.select_option("#color", "2")
+    page.locator("input[name=style][value=nodal]").check(force=True)
+    page.click("#run-shown")
+    settled(page)
+    page.wait_for_function("nastranViewer.view.uniforms.uLineCount.value === 1")
+    page.locator("#history .run").nth(0).click()
+    settled(page)
+    page.click("#next-mode")
+    settled(page)
+    page.locator("#legend p", has_text="Without a line: solve 2 (no similar mode)").wait_for()
+    assert page.evaluate("nastranViewer.view.uniforms.uLineCount.value") == 0
+    assert page.locator("#history .run .swatch:visible").count() == 1 and page.errors == []

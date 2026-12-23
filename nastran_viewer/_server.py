@@ -177,6 +177,31 @@ class Solver:
             "reference_frequencies": reference.modes[subcase].frequencies,
         }
 
+    def similar(self, number: int, subcase: int, mode: int) -> list[dict[str, Any]]:
+        """For each other solve, its mode that is most like this one. None if results were dropped or it has too few modes."""
+        with self._lock:
+            run, runs = self._run_with(number), list(self.runs)
+        if mode >= len(run.modes[subcase].frequencies):
+            raise IndexError(f"mode {mode} out of range")
+        out = []
+        for other in runs:
+            if other is not run:
+                mac = None if other.subcases is None else run.compare(other, subcase)
+                best = None if mac is None else pair(mac)[mode]
+                out.append({"number": other.number, "mode": best and best[0], "mac": best and best[1]})
+        return out
+
+    def run_mode(self, number: int, subcase: int, mode: int) -> bytes:
+        """Mode shape of any solve whose results were kept."""
+        with self._lock:
+            subcases = self._run_with(number).subcases
+        if subcases is None:
+            raise KeyError(f"the results of solve {number} were dropped")
+        result = subcases[subcase].result
+        if mode >= result.n_modes:
+            raise IndexError(f"mode {mode} out of range (n_modes = {result.n_modes})")
+        return result.mode_bytes(mode)
+
     def _run_with(self, number: int) -> Run:
         run = next((run for run in self.runs if run.number == number), None)
         if run is None:
@@ -682,6 +707,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, as_python(solver.settings, solver.file).encode(), "text/plain; charset=utf-8")
         if m := re.fullmatch(r"/api/runs/(\d+)/(\d+)", url.path, re.ASCII):
             return self._send_json(self.server.solver.comparison(int(m[1]), int(m[2])))
+        if m := re.fullmatch(r"/api/runs/(\d+)/(\d+)/(mode|similar)/(\d+)", url.path, re.ASCII):
+            place = int(m[1]), int(m[2]), int(m[4])
+            if m[3] == "similar":
+                return self._send_json(self.server.solver.similar(*place))
+            return self._send(200, self.server.solver.run_mode(*place))
         if m := re.fullmatch(r"/api/card/([A-Z]+\d?)/(\d+)", url.path, re.ASCII):
             return self._send_json(self.server.solver.card(f"{m[1]} {int(m[2])}"))
         m = re.fullmatch(r"/api/(\d+)/(tables|checks|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)

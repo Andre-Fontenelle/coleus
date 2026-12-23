@@ -3,16 +3,17 @@
 
 import * as THREE from "three";
 import { loadChecks, showChecks, showMarks } from "./checks.js";
-import { $, checked, count, el, short } from "./common.js";
+import { $, checked, count, el, runName, short } from "./common.js";
 import { NONE, getJson, loadEnergy, loadMesh, loadMode, postJson, sameMesh } from "./data.js";
 import {
   NEW_MATERIALS, NEW_PROPERTIES, addOptions, assignCommand, elementOptions, materialOptions, propertyOptions, settingOptions,
 } from "./editing.js";
 import { makeGroups, regroup, showGroups, showShares, toggleAll } from "./groups.js";
-import { copyChanges, markRow, showHistory, step } from "./history.js";
+import { copyChanges, markLines, markRow, showHistory, step } from "./history.js";
 import { showInfo } from "./info.js";
 import { drawLabels, labels, point } from "./labels.js";
 import { createPalette, describeKeys } from "./palette.js";
+import { dropLines, runColor, runLines } from "./nodal.js";
 import { PERIOD, PICTURE_OPTIONS, copyImage, saveGif } from "./pictures.js";
 import { COLOR, FLAT, NODAL, RAMPS, STYLE } from "./scene.js";
 import {
@@ -213,6 +214,7 @@ async function showModel(info) {
   if (!mesh || state.info.revision.some((n, i) => n > info.revision[i])) return catchUp();
   // Normally it is the same, and keeping it leaves the camera, groups and selection as they are.
   state.meshes = new Map([[0, state.mesh && sameMesh(state.mesh, mesh) ? state.mesh : mesh]]);
+  dropLines();
   state.checks.clear();
   state.marked.clear();
   Object.assign(state, { info, subcase: Math.min(state.subcase, info.subcases.length - 1), shape: null, energy: null, drawn: null });
@@ -341,6 +343,7 @@ function openPanel(name) {
   showOverview();
   markMode();
   showMarks();
+  if (state.mesh) applyColor(); // the solves have their nodal lines on the model while they are listed
 }
 
 const togglePanel = (name) => openPanel($(name).hidden ? name : null);
@@ -390,7 +393,13 @@ function applyColor() {
     u.uComponent.value = component;
     u.uRange.value = max;
     legend.push(el("strong", { textContent: $("color").selectedOptions[0].textContent }));
-    if (max === 0) legend.push(el("p", { textContent: "Zero in this mode." }));
+    const solves = runLines();
+    view.setNodalLines(solves ? runColor(solves.shown) : NODAL.line, solves?.lines.map((l) => ({ color: runColor(l.run), shape: l.shape })) ?? [], component);
+    if (solves) {
+      const row = (run, i) => swatch(runColor(run), `${runName(run)}: mode ${i + 1}, ${run.rigid[state.subcase][i] ? "rigid" : `${short(run.frequencies[state.subcase][i])} Hz`}`);
+      legend.push(el("div", { textContent: "Nodal lines (wide: the solve shown)" }), ...[{ run: solves.shown, mode: state.mode }, ...solves.lines].sort((a, b) => a.run.number - b.run.number).map((l) => row(l.run, l.mode)));
+      if (solves.missing.length) legend.push(el("p", { textContent: `Without a line: ${solves.missing.map(({ run, why }) => `${runName(run).toLowerCase()} (${why})`).join(", ")}` }));
+    } else if (max === 0) legend.push(el("p", { textContent: "Zero in this mode." }));
     else if (style === STYLE.NODAL) {
       legend.push(swatch(NODAL.line, "Nodal line (zero displacement)"));
       if (Math.min(low, high) < NEGLIGIBLE) legend.push(el("p", { textContent: "It does not change sign in this mode." }));
@@ -400,6 +409,7 @@ function applyColor() {
   }
   $("legend").replaceChildren(...legend);
   $("legend").hidden = legend.length === 0;
+  markLines();
   showShares();
   redraw();
 }

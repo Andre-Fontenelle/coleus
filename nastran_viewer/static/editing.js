@@ -90,6 +90,8 @@ const VALUE_HINTS = [
   [/^CONM2 /, /^X/, "Offset of the mass from its grid, in the axes of its CID."],
   [/^(CQUAD4|CTRIA3) /, /^T\d/, "Thickness at a corner. The element uses the average, and T of the PSHELL for blank corners."],
   [/^RBE/, /^(CM|REFC|C\d)/, "Directions from 1 to 6, such as 123."],
+  [/^RBAR /, /^CN/, "Independent directions of the end, such as 123. CNA and CNB must have 6 in total."],
+  [/^RBAR /, /^CM/, "Dependent directions of the end, such as 456. If CMA and CMB are blank, all that are not independent."],
 ];
 
 /** The command that lists the values of the card `title`, such as "PSHELL 11", and of its materials. */
@@ -125,7 +127,7 @@ export function elementOptions(typed) {
   const listed = (e) => cardCommand(`${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`);
   if (typed.trim()) return (app.matches(typed) ?? []).filter((m) => m.hit.element !== undefined).map((m) => listed(m.hit.element));
   const selected = state.selection?.element;
-  const changed = state.info.model.edited.filter((t) => /^(C|RBE)/.test(t)).slice(0, MAX_LISTED).map((t) => mesh.elem_ids.indexOf(Number(t.split(" ")[1])));
+  const changed = state.info.model.edited.filter((t) => /^(C|RB)/.test(t)).slice(0, MAX_LISTED).map((t) => mesh.elem_ids.indexOf(Number(t.split(" ")[1])));
   return [...new Set([...(selected === undefined ? [] : [selected]), ...changed])].filter((e) => e >= 0).map(listed).concat(resetCards);
 }
 

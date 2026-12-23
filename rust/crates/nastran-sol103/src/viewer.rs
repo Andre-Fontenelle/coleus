@@ -29,9 +29,9 @@ pub const VIEWER_MAGIC: u32 = u32::from_le_bytes(*b"NRVW");
 pub const VIEWER_VERSION: u32 = 1;
 
 /// Element type names; [`ViewerData::elem_type`] indexes this table.
-pub const TYPE_NAMES: [&str; 15] = [
+pub const TYPE_NAMES: [&str; 16] = [
     "CBAR", "CBEAM", "CROD", "CONROD", "CELAS1", "CELAS2", "CBUSH", "CQUAD4", "CTRIA3", "CTETRA",
-    "CPENTA", "CHEXA", "CONM2", "RBE2", "RBE3",
+    "CPENTA", "CHEXA", "CONM2", "RBE2", "RBE3", "RBAR",
 ];
 
 /// Marker kinds: concentrated mass, spring with a free or grounded end, element of zero length.
@@ -218,7 +218,7 @@ impl ViewerHandle {
 pub struct StrainEnergy {
     pub n_modes: usize,
     /// Row-major `(n_elements, n_modes)`, elements ordered as in [`ViewerData::elem_ids`].
-    /// `NaN` for elements without a stiffness matrix (`CONM2`, `RBE2`, `RBE3`).
+    /// `NaN` for elements without a stiffness matrix (`CONM2`, `RBE2`, `RBAR`, `RBE3`).
     pub values: Vec<f64>,
     /// Sum over the elements, per mode.
     pub totals: Vec<f64>,
@@ -320,6 +320,7 @@ fn unconstrained_geometry(model: &Model) -> Result<(ResolvedGeometry, USetTable)
 pub enum ViewerElem {
     Elem(ElemRef),
     Rbe2(usize),
+    Rbar(usize),
     Rbe3(usize),
 }
 
@@ -376,6 +377,10 @@ fn describe(model: &Model, r: ViewerElem) -> (&'static str, Option<PropRef>, Vec
         ViewerElem::Rbe2(i) => {
             let e = &model.rbe2s[i];
             ("RBE2", None, std::iter::once(e.gn).chain(e.gm.iter().copied()).collect())
+        }
+        ViewerElem::Rbar(i) => {
+            let e = &model.rbars[i];
+            ("RBAR", None, vec![e.ga, e.gb])
         }
         ViewerElem::Rbe3(i) => {
             let e = &model.rbe3s[i];
@@ -452,6 +457,7 @@ impl ViewerData {
         let mut refs: Vec<(u32, ViewerElem)> =
             collect_elements(model)?.into_iter().map(|(id, r)| (id, ViewerElem::Elem(r))).collect();
         refs.extend(model.rbe2s.iter().enumerate().map(|(i, r)| (r.eid, ViewerElem::Rbe2(i))));
+        refs.extend(model.rbars.iter().enumerate().map(|(i, r)| (r.eid, ViewerElem::Rbar(i))));
         refs.extend(model.rbe3s.iter().enumerate().map(|(i, r)| (r.eid, ViewerElem::Rbe3(i))));
         refs.sort_by_key(|(id, _)| *id);
 
@@ -815,6 +821,10 @@ fn element_rows(model: &Model, r: ViewerElem, mids: &mut Vec<u32>) -> Vec<(Strin
     match r {
         ViewerElem::Rbe2(i) => {
             o.text("CM", comps(model.rbe2s[i].cm.iter().copied()));
+        }
+        ViewerElem::Rbar(i) => {
+            let e = &model.rbars[i];
+            o.pins("CNA", e.cna).pins("CNB", e.cnb).pins("CMA", e.cma).pins("CMB", e.cmb);
         }
         ViewerElem::Rbe3(i) => {
             let e = &model.rbe3s[i];

@@ -1,4 +1,4 @@
-$ Viewer test: every line and spring element, RBE2, RBE3 and CONM2.
+$ Viewer test: every line and spring element, RBE2, RBAR, RBE3 and CONM2.
 SOL 103
 CEND
 TITLE = Viewer lines
@@ -31,6 +31,7 @@ GRID,10,7,.5,0.,5.,7
 GRID,11,7,.5,120.,5.,7
 GRID,12,7,.5,240.,5.,7
 GRID,13,,5.5,0.,0.
+GRID,14,,5.,.6,0.
 SPOINT,101,102
 CBAR,1,1,1,2,0.,1.,0.
 CBAR,2,1,2,3,0.,1.,0.
@@ -50,8 +51,10 @@ CELAS2,14,1.+4,102
 RBE2,20,9,123456,10,11,12
 RBE3,21,,13,123456,1.,123,10,11
 ,12
+RBAR,22,9,14,123456
 CONM2,30,13,,25.,.1,0.,0.
 ,.5,,.5,,,.5
 CONM2,31,5,,5.
+CONM2,32,14,,3.,0.,.1,0.
 SPC1,1,123456,1
 ENDDATA

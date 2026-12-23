@@ -42,7 +42,7 @@ pub enum OutputKind {
 }
 
 /// All elements of `model` sorted by element ID; rejects duplicate element IDs
-/// (including `RBE2`/`RBE3`, which share the element-ID space).
+/// (including `RBE2`/`RBAR`/`RBE3`, which share the element-ID space).
 pub fn collect_elements(model: &Model) -> Result<Vec<(u32, ElemRef)>, NastranError> {
     let mut v: Vec<(u32, ElemRef)> = Vec::new();
     v.extend(model.cbars.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::CBar(i))));
@@ -61,7 +61,8 @@ pub fn collect_elements(model: &Model) -> Result<Vec<(u32, ElemRef)>, NastranErr
             return Err(NastranError::fatal_2101("IFP", format!("Duplicate element ID {eid}.")));
         }
     }
-    for eid in model.rbe2s.iter().map(|r| r.eid).chain(model.rbe3s.iter().map(|r| r.eid)) {
+    let rigid = model.rbe2s.iter().map(|r| r.eid).chain(model.rbars.iter().map(|r| r.eid));
+    for eid in rigid.chain(model.rbe3s.iter().map(|r| r.eid)) {
         if !seen.insert(eid) {
             return Err(NastranError::fatal_2101("IFP", format!("Duplicate element ID {eid} (rigid element).")));
         }

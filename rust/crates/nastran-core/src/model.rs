@@ -554,6 +554,21 @@ pub struct Rbe2 {
     pub gm: Vec<u32>,
 }
 
+/// Rigid bar (`RBAR`) between two grids, whose six independent DOFs can be split between
+/// both ends. Components are masks, with bit `c - 1` for component `c`.
+#[derive(Copy, Clone, Debug)]
+pub struct Rbar {
+    pub eid: u32,
+    pub ga: u32,
+    pub gb: u32,
+    /// Independent components at `ga` and `gb`, six in total.
+    pub cna: u8,
+    pub cnb: u8,
+    /// Dependent components at `ga` and `gb`. If both are 0, all that are not independent.
+    pub cma: u8,
+    pub cmb: u8,
+}
+
 /// One weighted group of independent grids on an `RBE3`.
 #[derive(Clone, Debug)]
 pub struct Rbe3Group {
@@ -630,6 +645,7 @@ pub struct Model {
     pub psolids: HashMap<u32, PSolid>,
     pub csolids: Vec<CSolid>,
     pub rbe2s: Vec<Rbe2>,
+    pub rbars: Vec<Rbar>,
     pub rbe3s: Vec<Rbe3>,
     /// `(gid_or_spid, comps)` single-point constraints (`SPC`/`SPC1`).
     pub spcs: Vec<(u32, Vec<u8>)>,

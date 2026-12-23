@@ -547,7 +547,7 @@ Beams are drawn from grid to grid without their offsets, and solids by their cor
 
 The same data is available from Python. It is built on the first call and costs nothing during a solve:
 
-- `res.element_strain_energy()`: `(n_elements, n_modes)` array of `0.5 u_e^T K_e u_e`, rows ordered as `res.element_ids`, `NaN` for `CONM2`, `RBE2` and `RBE3`. For elastic modes each column sums to `gen_stiff / 2`.
+- `res.element_strain_energy()`: `(n_elements, n_modes)` array of `0.5 u_e^T K_e u_e`, rows ordered as `res.element_ids`, `NaN` for `CONM2`, `RBE2`, `RBAR` and `RBE3`. For elastic modes each column sums to `gen_stiff / 2`.
 - `res.element_info(eid)`: type, property ID, grids, and the element, property and material values.
 
 ---
@@ -639,7 +639,7 @@ nastran_io.write_hdf5(subcases, out_dir / "beam.h5", compression="gzip")
   - 1D rods, bars & beams: `PROD`/`CROD`/`CONROD`, `PBAR`/`CBAR`, `PBEAM`/`CBEAM`
   - 2D shells & composites: `PSHELL`/`PCOMP` with `CQUAD4` and `CTRIA3`
   - 3D solids: `PSOLID` with `CHEXA` (8/20), `CPENTA` (6/15), `CTETRA` (4/10)
-  - Rigid elements: `RBE2`, `RBE3`
+  - Rigid elements: `RBE2`, `RBAR` (independent DOFs at one end or split between both), `RBE3`
 - **Constraints, reduction & eigensolver**: `SPC`, `SPC1` (`THRU`), `SPCADD`, `MPC`, `MPCADD`, `OMIT`, `OMIT1` (`THRU`), `SUPORT`, `SUPORT1`, `EIGRL`.
 - **Parameters (`PARAM`)**: `AUTOSPC`, `EPZERO`, `GRDPNT`, `WTMASS`, `COUPMASS`, `K6ROT`.
 

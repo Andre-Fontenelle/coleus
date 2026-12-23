@@ -359,6 +359,7 @@ fn materialize_subcase(
     let (eqs, warnings) = expand_rigid_elements(&m, strict)?;
     m.mpcs.extend(eqs);
     m.rbe2s.clear();
+    m.rbars.clear();
     m.rbe3s.clear();
     Ok((m, warnings))
 }

@@ -21,7 +21,7 @@ pub use diagnostic::DiagnosticRecorder;
 pub use model::{
     CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CornerThickness,
     DOF_LABELS, DeckRequest, Derived, EigrlCard, GridTable, Mat1, Mat8, Model, ModelParams, MpcEquation, MpcTerm, NormMethod,
-    Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbe2, Rbe3, Rbe3Group,
+    Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbar, Rbe2, Rbe3, Rbe3Group,
     ShellOrient, SolidKind, SubcaseSpec,
 };
 pub use rigid::{expand_rigid_elements, model_with_rigid_mpcs};
@@ -77,7 +77,7 @@ bitflags! {
     /// base sets (`M`, `SB`, `SG`, `O`, `R`, `L`) and their standard unions.
     #[derive(Copy, Clone, Debug, Eq, PartialEq, Hash, Default)]
     pub struct USetMask: u16 {
-        /// Dependent MPC / RBE2 / RBE3 DOF.
+        /// Dependent MPC / RBE2 / RBAR / RBE3 DOF.
         const M  = 1 << 0;
         /// User-specified SPC / SPC1 / GRID PS single-point constraint.
         const SB = 1 << 1;

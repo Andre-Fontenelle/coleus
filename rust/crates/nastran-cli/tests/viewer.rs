@@ -55,7 +55,7 @@ fn single_model_runs_keep_the_model_and_borrowed_ones_do_not() {
     let cfg = SolveConfig::default();
     let r = run_sol103_shared(model.clone(), &cfg, &CancellationToken::new(), &NoProgress).unwrap();
     assert!(imbalance(&r) < 1e-9);
-    assert_eq!(r.viewer_data().unwrap().elem_ids.len(), 18);
+    assert_eq!(r.viewer_data().unwrap().elem_ids.len(), 20);
     let borrowed = run_sol103_deck(&d, &cfg, &CancellationToken::new()).unwrap();
     assert!(borrowed[0].result.viewer_data().is_err() && borrowed[0].result.strain_energy().is_err());
 }

@@ -5,7 +5,7 @@
 **Rust Implementation:**  
 - BDF parser (`IFP`): [`parse_bdf_file`](../../../rust/crates/nastran-bdf/src/lib.rs) / [`parse_bdf_str`](../../../rust/crates/nastran-bdf/src/lib.rs) (`nastran-bdf`)  
 - Coordinate resolution (`GP1`): [`CoordTable::build`](../../../rust/crates/nastran-core/src/coord.rs) (`nastran-core/src/coord.rs`)  
-- Rigid-element expansion (`RBE2`/`RBE3`): [`expand_rigid_elements`](../../../rust/crates/nastran-core/src/rigid.rs) (`nastran-core/src/rigid.rs`)  
+- Rigid-element expansion (`RBE2`/`RBAR`/`RBE3`): [`expand_rigid_elements`](../../../rust/crates/nastran-core/src/rigid.rs) (`nastran-core/src/rigid.rs`)  
 - USET table & validation (`GP4`): [`build_geometry_and_uset`](../../../rust/crates/nastran-core/src/uset.rs) (`nastran-core/src/uset.rs`)  
 **Python Reference Version:** [Step 1 (Python)](../python/step01_input_and_uset.md)
 
@@ -21,14 +21,14 @@ Before any element stiffness or mass matrix is evaluated, the Rust core turns a 
    - Computes every `GRID`'s $3\times 3$ orthonormal displacement-frame transformation $T_{cd}$ (`u_basic = T_cd * u_cd`), flagging `grid_has_rotated_cd[i]` so identity grids skip redundant rotations downstream.
 2. **`USetTable` (`GP4`)**:
    - Assigns contiguous, typed global indices (`GIdx(u32)` — preventing accidental mixing of `g`-, `n`-, `f`-, and `a`-set indices at compile time) to every structural DOF: 6 DOFs (`T1..R3`) per `GRID` followed by 1 scalar DOF per `SPOINT`.
-   - Expands `RBE2` and `RBE3` rigid/interpolation elements into exact Basic-then-`CD`-frame linear `MPC` equations *before* `USET` construction so their dependent DOFs enter the `m`-set cleanly alongside explicit `MPC` cards.
+   - Expands `RBE2`, `RBAR` and `RBE3` rigid/interpolation elements into exact Basic-then-`CD`-frame linear `MPC` equations *before* `USET` construction so their dependent DOFs enter the `m`-set cleanly alongside explicit `MPC` cards.
    - Records per-DOF `USetMask` bitflags (`M`, `SB`, `SG`, `O`, `R`, `L`, `SPOINT`) and verifies strict pairwise disjointness of the four user-assignable leaf sets `(m, s, o, r)`.
 
 NASTRAN's strictly nested DOF hierarchy:
 
 ```text
 g-set (6 per GRID + 1 per SPOINT)
- ├── m-set (MPC + RBE2/RBE3 dependent DOFs — eliminated in Step 4)
+ ├── m-set (MPC + RBE2/RBAR/RBE3 dependent DOFs — eliminated in Step 4)
  └── n-set (independent after MPCs)
       ├── s-set = sb (user SPC + GRID.PS) ∪ sg (AUTOSPC) — eliminated in Step 5
       └── f-set (free structural DOFs)
@@ -109,11 +109,12 @@ Once every `GRID` is mapped into Basic coordinates (`CP -> Basic`), its local di
 - `CORD2C`: local cylindrical unit vectors $(e_r, e_\theta, e_z)$ rotated into Basic.
 - `CORD2S`: local spherical unit vectors $(e_r, e_\theta, e_\phi)$ rotated into Basic.
 
-### 2.2 Rigid & Interpolation Element Expansion (`RBE2` / `RBE3`)
+### 2.2 Rigid & Interpolation Element Expansion (`RBE2` / `RBAR` / `RBE3`)
 
-Before `USET` is built, `model_with_rigid_mpcs` (or `materialize_subcase` for multi-subcase decks) expands every `RBE2` and `RBE3` into linear `MpcEquation`s whose **first term is the dependent (`m`-set) DOF**:
+Before `USET` is built, `model_with_rigid_mpcs` (or `materialize_subcase` for multi-subcase decks) expands every `RBE2`, `RBAR` and `RBE3` into linear `MpcEquation`s whose **first term is the dependent (`m`-set) DOF**:
 
 - **`RBE2`**: For each dependent grid $G_m$ and independent grid $G_n$ with Basic offset $\mathbf{r} = \mathbf{x}_m - \mathbf{x}_n$, rigid kinematics in Basic are $\mathbf{u}_m = \mathbf{u}_n - [\mathbf{r}]_\times \boldsymbol{\theta}_n$, $\boldsymbol{\theta}_m = \boldsymbol{\theta}_n$. Transforming into each grid's `CD` frame gives $A_{tt} = T_m^T T_n$ and $A_{tr} = -T_m^T [\mathbf{r}]_\times T_n$, which works identically for rotated rectangular, cylindrical, or spherical `CD` frames.
+- **`RBAR`**: Writes each DOF of both grids as a row $\mathbf{s}^T$ times the rigid motion $\mathbf{q}$ of `GA`. The six independent DOFs (`CNA` + `CNB`) give $B\mathbf{q} = \mathbf{u}_n$, so each dependent DOF is $\mathbf{s}^T B^{-1} \mathbf{u}_n$. Rotations are scaled by the length of the bar. A singular $B$ (for example `CNA = CNB = 123`, which leaves the rotation about the bar free) is a fatal error.
 - **`RBE3`**: Forms the $6\times 6$ weighted least-squares normal matrix $A = \sum_i w_i \mathbf{s}_i \mathbf{s}_i^T$ (scaling rotational weights by characteristic length $L_c^2$ for unit invariance), takes its pseudoinverse $A^+$ via Jacobi eigendecomposition, and projects each requested `REFC` vector $\mathbf{g}_k$ onto $\operatorname{null}(A)$ to detect under-constrained reference DOFs immediately:
 
 ```rust

@@ -398,7 +398,7 @@ impl PySol103Result {
     }
 
     /// `(n_elements, n_modes)` strain energies `0.5 u_e^T K_e u_e`, with `NaN` rows for elements
-    /// without stiffness (`CONM2`, `RBE2`, `RBE3`). Computed for all modes on the first call,
+    /// without stiffness (`CONM2`, `RBE2`, `RBAR`, `RBE3`). Computed for all modes on the first call,
     /// with the GIL released, then cached.
     fn element_strain_energy<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f64>>> {
         let (n_modes, values) = py

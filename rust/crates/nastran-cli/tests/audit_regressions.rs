@@ -500,6 +500,7 @@ fn audit_08_pbush_mass_is_used() {
 /// - Consequence: an incomplete structure was reported as VERIFIED with no visible hint.
 /// - Evidence: dropping an RBAR that held a 10 kg mass gave the bare beam's frequencies.
 /// - Expected: the card is named on stderr and in the f06 file. A clean deck stays quiet.
+///   The test uses an RROD, as RBAR is supported since.
 #[test]
 fn audit_10_cli_and_f06_report_skipped_cards() {
     let dir = std::env::temp_dir().join(format!("nastran_audit_10_{}", std::process::id()));
@@ -511,11 +512,11 @@ fn audit_10_cli_and_f06_report_skipped_cards() {
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         (String::from_utf8_lossy(&out.stderr).into_owned(), std::fs::read_to_string(&f06).unwrap())
     };
-    let (err, f06) = run("rbar", "GRID,50,,1.,0.,.1,,123456\nRBAR,901,11,50,123456\n");
+    let (err, f06) = run("rrod", "GRID,50,,1.,0.,.1,,123456\nRROD,901,11,50,1\n");
     let (clean_err, clean_f06) = run("clean", "");
     std::fs::remove_dir_all(&dir).unwrap();
-    assert!(err.contains("WARNING") && err.contains("RBAR"), "stderr: {err:?}");
-    assert!(f06.contains("WARNING") && f06.contains("RBAR"), "no RBAR warning in the f06");
+    assert!(err.contains("WARNING") && err.contains("RROD"), "stderr: {err:?}");
+    assert!(f06.contains("WARNING") && f06.contains("RROD"), "no RROD warning in the f06");
     assert!(!clean_err.contains("WARNING") && !clean_f06.contains("WARNING"), "{clean_err}");
 }
 

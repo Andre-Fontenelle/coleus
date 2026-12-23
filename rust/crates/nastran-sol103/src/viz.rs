@@ -46,7 +46,7 @@ fn push_polygon(tris: &mut Vec<u32>, poly: &[u32]) {
 
 /// Build the per-grid output geometry and display topology for `model`.
 ///
-/// Lines: `CBAR`, `CBEAM`, `CROD`, two-grid `CBUSH`/`CELAS`, and `RBE2`/`RBE3` spokes
+/// Lines: `CBAR`, `CBEAM`, `CROD`, two-grid `CBUSH`/`CELAS`, `RBAR`, and `RBE2`/`RBE3` spokes
 /// (when still present on the model). Triangles: `CQUAD4`/`CTRIA3` and solid faces that
 /// belong to exactly one solid (the exterior skin; corner nodes only for quadratic solids).
 pub fn build_output_geometry(
@@ -104,6 +104,9 @@ pub fn build_output_geometry(
         for &g in &r.gm {
             push_line(r.gn, g);
         }
+    }
+    for r in &model.rbars {
+        push_line(r.ga, r.gb);
     }
     for r in &model.rbe3s {
         for grp in &r.groups {

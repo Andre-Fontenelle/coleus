@@ -765,7 +765,7 @@ const COMMANDS = [
     available: () => canEdit() && state.info.model.materials.length > 0, options: materialOptions,
   },
   {
-    title: "Edit element", words: "change values offset orientation theta mass conm2 conrod celas2 rbe eid", prompt: "ID of an element",
+    title: "Edit element", words: "change values offset orientation theta mass conm2 conrod celas2 rbe rbar eid", prompt: "ID of an element",
     available: () => canEdit(), search: elementOptions,
   },
   {

@@ -17,7 +17,7 @@
 //!   warns) / `CBEAM` (`OFFT=GGG` only, `PA`/`PB`, `WA`/`WB`, warping `SA`/`SB`), `PSHELL` (no
 //!   `MID4`) / `PCOMP` (+ `SYM`), `CQUAD4`/`CTRIA3` (`THETA` or `MCID`, `ZOFFS`, corner
 //!   thicknesses averaged), `PSOLID`, `CHEXA` (8/20), `CPENTA` (6/15),
-//!   `CTETRA` (4/10), `RBE2`, `RBE3` (no `UM`). Orientation vectors are read in `GA`'s `CD`
+//!   `CTETRA` (4/10), `RBE2`, `RBAR`, `RBE3` (no `UM`). Orientation vectors are read in `GA`'s `CD`
 //!   frame. Case Control adds `STRESS`/`ELSTRESS` and `RIGID`.
 
 pub mod case_control;
@@ -30,7 +30,7 @@ use std::sync::Arc;
 use nastran_core::{
     CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CoordCard, CoordKind,
     CornerThickness, DeckRequest, Derived, EigrlCard, Mat1, Mat8, Model, ModelParams, MpcEquation, MpcTerm, NastranError,
-    NormMethod, Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbe2, Rbe3,
+    NormMethod, Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbar, Rbe2, Rbe3,
     Rbe3Group, ShellOrient, SolidKind, SubcaseSpec,
 };
 
@@ -1221,6 +1221,18 @@ fn parse_bulk_card(
             parse_id_list_with_thru(&toks, 0, &mut gm)?;
             base.rbe2s.push(Rbe2 { eid, gn, cm, gm });
         }
+        "RBAR" => {
+            // `ALPHA` and `TREF` are for thermal loads, so they do not change the modes.
+            base.rbars.push(Rbar {
+                eid: parse_nastran_u32(get(0))?,
+                ga: parse_nastran_u32(get(1))?,
+                gb: parse_nastran_u32(get(2))?,
+                cna: parse_pin_flags(get(3))?,
+                cnb: parse_pin_flags(get(4))?,
+                cma: parse_pin_flags(get(5))?,
+                cmb: parse_pin_flags(get(6))?,
+            });
+        }
         "RBE3" => {
             let eid = parse_nastran_u32(get(0))?;
             let refgrid = parse_nastran_u32(get(2))?;
@@ -1268,7 +1280,7 @@ fn parse_bulk_card(
     Ok(())
 }
 
-/// Parse a pin-flag field (`PA`/`PB`) into a bitmask (`bit c-1` = component `c` released).
+/// Parse components, such as the pin flags `PA`/`PB`, into a bitmask (`bit c-1` = component `c`).
 fn parse_pin_flags(s: &str) -> Result<u8, NastranError> {
     Ok(parse_dof_comps(s)?.iter().fold(0u8, |m, &c| m | (1u8 << (c - 1))))
 }

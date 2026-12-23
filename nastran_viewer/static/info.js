@@ -13,7 +13,7 @@ const CP_NAMES = [
 ];
 
 function energyRow(e) {
-  if (!["CONM2", "RBE2", "RBE3"].includes(state.mesh.types[state.mesh.elem_type[e]])) {
+  if (!["CONM2", "RBE2", "RBE3", "RBAR"].includes(state.mesh.types[state.mesh.elem_type[e]])) {
     if (isRigid()) return "not meaningful (rigid-body mode)";
     if (isUnstable()) return "not defined (unstable mode)";
     if (!isDrawnMode()) return "…"; // `energy` is that of another mode

@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use nastran_core::{
     CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CornerThickness, Derived, Mat1, Mat8, Model, Orient, PBar, PBeam,
-    PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbe2, Rbe3, ShellOrient,
+    PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbar, Rbe2, Rbe3, ShellOrient,
 };
 
 /// A `MAT1` with the constants as they are on the card, where one can be blank although `G` is given.
@@ -77,6 +77,7 @@ enum AnyCard {
     CTria3(usize, CTria3),
     Conm2(usize, Conm2),
     Rbe2(usize, Rbe2),
+    Rbar(usize, Rbar),
     Rbe3(usize, Rbe3),
     CSolid(usize, CSolid),
 }
@@ -151,7 +152,7 @@ enum Slot<'a> {
     Id(&'a mut u32),
     BlankId(&'a mut Option<u32>),
     Comps(&'a mut Vec<u8>),
-    /// Pin flags, with bit `c - 1` for component `c`. Can be blank.
+    /// Pin flags or components, with bit `c - 1` for component `c`. Can be blank.
     Pins(&'a mut u8),
 }
 
@@ -339,6 +340,7 @@ impl AnyCard {
             "CTRIA3" => find.element(&model.ctria3s, |e| e.eid == id).map(|(i, e)| Self::CTria3(i, e))?,
             "CONM2" => find.element(&model.conm2s, |e| e.eid == id).map(|(i, e)| Self::Conm2(i, e))?,
             "RBE2" => find.element(&model.rbe2s, |e| e.eid == id).map(|(i, e)| Self::Rbe2(i, e))?,
+            "RBAR" => find.element(&model.rbars, |e| e.eid == id).map(|(i, e)| Self::Rbar(i, e))?,
             "RBE3" => find.element(&model.rbe3s, |e| e.eid == id).map(|(i, e)| Self::Rbe3(i, e))?,
             _ => find.element(&model.csolids, |e| e.eid == id && e.kind.card_name() == card)
                 .map(|(i, e)| Self::CSolid(i, e))?,
@@ -366,6 +368,7 @@ impl AnyCard {
             Self::CTria3(i, e) => model.ctria3s[i] = e,
             Self::Conm2(i, e) => model.conm2s[i] = e,
             Self::Rbe2(i, e) => model.rbe2s[i] = e,
+            Self::Rbar(i, e) => model.rbars[i] = e,
             Self::Rbe3(i, e) => model.rbe3s[i] = e,
             Self::CSolid(i, e) => model.csolids[i] = e,
         }
@@ -560,6 +563,12 @@ impl AnyCard {
                 out
             }
             Self::Rbe2(_, e) => vec![comps("CM", &mut e.cm)],
+            Self::Rbar(_, e) => vec![
+                pins("CNA", &mut e.cna),
+                pins("CNB", &mut e.cnb),
+                pins("CMA", &mut e.cma),
+                pins("CMB", &mut e.cmb),
+            ],
             Self::Rbe3(_, e) => {
                 let mut out = vec![comps("REFC", &mut e.refc)];
                 for (i, g) in e.groups.iter_mut().enumerate() {

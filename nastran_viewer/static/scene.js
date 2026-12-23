@@ -391,7 +391,7 @@ export class SceneView {
       quads.set([0, 1, 2, 2, 1, 3].map((k) => 4 * i + k), 6 * i);
       ends[0][i] = mesh.lines[2 * i];
       ends[1][i] = mesh.lines[2 * i + 1];
-      const rigid = mesh.types[mesh.elem_type[mesh.line_elem[i]]].startsWith("RBE");
+      const rigid = mesh.types[mesh.elem_type[mesh.line_elem[i]]].startsWith("RB");
       widths.fill(rigid ? 1.5 : 3, 4 * i, 4 * i + 4);
     }
     this.offCenter = new Uint8Array(mesh.nElems);

@@ -26,7 +26,7 @@ import nastran_viewer  # noqa: E402
 
 DECKS = Path(__file__).parent / "decks"
 NONE = 0xFFFFFFFF
-RIGID_OR_MASS = {"CONM2", "RBE2", "RBE3"}
+RIGID_OR_MASS = {"CONM2", "RBE2", "RBE3", "RBAR"}
 STIFFNESS_TYPES = {
     "CBAR", "CBEAM", "CROD", "CONROD", "CELAS1", "CELAS2", "CBUSH", "CQUAD4", "CTRIA3", "CTETRA", "CPENTA", "CHEXA",
 }
@@ -125,6 +125,7 @@ def test_every_line_and_marker_belongs_to_its_element(solved) -> None:
         # RBE2: GN to each GM. RBE3: REFGRID to each independent grid.
         20: [(9, 10), (9, 11), (9, 12)],
         21: [(13, 10), (13, 11), (13, 12)],
+        22: [(9, 14)],
     }
     markers = {
         int(mesh["elem_ids"][e]): (int(gid[g]), int(k))
@@ -134,7 +135,7 @@ def test_every_line_and_marker_belongs_to_its_element(solved) -> None:
     assert markers == {
         7: (5, zero_length), 9: (5, zero_length), 8: (5, grounded), 10: (8, grounded),
         12: (5, grounded),  # its other end is a scalar point
-        30: (13, mass), 31: (5, mass),
+        30: (13, mass), 31: (5, mass), 32: (14, mass),
     }
     # Springs 13 and 14 only touch scalar points, which have no position.
     drawn = set(lines) | set(markers)
@@ -250,7 +251,7 @@ def test_existing_mesh_format_is_unchanged(solved) -> None:
     magic, version, n_nodes, n_line, n_tri = struct.unpack_from("<5I", buf)
     assert (magic, version) == (int.from_bytes(b"NRVM", "little"), 1)
     # As before: no rigid elements, and coincident grids still make a (zero-length) line.
-    assert (n_nodes, n_line, n_tri) == (13, 2 * 9, 0)
+    assert (n_nodes, n_line, n_tri) == (14, 2 * 9, 0)
 
 
 # --- server ------------------------------------------------------------------------------------
@@ -608,6 +609,7 @@ def test_settings_for_results_from_python() -> None:
         ("lines", "CONM2,30,13,,25.,.1,", "CONM2,30,13,,50.,.3,", {"CONM2 30": {"M": 50, "X1": 0.3}}),
         ("lines", "RBE2,20,9,123456,", "RBE2,20,9,23456,", {"RBE2 20": {"CM": 23456}}),
         ("lines", "RBE3,21,,13,123456,", "RBE3,21,,13,123,", {"RBE3 21": {"REFC": 123}}),
+        ("lines", "RBAR,22,9,14,123456", "RBAR,22,9,14,123456,,,12356", {"RBAR 22": {"CMB": 12356}}),
     ],
 )
 def test_changed_values_are_like_editing_the_file(name, old, new, cards) -> None:

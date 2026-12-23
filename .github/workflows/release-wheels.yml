@@ -44,7 +44,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             manylinux: ""
           - platform: macosx_arm64
-            os: macos-14
+            os: macos-15
             target: aarch64-apple-darwin
             manylinux: ""
           - platform: macosx_x86_64

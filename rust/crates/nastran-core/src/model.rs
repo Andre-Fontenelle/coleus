@@ -328,6 +328,8 @@ pub struct PBeam {
     /// Neutral-axis offset from the shear center (element y, z).
     pub n1: f64,
     pub n2: f64,
+    /// The card is of a tapered beam, and these values are averages over its length.
+    pub averaged: bool,
 }
 
 impl PBeam {
@@ -350,6 +352,7 @@ impl PBeam {
             m2: 0.0,
             n1: 0.0,
             n2: 0.0,
+            averaged: false,
         }
     }
 }

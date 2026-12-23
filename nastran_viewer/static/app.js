@@ -1,57 +1,33 @@
-// Page state and controls. All drawing is in scene.js.
+// Puts the page together: loading, solving, moving through the results, colors, camera and events.
+// The parts with a panel or a task of their own are in the other files; state.js has what they share.
 
 import * as THREE from "three";
-import { compose, download, drawLegend } from "./capture.js";
+import { loadChecks, showChecks, showMarks } from "./checks.js";
+import { $, checked, count, el, short } from "./common.js";
 import { NONE, getJson, loadEnergy, loadMesh, loadMode, postJson, sameMesh } from "./data.js";
-import { Gif } from "./gif.js";
+import {
+  NEW_MATERIALS, NEW_PROPERTIES, addOptions, assignCommand, elementOptions, materialOptions, propertyOptions, settingOptions,
+} from "./editing.js";
+import { makeGroups, regroup, showGroups, showShares, toggleAll } from "./groups.js";
+import { copyChanges, markRow, showHistory, step } from "./history.js";
+import { showInfo } from "./info.js";
+import { drawLabels, labels, point } from "./labels.js";
 import { createPalette, describeKeys } from "./palette.js";
-import { COLOR, FLAT, RAMPS, SceneView } from "./scene.js";
+import { PERIOD, PICTURE_OPTIONS, copyImage, saveGif } from "./pictures.js";
+import { COLOR, FLAT, RAMPS } from "./scene.js";
+import {
+  app, canEdit, canSolve, current, energyUsable, hasEnergies, isDrawnMode, isRigid, isSolved, isSolving, isUnstable, state, view,
+} from "./state.js";
 
-const $ = (id) => document.getElementById(id);
-const el = (tag, props = {}, ...children) => {
-  const e = Object.assign(document.createElement(tag), props);
-  e.append(...children);
-  return e;
-};
-const checked = (name) => document.querySelector(`input[name="${name}"]:checked`).value;
-/** Seven digits, but all of a whole number up to the highest ID: most of these are IDs. */
-const num = (v) => (Number.isInteger(v) && Math.abs(v) < 2 ** 32 ? String(v) : String(Number(v.toPrecision(7))));
-/** Like `num`, but always with an exponent, as moduli and stiffnesses usually are written. */
-const scientific = (v) => (v === 0 ? "0" : Number(v.toPrecision(7)).toExponential());
-const short = (v) => (v === 0 ? "0" : Number(v.toPrecision(4)).toString());
-
-const PALETTE = [
-  "#6fa8dc", "#e6a15c", "#7bc48a", "#d98a9b", "#b39ddb", "#d9c667", "#6cc5c1", "#c08a6b", "#a3b86c", "#8f9fe0",
-  "#d58bd0", "#90a4ae",
-];
-/** At most this many labels of each kind, one per cell of the window. */
-const MAX_LABELS = 250;
-const LABEL_CELL = [58, 18];
-const PERIOD = 2000; // ms per animation cycle
 /** Components below this fraction of the mode's peak are round-off. */
 const NEGLIGIBLE = 1e-6;
-
-const view = new SceneView($("view"));
-const state = {
-  info: null, subcase: 0, mode: 0, mesh: null, meshes: new Map(), shape: null, energy: null, drawn: null,
-  groups: null, selection: null, checks: new Map(), marked: new Map(), showCg: true,
-  cut: { on: false, sign: 1 },
-};
+/** The panels between the sidebar and the view. At most one is open. */
+const PANELS = ["history", "overview", "checks"];
 let dirty = true;
-let labelsStale = true;
 let latest = 0;
-let sweep = null; // the panel of sweep.js, if this is a sweep
 
 const redraw = () => { dirty = true; };
-const relabel = () => { dirty = labelsStale = true; };
-const current = () => state.info.subcases[state.subcase];
-/** False for a model that was only read: it has no modes. */
-const isSolved = () => state.info !== null && current().solved;
-/** Only a sweep that was read from a folder has none. */
-const hasEnergies = () => isSolved() && state.info.sweep?.energies !== false;
-const isRigid = () => current().rigid[state.mode];
-/** A negative eigenvalue, which has no frequency. */
-const isUnstable = () => current().unstable[state.mode];
+const relabel = () => { dirty = labels.stale = true; };
 
 function showError(e) {
   console.error(e);
@@ -92,9 +68,6 @@ function alignSign(shape, before) {
   for (let k = 0; k < 3; k++) [shape.lowest[k], shape.highest[k]] = [-shape.highest[k], -shape.lowest[k]];
 }
 
-/** Whether the selected subcase and mode are those that are drawn. */
-const isDrawnMode = () => state.drawn?.subcase === state.subcase && state.drawn.mode === state.mode;
-
 /** Selects the subcase and mode that are still drawn, after another could not be loaded. */
 function goBack() {
   if (!state.drawn || isDrawnMode()) return;
@@ -121,10 +94,11 @@ const refresh = () => load("Loading…", async (stale) => {
     state.groups = { type: makeGroups("type", before?.type), property: makeGroups("property", before?.property) };
     if (!same) select(null);
     showGroups();
+    if (state.checks.has(subcase)) showChecks(); // it links to elements and grids
     showMarks();
     applyCut();
   }
-  if (sweep && shape && state.shape) alignSign(shape, state.shape);
+  if (state.sweep && shape && state.shape) alignSign(shape, state.shape);
   state.shape = shape;
   state.energy = null;
   state.drawn = { subcase, mode };
@@ -153,6 +127,11 @@ function showModes() {
   $("subcase-text").textContent = $("subcase").selectedOptions[0].textContent;
   for (const part of document.querySelectorAll(".results")) part.hidden = !isSolved();
   $("save-gif").hidden = !isSolved();
+  $("unsolved").hidden = isSolved();
+  const { error } = state.info.model;
+  $("solve").hidden = $("solve-settings").hidden = Boolean(error);
+  $("not-solvable").hidden = !error;
+  $("not-solvable").textContent = error ? `This cannot be solved: ${error}` : "";
   showOverview();
   showMode();
   loadChecks();
@@ -162,12 +141,13 @@ function showMode() {
   const { frequencies, rigid } = current();
   const { mode } = state, count = frequencies.length;
   $("mode").value = mode;
-  $("mode-count").textContent = count ? `Mode ${mode + 1} of ${count}` : "Mode";
+  $("mode-count").textContent = count ? `Mode ${mode + 1} of ${count}${state.sweep?.trackNote(state.subcase, mode) ?? ""}` : "Mode";
   $("mode-text").textContent = !count ? "none" : rigid[mode] ? "Rigid body" : isUnstable() ? "Unstable" : `${short(frequencies[mode])} Hz`;
   $("previous-mode").disabled = mode === 0;
   $("next-mode").disabled = mode >= count - 1;
   markMode();
-  sweep?.update(state.subcase, mode);
+  markRow();
+  state.sweep?.update(state.subcase, mode);
 }
 
 /** Shows mode `mode` of point `point` of a sweep. */
@@ -193,27 +173,32 @@ async function solve(start = true) {
   const button = $("cancel-solve"), label = button.querySelector("span");
   if (isSolving()) return;
   let ran = start;
+  /** What cannot be done meanwhile. */
+  const block = (on) => {
+    button.hidden = !on;
+    $("solve").disabled = $("solve-again").disabled = on;
+    showHistory();
+  };
   try {
     let status = await (start ? postJson("/api/solve") : getJson("/api/solve"));
     if (start) $("error").hidden = true;
     button.disabled = false;
     while (status.state === "running") {
       ran = true;
-      button.hidden = false;
+      if (button.hidden) block(true);
       label.textContent = button.disabled ? "Cancelling…" : `Solving… ${Math.round(100 * status.fraction)} %`;
       await new Promise((resolve) => { setTimeout(resolve, 300); });
       status = await getJson("/api/solve");
     }
+    if (!button.hidden) block(false);
     if (status.state === "failed" && ran) throw new Error(`Not solved: ${status.error}`);
     if (status.state === "done" && ran) await showModel(await getJson("/api/info"));
   } catch (e) {
     showError(e);
   } finally {
-    button.hidden = true;
+    if (!button.hidden) block(false);
   }
 }
-
-const isSolving = () => !$("cancel-solve").hidden;
 
 async function cancelSolve() {
   $("cancel-solve").disabled = true;
@@ -242,7 +227,18 @@ async function showModel(info) {
 /** Shows the present state of the server, which another page can have changed. */
 const catchUp = async () => showModel(await getJson("/api/info"));
 
+/** Reads the file again, after asking if that loses something. */
 async function reloadFile() {
+  const { changes, runs } = state.info.model;
+  const lost = [changes.length && count(changes.length, "change"), runs.length && count(runs.length, "solve")].filter(Boolean).join(" and ");
+  if (!lost) return readFile();
+  return palette.open([{
+    title: "Reload file", prompt: `This drops ${lost} and cannot be undone`,
+    options: [{ title: `Reload, and drop ${lost}`, run: readFile }, { title: "Keep them", run: () => {} }],
+  }]);
+}
+
+async function readFile() {
   try {
     await showModel(await postJson("/api/reload"));
     $("error").hidden = true;
@@ -250,7 +246,6 @@ async function reloadFile() {
     showError(e);
   }
 }
-
 // ---- solution settings -----------------------------------------------------------------------
 
 /** Keeps `settings`, which differ from the deck, for the next solve. Throws if they are not valid, or outdated. */
@@ -259,6 +254,11 @@ async function changeSettings(settings) {
     if (e.outdated) await catchUp();
     throw e;
   });
+  return takeInfo(info);
+}
+
+/** Brings the page in line with `info`, in which only the settings are new. */
+async function takeInfo(info) {
   const grouping = ({ regrouped, settings }) => JSON.stringify([regrouped, Object.keys(settings.added ?? {})]);
   const regrouped = grouping(info.model) !== grouping(state.info.model);
   const solids = (model) => JSON.stringify(model.regrouped.filter(([, title]) => title.startsWith("PSOLID ")));
@@ -280,312 +280,17 @@ async function changeSettings(settings) {
     await refresh();
   }
 }
-
-/** A number as typed, also in the form 2.59-4. */
-function parseNumber(typed) {
-  const text = typed.trim().replace(/^([+-]?[\d.]+)([+-]\d+)$/, "$1e$2").replace(/d/i, "e");
-  if (text === "" || !Number.isFinite(Number(text))) throw new Error(`"${typed}" is not a number.`);
-  return Number(text);
-}
-
-/** The palette's list of settings, each with its value and, if changed, that of the deck. */
-function settingOptions() {
-  const { settings, deck } = state.info.model;
-  const inDeck = (key) => (deck[key].every((v) => v === deck[key][0]) ? deck[key][0] : undefined);
-  const value = (key) => (key in settings ? settings[key] : inDeck(key));
-  const setting = (title, key, words, format, how) => {
-    const show = (v) => (v === undefined ? "varies by subcase" : format(v));
-    const save = (v) => changeSettings({ ...state.info.model.settings, [key]: v }).catch((e) => {
-      throw new Error(e.message.replace(`${key} must`, `${title} must`));
-    });
-    return {
-      title, words, changed: () => key in settings,
-      detail: key in settings ? `${show(value(key))}  (file: ${show(inDeck(key))})` : show(value(key)),
-      ...how(save, value(key)),
-    };
-  };
-  const typed = (hint, parse = parseNumber) => (save, now) => ({
-    input: { hint, value: () => (now === undefined || now === null ? "" : String(now)), save: (text) => save(parse(text)) },
-  });
-  const toggled = (save, now) => ({ stay: true, run: () => save(!now) });
-  const orNothing = (text) => (text.trim() === "" ? null : parseNumber(text));
-  const hertz = (v) => (v === null ? "no limit" : `${num(v)} Hz`);
-  const cut = (v) => (v.length > 28 ? `${v.slice(0, 27)}…` : v || "none");
-  return [
-    { title: "Solve now", words: "run", available: canSolve, run: () => solve() },
-    setting("Number of modes (ND)", "modes", "eigrl nd roots", (v) => (v === null ? "all in range" : String(v)), typed("The lowest ones are found (EIGRL ND). Leave it empty for all in the frequency range.", orNothing)),
-    setting("Lowest frequency (V1)", "v1", "eigrl v1 range", hertz, typed("In Hz (EIGRL V1). Leave it empty for no limit.", orNothing)),
-    setting("Highest frequency (V2)", "v2", "eigrl v2 range", hertz, typed("In Hz (EIGRL V2). Leave it empty for no limit.", orNothing)),
-    setting("Mass factor (WTMASS)", "wtmass", "param wtmass weight", num, typed("Masses are multiplied by it (PARAM,WTMASS).")),
-    setting("Mass matrix (COUPMASS)", "coupmass", "param coupmass lumped coupled consistent", (v) => (v ? "Coupled" : "Lumped"), toggled),
-    setting("Fix directions without stiffness (AUTOSPC)", "autospc", "param autospc", (v) => (v ? "On" : "Off"), toggled),
-    setting("Shell drilling stiffness (K6ROT)", "k6rot", "param k6rot", num, typed("PARAM,K6ROT.")),
-    setting("Mass reference point (GRDPNT)", "grdpnt", "param grdpnt grid", (v) => (v > 0 ? `Grid #${v}` : "Origin"), typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT).")),
-    setting("Title", "title", "name", cut, typed("Shown at the top of the page.", (text) => text.trim())),
-    { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).some((key) => !["cards", "added"].includes(key)), run: () => { const { cards = {}, added = {} } = settings; return changeSettings({ cards, added }); } },
-  ];
-}
-
-// ---- editing cards ---------------------------------------------------------------------------
-
-/** What to know about a value before changing it. */
-const VALUE_HINTS = [
-  [/^MAT1 /, /^G$/, "Used for torsion and transverse shear only."],
-  [/^PSHELL /, /^Z/, "For stresses only, so it does not change the modes."],
-  [/^PELAS /, /^GE$/, "Damping, which does not change the modes."],
-  [/^(CBAR|CBEAM|CBUSH) /, /^X/, "Part of the orientation vector, in basic axes."],
-  [/^(CBAR|CBEAM) /, /^W/, "Offset of the end from its grid, in the displacement axes of the grid."],
-  [/^(CBAR|CBEAM) /, /^P/, "Released directions of the end, such as 456."],
-  [/^CONM2 /, /^X/, "Offset of the mass from its grid, in the axes of its CID."],
-  [/^(CQUAD4|CTRIA3) /, /^T\d/, "Thickness at a corner. The element uses the average, and T of the PSHELL for blank corners."],
-  [/^RBE/, /^(CM|REFC|C\d)/, "Directions from 1 to 6, such as 123."],
-];
-
-/** The command that lists the values of the card `title`, such as "PSHELL 11", and of its materials. */
-function cardCommand(title) {
-  let cards = null;
-  const load = async () => { cards = await getJson(`/api/card/${title.replace(" ", "/")}`); };
-  const status = () => {
-    const { settings, incomplete, edited } = state.info.model;
-    if (settings.added && title in settings.added) return title in incomplete ? "incomplete" : "new";
-    return edited.includes(title) ? "changed" : "";
-  };
-  return {
-    title: withHash(title), words: title.split(" ")[1], changed: () => status() !== "", detail: status, load, options: () => valueOptions(cards, load),
-  };
-}
-
-const resetCards = {
-  title: "Reset all properties, materials and elements", words: "undo file values remove new", stay: true,
-  available: () => { const { cards, added } = state.info.model.settings; return Boolean(cards ?? added); },
-  run: () => { const { cards, added, ...others } = state.info.model.settings; return changeSettings(others); },
-};
-
-const propertyOptions = () => [...state.info.model.properties.map(cardCommand), resetCards];
-const materialOptions = () => [...state.info.model.materials.map(cardCommand), resetCards];
-
-/** Changed elements to list; any other can be found by its ID. */
-const MAX_LISTED = 50;
-
-/** The element with the typed ID. Without one, the selected element and those with changed values. */
-function elementOptions(typed) {
-  const { mesh } = state;
-  const listed = (e) => cardCommand(`${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`);
-  if (typed.trim()) return (matches(typed) ?? []).filter((m) => m.hit.element !== undefined).map((m) => listed(m.hit.element));
-  const selected = state.selection?.element;
-  const changed = state.info.model.edited.filter((t) => /^(C|RBE)/.test(t)).slice(0, MAX_LISTED).map((t) => mesh.elem_ids.indexOf(Number(t.split(" ")[1])));
-  return [...new Set([...(selected === undefined ? [] : [selected]), ...changed])].filter((e) => e >= 0).map(listed).concat(resetCards);
-}
-
-/** Types of the elements that can refer to a property. */
-const SHELLS = ["CQUAD4", "CTRIA3"];
-const ELEMENTS_OF = {
-  PSHELL: SHELLS, PCOMP: SHELLS, PSOLID: ["CHEXA", "CPENTA", "CTETRA"], PBAR: ["CBAR"], PBEAM: ["CBEAM"], PROD: ["CROD"], PELAS: ["CELAS1"], PBUSH: ["CBUSH"],
-};
-
-/** Ranges of IDs typed as "1-50, 77" or "1 thru 50", or null if it is something else. */
-function parseIds(typed) {
-  const parts = typed.trim().toLowerCase().replace(/\s*(-|–|thru|to)\s*/g, "-").split(/[\s,;]+/).filter(Boolean);
-  const ranges = parts.map((p) => /^(\d+)(?:-(\d+))?$/.exec(p)).map((m) => m && [Number(m[1]), Number(m[2] ?? m[1])]);
-  return ranges.length && ranges.every(Boolean) ? ranges : null;
-}
-
-/** What the property `title` can be assigned to: the elements with the typed IDs, or all those of another property. */
-function assignOptions(title, typed) {
-  const { mesh } = state, { groups, of } = state.groups.property;
-  const [card, pid] = title.split(" "), name = withHash(title);
-  const suits = mesh.types.map((type) => ELEMENTS_OF[card].includes(type));
-  const assign = (elements) => {
-    const settings = structuredClone(state.info.model.settings);
-    settings.cards ??= {};
-    for (const e of elements) (settings.cards[`${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`] ??= {}).PID = Number(pid);
-    return changeSettings(settings);
-  };
-  const count = (n) => `${n.toLocaleString("en-US")} element${n === 1 ? "" : "s"}`;
-  const out = [];
-  const ranges = parseIds(typed);
-  if (ranges) {
-    const found = [];
-    let others = 0;
-    mesh.elem_ids.forEach((id, e) => {
-      if (!ranges.some(([from, to]) => id >= from && id <= to)) return;
-      if (suits[mesh.elem_type[e]]) found.push(e);
-      else others++;
-    });
-    if (found.length) {
-      out.push({ title: `${count(found.length)} with ${ranges.length === 1 && ranges[0][0] === ranges[0][1] ? "this ID" : "these IDs"}`, back: true, detail: others ? `${count(others)} of other types left out` : "", run: () => assign(found) });
-    }
-  }
-  const words = typed.trim().toLowerCase();
-  const used = groups.filter((g) => g.count && g.name !== name && g.card && mesh.elem_type.some((t, e) => of[e] === g.index && suits[t]));
-  for (const g of used.sort((a, b) => a.order - b.order)) {
-    if (!g.name.toLowerCase().includes(words)) continue;
-    out.push({ title: `All elements of ${g.name}`, back: true, detail: count(g.count), run: () => assign(Array.from(of.keys()).filter((e) => of[e] === g.index)) });
-  }
-  return out;
-}
-
-/** The command that assigns the property `title` to elements. */
-const assignCommand = (title) => ({
-  title: withHash(title), words: title.split(" ")[1], prompt: "Element IDs such as 1-50, 77, or a property to replace",
-  detail: () => `${(state.groups.property.groups.find((g) => g.name === withHash(title))?.count ?? 0).toLocaleString("en-US")} elements`,
-  available: () => !(title in state.info.model.incomplete), search: (typed) => assignOptions(title, typed),
-});
-
-/** Cards that can be added, with what they are for. */
-const NEW_PROPERTIES = [
-  ["PSHELL", "Shell"], ["PCOMP", "Composite shell"], ["PSOLID", "Solid"], ["PBAR", "CBAR"], ["PBEAM", "CBEAM"], ["PROD", "Rod"], ["PELAS", "Spring"], ["PBUSH", "CBUSH"],
-];
-const NEW_MATERIALS = [["MAT1", "Isotropic"], ["MAT8", "Orthotropic shell"]];
-
-/** The ID after the highest one of the cards `titles`. */
-const nextId = (titles) => titles.reduce((a, title) => Math.max(a, Number(title.split(" ")[1])), 0) + 1;
-
-/** Adds the card `name` to `settings`, as a copy of the card `source` if there is one. */
-async function addCard(settings, name, source) {
-  const values = source ? (await getJson(`/api/card/${source.replace(" ", "/")}`))[0].values : [];
-  (settings.added ??= {})[name] = name.startsWith("PCOMP") ? Math.max(1, values.filter((v) => /^Ply \d+ T$/.test(v.name)).length) : 0;
-  // A new MAT1 has no G yet from which a blank E or NU could follow, so the copy gets the number.
-  const value = (v) => v.value ?? (/^(E|NU)$/.test(v.name) ? v.implied : null);
-  (settings.cards ??= {})[name] = Object.fromEntries(values.filter((v) => v.value !== null || v.can_be_blank).map((v) => [v.name, value(v)]));
-}
-
-/** New cards of each kind and copies of the `existing` ones. Goes on to the values, in the list of the command `edit`. */
-function addOptions(kinds, existing, edit) {
-  const add = (title, words, detail, card, source) => ({
-    title, words, detail,
-    input: {
-      hint: `ID of the new ${card}.`, value: () => String(nextId(existing)),
-      save: async (typed) => {
-        const id = parseNumber(typed);
-        if (!Number.isInteger(id) || id < 1) throw new Error("The ID must be a whole number above 0.");
-        const settings = structuredClone(state.info.model.settings), name = `${card} ${id}`;
-        await addCard(settings, name, source);
-        await changeSettings(settings);
-        const command = cardCommand(name);
-        await command.load();
-        return [COMMANDS.find((c) => c.title === edit), command];
-      },
-    },
-  });
-  return [
-    ...kinds.map(([card, what]) => add(`New ${card}`, what, what, card)),
-    ...existing.map((title) => add(`Copy ${withHash(title)}`, title.split(" ")[1], "", title.split(" ")[0], title)),
-  ];
-}
-
-/** The values on `cards`, which `load` reads again. */
-function valueOptions(cards, load) {
-  const change = async (edit) => {
-    const settings = structuredClone(state.info.model.settings);
-    settings.cards ??= {};
-    edit(settings.cards);
-    await changeSettings(settings);
-    await load();
-  };
-  const { incomplete } = state.info.model;
-  const row = ({ title: card, properties, elements, added }, own, v) => {
-    const names = SCIENTIFIC.find(([cardNames]) => cardNames.test(card))?.[1];
-    const format = v.kind !== "number" ? String : names?.test(v.name) ? scientific : num;
-    const show = (value, implied) => (value ?? implied) === null ? "blank" : format(value ?? implied);
-    // "auto" is a blank field for which the solver works out a number.
-    const missing = v.value === null && Boolean(incomplete[card]?.some((names) => names.split(" or ").includes(v.name)));
-    const now = missing ? "not set" : show(v.value, v.implied) + (v.value === null && v.implied !== null ? " auto" : "");
-    const same = v.value === v.deck && v.implied === v.deck_implied;
-    const set = (value) => change((all) => {
-      const values = all[card] ??= {};
-      values[v.name] = value;
-      // The first material of a new shell is for all it does; each can be changed after that.
-      if (added && card.startsWith("PSHELL") && /^MID[1-3]$/.test(v.name) && !cards[0].values.some((o) => /^MID/.test(o.name) && o.value !== null)) {
-        for (const name of ["MID1", "MID2", "MID3"]) values[name] = value;
-      }
-    });
-    const command = {
-      title: own ? v.name : `${v.name} (${withHash(card)})`, words: card,
-      changed: () => !same || missing, detail: same ? now : `${now}  (file: ${show(v.deck, v.deck_implied)})`,
-    };
-    if (!["number", "digits"].includes(v.kind)) {
-      const { materials, properties: all } = state.info.model;
-      const targets = [...materials, ...all].filter((t) => v.kind.split(" or ").includes(t.split(" ")[0]));
-      const status = (t, value) => (value === v.value ? "current" : value === v.deck ? "file" : cardCommand(t).detail());
-      return {
-        ...command, prompt: `${v.name === "PID" ? "Property" : "Material"} for ${v.name === "PID" ? withHash(card) : v.name}`,
-        options: [
-          ...targets.map((t) => { const id = Number(t.split(" ")[1]); return { title: withHash(t), words: String(id), back: true, detail: status(t, id), run: () => set(id) }; }),
-          ...(v.can_be_blank ? [{ title: "None (blank)", back: true, detail: v.value === null ? "current" : "", run: () => set(null) }] : []),
-        ],
-      };
-    }
-    const count = (n, one, many) => n && `${n} ${own ? "" : "other "}${n === 1 ? one : many}`;
-    const users = [count(properties, "property", "properties"), count(elements, "CONROD", "CONRODs")].filter(Boolean).join(" and ");
-    const hint = [
-      VALUE_HINTS.find(([cardNames, name]) => cardNames.test(card) && name.test(v.name))?.[2],
-      card.startsWith("MAT1 ") && v.name === "G" ? "Leave it empty to follow E and NU." : v.can_be_blank && "Leave it empty for a blank field.",
-      users && `${withHash(card)} is ${own ? "" : "also "}used by ${users}, which change${properties + elements === 1 ? "s" : ""} too.`,
-    ].filter(Boolean).join(" ");
-    return {
-      ...command,
-      input: {
-        hint, value: () => (v.value === null ? "" : names?.test(v.name) ? v.value.toExponential() : String(v.value)),
-        save: (typed) => set(v.can_be_blank && typed.trim() === "" ? null : parseNumber(typed)),
-      },
-    };
-  };
-  const [{ title: name, added, plies, values }] = cards;
-  const pid = values.find((v) => v.name === "PID");
-  const property = pid && state.info.model.properties.find((t) => { const [card, id] = t.split(" "); return Number(id) === pid.value && pid.kind.split(" or ").includes(card); });
-  const link = property && cardCommand(property);
-  const edited = () => state.info.model.settings.cards ?? {};
-  const fromFile = cards.filter((c) => !c.added);
-  return [
-    { title: "Solve now", words: "run", available: () => canSolve() && Object.keys(incomplete).length === 0, run: () => solve() },
-    ...(added && name.startsWith("PCOMP") ? [{
-      title: "Number of plies", detail: String(plies),
-      input: {
-        hint: "Plies are added or removed at the end, which is the top.", value: () => String(plies),
-        save: async (typed) => {
-          const n = parseNumber(typed);
-          if (!Number.isInteger(n) || n < 1) throw new Error("The number of plies must be a whole number above 0.");
-          const settings = structuredClone(state.info.model.settings);
-          settings.added[name] = n;
-          for (const key of Object.keys(settings.cards?.[name] ?? {})) if (Number(/^Ply (\d+) /.exec(key)?.[1]) > n) delete settings.cards[name][key];
-          await changeSettings(settings);
-          await load();
-        },
-      },
-    }] : []),
-    ...cards.flatMap((card, i) => card.values.map((v) => row(card, i === 0, v))),
-    ...(/^P/.test(name) ? [{ ...assignCommand(name), title: "Assign to elements", words: "apply pid use" }] : []),
-    ...(link ? [{ ...link, words: "property", detail: () => link.detail() || "property" }] : []),
-    {
-      title: "Reset to the file's values", words: "undo", stay: true, available: () => fromFile.some((c) => c.title in edited()),
-      run: () => change((all) => { for (const c of fromFile) delete all[c.title]; }),
-    },
-    {
-      title: `Remove ${withHash(name)}`, words: "delete undo", back: true, available: () => added,
-      run: () => {
-        const settings = structuredClone(state.info.model.settings);
-        delete settings.added[name];
-        delete settings.cards?.[name];
-        return changeSettings(settings).catch((e) => { throw new Error(`${withHash(name)} is still in use. ${e.message}`); });
-      },
-    },
-  ];
-}
-
-/** Whether there is a model that was not solved yet with the current settings. */
-const canSolve = () => state.info !== null && !isSolving() && (!isSolved() || state.info.model.stale);
-
 /** Title of the page, and whether the results are out of date. */
 function showTitle() {
   $("title").textContent = current().title || "NASTRAN viewer";
   $("stale").hidden = !state.info.model.stale;
+  showHistory();
 }
 
 function showSubcases() {
   const { subcases } = state.info;
-  $("subcase").replaceChildren(...subcases.map((s, i) => el("option", { value: i, textContent: s.label ? `${s.id}: ${s.label}` : s.id })));
-  $("subcase-row").hidden = Boolean(sweep) || subcases.length < 2;
+  $("subcase").replaceChildren(...subcases.map((s, i) => el("option", { value: i, textContent: s.name })));
+  $("subcase-row").hidden = Boolean(state.sweep) || subcases.length < 2;
   showModes();
 }
 
@@ -628,368 +333,17 @@ function markMode() {
 
 /** Opens one of the panels beside the view, or none. */
 function openPanel(name) {
-  for (const id of ["overview", "checks"]) $(id).hidden = id !== name;
+  for (const id of PANELS) $(id).hidden = id !== name;
   $("show-checks").setAttribute("aria-expanded", name === "checks");
+  $("modified").setAttribute("aria-expanded", name === "history");
   if (!state.info) return;
+  showHistory();
   showOverview();
   markMode();
   showMarks();
 }
 
 const togglePanel = (name) => openPanel($(name).hidden ? name : null);
-
-// ---- model checks ----------------------------------------------------------------------------
-
-/** In place of directions, for the grids of a model that was not solved. */
-const UNCONNECTED = "unconnected";
-/** AUTOSPC groups in which a translation has no stiffness, or a scalar point. */
-const isLoose = ([directions]) => directions === "" || /[123]/.test(directions);
-const MAX_LINKS = 24;
-
-async function loadChecks() {
-  if (sweep) return; // these need the normal result of the point, which takes long
-  const { subcase } = state;
-  if (!state.checks.has(subcase)) {
-    try {
-      const checks = await getJson(`/api/${subcase}/checks`, state.info.revision);
-      state.checks.set(subcase, checks);
-      // Mark what probably is a mistake. Rotations can be missing at every grid of a solid model.
-      state.marked.set(subcase, new Set([UNCONNECTED, ...checks.autospc.filter(isLoose).map(([directions]) => directions)]));
-    } catch (e) {
-      if (e.outdated) return void catchUp().catch(showError);
-      if (subcase === state.subcase) $("checks-list").replaceChildren(el("p", { textContent: `Not available: ${e.message}` }));
-      return;
-    }
-  }
-  if (subcase === state.subcase) { showChecks(); showMarks(); }
-}
-
-/** Five digits, which fits the panel; the tooltip has more. */
-const inertia = (v) => (v !== 0 && (Math.abs(v) >= 1e5 || Math.abs(v) < 1e-3) ? v.toExponential(3) : String(Number(v.toPrecision(5))));
-
-function showChecks() {
-  const c = state.checks.get(state.subcase);
-  const marked = state.marked.get(state.subcase);
-  const problems = c.warnings.length + (c.autospc.some(isLoose) ? 1 : 0);
-  // Only there when it has something to say; the panel can always be opened from the palette.
-  $("show-checks").hidden = problems === 0;
-  $("show-checks").querySelector("span").textContent = `${problems} problem${problems === 1 ? "" : "s"}`;
-  const heading = (textContent) => el("h2", { textContent });
-  const text = (textContent, className = "") => el("p", { textContent, className });
-
-  const group = ([directions, ids]) => {
-    const input = el("input", { type: "checkbox", checked: marked.has(directions), title: "Mark these grids on the model" });
-    input.onchange = () => { marked[input.checked ? "add" : "delete"](directions); showMarks(); };
-    const name = directions === "" ? "Scalar points" : directions === UNCONNECTED ? "Mark on the model" : [...directions].map((d) => (d < 4 ? `T${d}` : `R${d - 3}`)).join(" ");
-    const count = `${ids.length} ${directions === "" ? "point" : "grid"}${ids.length === 1 ? "" : "s"}`;
-    const row = directions === "" ? el("label", {}, el("span", { textContent: name }), count)
-      : el("label", {}, input, el("span", { textContent: name }), count);
-    const loose = isLoose([directions]) || directions === UNCONNECTED;
-    const links = !loose ? [] : ids.slice(0, MAX_LINKS).map((id) => (directions === "" ? el("span", { textContent: ` ${id} ` })
-      : el("button", { type: "button", textContent: id, title: `Select grid ${id} and zoom in on it`, onclick: () => goTo({ grid: state.mesh.gridIndex.get(id) }) })));
-    if (loose && ids.length > MAX_LINKS) links.push(` and ${ids.length - MAX_LINKS} more`);
-    return el("li", { className: loose ? "" : "usual" }, row, ...links);
-  };
-  const loose = c.autospc.filter(isLoose), usual = c.autospc.filter((g) => !isLoose(g));
-  const what = c.autospc_fixed ? "fixed by AUTOSPC" : "left free (AUTOSPC is off)";
-  const rigid = current().rigid.filter(Boolean).length;
-
-  $("checks-list").replaceChildren(
-    ...(problems ? [] : [text("No problems found.")]),
-    ...(c.warnings.length ? [heading("Warnings"), el("ul", {}, ...c.warnings.map((w) => el("li", { textContent: w })))] : []),
-    ...(loose.length ? [
-      heading("Loose grids"),
-      text(`These have no stiffness in at least one translation, ${what}. Often a connection is missing.`, "note"),
-      el("ul", {}, ...loose.map(group)),
-    ] : []),
-    ...(usual.length ? [
-      heading("Rotations without stiffness"),
-      text(`Usual for grids of solids, rods and flat shells; ${what}.`, "note"),
-      el("ul", {}, ...usual.map(group)),
-    ] : []),
-    ...(c.unconnected?.length ? [
-      heading("Unconnected grids"),
-      text("No element uses these, apart from masses. Usual for orientation points.", "note"),
-      el("ul", {}, group([UNCONNECTED, c.unconnected])),
-    ] : []),
-    ...(c.skipped?.length ? [
-      heading("Cards not shown"),
-      list(c.skipped.map(([name, count]) => [name, String(count)])),
-    ] : []),
-    ...(c.mass === null ? [] : massRows(c)),
-    ...(isSolved() ? [
-      heading("Modes"),
-      list([["Rigid-body modes", String(rigid)], ["All modes found", c.modes_verified ? "yes, verified" : "not verified"]]),
-    ] : []),
-  );
-}
-
-/** Mass, center of gravity and inertia, for the checks panel. */
-function massRows(c) {
-  const heading = (textContent) => el("h2", { textContent });
-  const showCg = el("input", { type: "checkbox", checked: state.showCg });
-  showCg.onchange = () => { state.showCg = showCg.checked; redraw(); };
-  return [
-    heading("Mass"),
-    list([
-      [c.wtmass === 1 ? "Total" : "Total, before WTMASS", c.mass],
-      ...(c.wtmass === 1 ? [] : [["Total × WTMASS", c.mass * c.wtmass]]),
-      ...(c.cg?.map((v, k) => [`Center of gravity ${"XYZ"[k]}`, v]) ?? [["Center of gravity", "none"]]),
-    ]),
-    ...(c.cg ? [el("label", {}, showCg, "Show the center of gravity")] : []),
-    heading("Inertia matrix"),
-    el("table", {},
-      el("thead", {}, el("tr", {}, ...["", "X", "Y", "Z"].map((textContent) => el("th", { textContent })))),
-      el("tbody", {}, ...c.inertia.map((row, k) => el("tr", {}, el("th", { textContent: "XYZ"[k] }),
-        ...row.map((v) => el("td", { textContent: inertia(v), title: num(v) })))))),
-  ];
-}
-
-/** Marks the chosen groups on the model while the panel is open. */
-function showMarks() {
-  redraw();
-  const checks = state.checks.get(state.subcase);
-  if (!state.mesh || !checks) return;
-  const marked = state.marked.get(state.subcase);
-  const all = [...checks.autospc, [UNCONNECTED, checks.unconnected ?? []]];
-  const groups = $("checks").hidden ? [] : all.filter(([directions]) => directions !== "" && marked.has(directions));
-  view.setMarks(groups.flatMap(([, ids]) => ids.map((id) => state.mesh.gridIndex.get(id))));
-}
-
-/** The usual symbol, at the undeformed position, also through the model. */
-function drawCg(ctx) {
-  const checks = state.checks.get(state.subcase);
-  if ($("checks").hidden || !state.showCg || !checks?.cg) return;
-  if (!inWindow(point.fromArray(checks.cg.map((v, k) => v - state.mesh.center[k])))) return;
-  const ratio = window.devicePixelRatio, r = 8 * ratio;
-  const x = ((point.x + 1) / 2) * ctx.canvas.width, y = ((1 - point.y) / 2) * ctx.canvas.height;
-  for (let quarter = 0; quarter < 4; quarter++) {
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.arc(x, y, r, (quarter * Math.PI) / 2, ((quarter + 1) * Math.PI) / 2);
-    ctx.fillStyle = quarter % 2 ? "#ffffff" : "#12161c";
-    ctx.fill();
-  }
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, 2 * Math.PI);
-  ctx.save();
-  ctx.lineWidth = 1.5 * ratio;
-  ctx.strokeStyle = "#ffffff";
-  ctx.stroke();
-  ctx.restore();
-  ctx.strokeText("CG", x, y - r - 4 * ratio);
-  ctx.fillStyle = "#ffffff";
-  ctx.fillText("CG", x, y - r - 4 * ratio);
-}
-
-// ---- groups -------------------------------------------------------------------------------
-
-/** With more properties than this, those on the same type of card share a row that can be opened. */
-const MAX_PROPERTY_ROWS = 20;
-
-/**
- * Elements without a property are grouped by type in both groupings. `rows` has what the list shows:
- * one row per group or, for many properties, per card. Groups that are also in `before` look the same.
- */
-function makeGroups(kind, before) {
-  const m = state.mesh;
-  const { regrouped, settings } = state.info.model;
-  // Changes since the solve count too.
-  const now = new Map(regrouped);
-  const property = (e) => (m.elem_prop[e] === NONE ? null : now.get(m.elem_ids[e]) ?? m.properties[m.elem_prop[e]].join(" "));
-  const byKey = new Map();
-  const of = new Uint32Array(m.nElems);
-  const groups = [];
-  const add = (key, group) => {
-    byKey.set(key, groups.length);
-    groups.push({ index: groups.length, count: 0, opacity: 1, visible: true, ...group });
-  };
-  const addProperty = (title) => {
-    const [card, pid] = title.split(" ");
-    add(title, { card, name: withHash(title), order: Number(pid) });
-  };
-  for (let e = 0; e < m.nElems; e++) {
-    const title = kind === "property" ? property(e) : null;
-    const key = title ?? m.elem_type[e];
-    if (!byKey.has(key)) {
-      if (title) addProperty(title);
-      else add(key, { name: m.types[key] + (kind === "property" ? " (no property)" : ""), order: 1e9 + key });
-    }
-    of[e] = byKey.get(key);
-    groups[of[e]].count++;
-  }
-  // New properties are listed before they have elements.
-  if (kind === "property") for (const title of Object.keys(settings.added ?? {})) if (title.startsWith("P") && !byKey.has(title)) addProperty(title);
-  const sorted = [...groups].sort((a, b) => a.order - b.order || (a.name < b.name ? -1 : 1));
-  const old = new Map(before?.groups.map((g) => [g.name, g]));
-  sorted.forEach((g, i) => {
-    const { color = before ? null : PALETTE[i % PALETTE.length], opacity = 1, visible = true } = old.get(g.name) ?? {};
-    Object.assign(g, { color, opacity, visible });
-  });
-  // Groups that join the others take the color that is used least.
-  const uses = (color) => groups.filter((g) => g.color === color).length;
-  for (const g of sorted) g.color ??= PALETTE.reduce((a, b) => (uses(b) < uses(a) ? b : a));
-  const nested = groups.filter((g) => g.card).length > MAX_PROPERTY_ROWS;
-  const rows = [], byCard = new Map();
-  for (const g of sorted) {
-    const row = nested && byCard.get(g.card);
-    if (row) {
-      row.members.push(g);
-      row.name = g.card;
-    } else {
-      rows.push({ name: g.name, members: [g], open: false });
-      if (g.card) byCard.set(g.card, rows.at(-1));
-    }
-  }
-  const open = new Set(before?.rows.filter((r) => r.open).map((r) => r.name));
-  for (const r of rows) r.open = open.has(r.name);
-  return { groups, rows, of };
-}
-
-/** Brings the groups by property in line with new properties and changed PIDs. */
-function regroup() {
-  if (!state.groups) return;
-  state.groups.property = makeGroups("property", state.groups.property);
-  if (checked("grouping") === "property") showGroups();
-}
-
-function applyGroups() {
-  const { groups, of } = state.groups[checked("grouping")];
-  const looks = groups.map((g) => [
-    ...[1, 3, 5].map((i) => parseInt(g.color.slice(i, i + 2), 16)), g.visible ? Math.round(255 * g.opacity) : 0,
-  ]);
-  view.setLook((e) => looks[of[e]]);
-  $("toggle-all").textContent = groups.some((g) => g.visible) ? "Hide all" : "Show all";
-  relabel();
-}
-
-const OPACITY_STEP = 0.05;
-
-/** The rows in the list, including those of the groups below an open row. */
-let shownRows = [];
-
-/** Click a row to hide or show its groups, drag across it to set their opacity. */
-function groupRow(r) {
-  const { members } = r, many = members.length > 1;
-  const same = (key) => members.every((g) => g[key] === members[0][key]);
-  const fill = el("div", { className: "fill" });
-  const slider = el("div", { className: "slider", tabIndex: 0, role: "slider", title: many ? `${r.name}: ${members.length} properties` : r.name, ariaLabel: `Opacity of ${r.name}`, ariaValueMin: 0, ariaValueMax: 100 }, fill);
-  const color = el("input", { type: "color", title: many ? "Change color of all" : "Change color", ariaLabel: `Color of ${r.name}` });
-  const value = el("span", { className: "value" });
-  r.middle = el("span");
-  const row = el("li", {}, slider, color, el("span", { className: "name", textContent: many ? `${r.name} (${members.length})` : r.name }), r.middle, value);
-  if (many) {
-    r.arrow = el("button", { type: "button", className: "arrow", ariaLabel: `Properties of ${r.name}`, ariaExpanded: r.open });
-    r.arrow.onclick = () => {
-      r.open = !r.open;
-      showGroups();
-      r.arrow.focus({ preventScroll: true });
-    };
-    color.before(r.arrow);
-  }
-  /** Average opacity, with 0 for hidden groups. */
-  const average = () => members.reduce((sum, g) => sum + (g.visible ? g.opacity : 0), 0) / members.length;
-  r.show = () => {
-    const percent = Math.round(100 * average()), visible = members.filter((g) => g.visible).length;
-    row.className = [visible ? "" : "off", r.child ? "child" : "", same("color") ? "" : "mixed"].join(" ");
-    fill.style.width = `${percent}%`;
-    color.value = members[0].color;
-    fill.style.background = color.style.borderColor = same("color") ? members[0].color : "";
-    color.style.setProperty("--colors", members.slice(0, 4).map((g, i, a) => `${g.color} 0 ${(100 * (i + 1)) / a.length}%`).join(", "));
-    value.textContent = !visible ? "Hidden" : visible < members.length ? `${visible} of ${members.length}` : same("opacity") ? `${percent} %` : "Mixed";
-    slider.ariaValueNow = percent;
-    slider.ariaValueText = value.textContent;
-  };
-  const changed = () => {
-    for (const other of shownRows) other.show(); // the row this one belongs to, or those below it
-    applyGroups();
-  };
-  const toggle = () => {
-    const visible = !members.some((g) => g.visible);
-    for (const g of members) g.visible = visible;
-    changed();
-  };
-  const opacities = () => members.map((g) => g.opacity);
-  /** Zero hides the groups, which keep their opacity in `before` for when they are shown again. */
-  const set = (opacity, before) => {
-    const steps = Math.round(20 * Math.min(1, opacity)), visible = steps > 0;
-    const next = (i) => (visible ? steps / 20 : before[i]);
-    if (members.every((g, i) => g.visible === visible && g.opacity === next(i))) return;
-    members.forEach((g, i) => Object.assign(g, { visible, opacity: next(i) }));
-    changed();
-  };
-
-  let drag = null;
-  slider.onpointerdown = (e) => {
-    if (e.button !== 0) return;
-    drag = { x: e.clientX, before: opacities(), moved: false };
-    slider.setPointerCapture(e.pointerId);
-  };
-  slider.onpointermove = (e) => {
-    if (!drag || (!drag.moved && Math.abs(e.clientX - drag.x) < 4)) return;
-    drag.moved = true;
-    const box = slider.getBoundingClientRect();
-    set((e.clientX - box.left) / box.width, drag.before);
-  };
-  slider.onpointerup = () => { if (drag && !drag.moved) toggle(); drag = null; };
-  slider.onpointercancel = () => { drag = null; };
-  slider.onkeydown = (e) => {
-    const step = { ArrowRight: OPACITY_STEP, ArrowUp: OPACITY_STEP, ArrowLeft: -OPACITY_STEP, ArrowDown: -OPACITY_STEP }[e.key];
-    if (step) set(average() + step, opacities());
-    else if (e.key === " " || e.key === "Enter") toggle();
-    else return;
-    e.preventDefault();
-  };
-  color.oninput = () => {
-    const picked = color.value;
-    for (const g of members) g.color = picked;
-    changed();
-  };
-  r.show();
-  return row;
-}
-
-/** Whether the current mode has strain energies to show. */
-const energyUsable = () => Boolean(state.energy) && !isRigid() && !isUnstable() && state.energy.total > 0;
-
-/** The middle column: each row's share of the mode's strain energy while coloring by it, else its element count. */
-function showShares() {
-  if (!state.groups) return;
-  const { groups, rows, of } = state.groups[checked("grouping")];
-  const byEnergy = $("color").value === "energy" && Boolean(state.shape);
-  $("group-columns").hidden = !byEnergy;
-  // Stays null for groups whose elements have no strain energy, such as rigid ones.
-  const shares = groups.map(() => null);
-  if (byEnergy && energyUsable()) {
-    state.energy.percent.forEach((p, e) => { if (!Number.isNaN(p)) shares[of[e]] += p; });
-  }
-  const shareOf = (r) => r.members.reduce((sum, g) => (shares[g.index] === null ? sum : sum + shares[g.index]), null);
-  // The highest property is marked, and also the highest row, which can be of another card.
-  const top = shares.reduce((a, b) => Math.max(a, b), 0), topRow = rows.reduce((a, r) => Math.max(a, shareOf(r)), 0);
-  shownRows.forEach((r) => {
-    const share = shareOf(r);
-    r.middle.textContent = !byEnergy ? r.members.reduce((sum, g) => sum + g.count, 0)
-      : share !== null ? `${share < 0.05 ? "0" : share.toFixed(1)} %`
-      : state.energy ? "–" : "…";
-    r.middle.className = share !== null && share === (r.child ? top : topRow) ? "count top" : "count";
-  });
-}
-
-function showGroups() {
-  shownRows = state.groups[checked("grouping")].rows.flatMap((r) => [
-    r, ...(r.open ? r.members.map((g) => ({ name: g.name, members: [g], child: true })) : []),
-  ]);
-  $("groups").replaceChildren(...shownRows.map(groupRow));
-  showShares();
-  applyGroups();
-}
-
-function toggleAll() {
-  const { groups } = state.groups[checked("grouping")];
-  const visible = !groups.some((g) => g.visible);
-  for (const g of groups) g.visible = visible;
-  showGroups();
-}
 
 // ---- color and legend -----------------------------------------------------------------------
 
@@ -1060,71 +414,6 @@ function swatch(color, text) {
 }
 
 // ---- selection -----------------------------------------------------------------------------
-
-const list = (rows) => el("dl", {}, ...rows.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", {}, typeof v === "number" ? num(v) : v)]));
-
-/** An ID in the panel that opens the palette with `command` to choose another. */
-const idButton = (textContent, command) => el("button", { type: "button", className: "id", title: `Change ${command.prompt}`, textContent, onclick: () => palette.show([command]) });
-
-/** Lets the user choose another property for the element `title`, which has the property `current`. */
-function choosePid(title, current) {
-  const { properties, incomplete } = state.info.model, type = title.split(" ")[0];
-  const run = (p) => {
-    const settings = structuredClone(state.info.model.settings);
-    ((settings.cards ??= {})[title] ??= {}).PID = Number(p.split(" ")[1]);
-    changeSettings(settings).catch(showError);
-  };
-  return {
-    title: "Property", prompt: `the property of ${withHash(title)}`,
-    options: properties.filter((p) => ELEMENTS_OF[p.split(" ")[0]].includes(type) && !(p in incomplete))
-      .map((p) => ({ title: withHash(p), words: p.split(" ")[1], detail: p === current ? "current" : "", run: () => run(p) })),
-  };
-}
-
-/**
- * Lets the user choose another material for `field` of the card `owner`: a CONROD, or the property of
- * the element `title`. If more elements have that property, the change can be for this one only.
- */
-function chooseMid(owner, field, title, current) {
-  const { materials, incomplete } = state.info.model;
-  const kinds = /^(PSHELL|PCOMP) /.test(owner) ? ["MAT1", "MAT8"] : ["MAT1"];
-  const count = owner === title ? 1 : state.groups.property.groups.find((g) => g.name === withHash(owner))?.count ?? 1;
-  const run = async (mid, alone) => {
-    try {
-      const settings = structuredClone(state.info.model.settings);
-      let target = owner;
-      if (alone) {
-        target = `${owner.split(" ")[0]} ${nextId(state.info.model.properties)}`;
-        await addCard(settings, target, owner);
-        (settings.cards[title] ??= {}).PID = Number(target.split(" ")[1]);
-      }
-      ((settings.cards ??= {})[target] ??= {})[field] = mid;
-      await changeSettings(settings);
-    } catch (e) {
-      showError(e);
-    }
-  };
-  const option = (m) => {
-    const mid = Number(m.split(" ")[1]), row = { title: withHash(m), words: String(mid), detail: mid === current ? "current" : "" };
-    if (count === 1) return { ...row, run: () => run(mid, false) };
-    return {
-      ...row, prompt: `Use ${withHash(m)} for`,
-      options: [
-        { title: `Only ${withHash(title)}`, detail: `gets a copy of ${withHash(owner)}`, run: () => run(mid, true) },
-        { title: `All ${count.toLocaleString("en-US")} elements of ${withHash(owner)}`, run: () => run(mid, false) },
-      ],
-    };
-  };
-  return {
-    title: "Material", prompt: `the material for ${field} of ${withHash(owner)}`,
-    options: materials.filter((m) => kinds.includes(m.split(" ")[0]) && !(m in incomplete)).map(option),
-  };
-}
-
-const CP_NAMES = [
-  ["rectangular", "X", "Y", "Z"], ["cylindrical", "R", "θ (deg)", "Z"], ["spherical", "R", "θ (deg)", "φ (deg)"],
-];
-
 async function select(given) {
   const hit = given && { ...given }; // another object, to tell answers to an earlier request apart
   const { subcase } = state;
@@ -1154,110 +443,6 @@ async function select(given) {
     if (e.outdated) catchUp().catch(showError);
     else showError(e);
   }
-}
-
-function energyRow(e) {
-  if (!["CONM2", "RBE2", "RBE3"].includes(state.mesh.types[state.mesh.elem_type[e]])) {
-    if (isRigid()) return "not meaningful (rigid-body mode)";
-    if (isUnstable()) return "not defined (unstable mode)";
-    if (!isDrawnMode()) return "…"; // `energy` is that of another mode
-    if (!state.energy) return "not computed yet (color by strain energy)";
-    const p = state.energy.percent[e];
-    return `${short(p)} % (${short((p / 100) * state.energy.total)})`;
-  }
-  return "none (no stiffness)";
-}
-
-/** Which rows of a card are moduli or stiffnesses. K1 and K2 of beams are shear factors, not these. */
-const SCIENTIFIC = [[/^MAT/, /^[EG]/], [/^(CELAS|PELAS|PBUSH)/, /^K/]];
-
-/** "MAT8 3" as "MAT8 #3": many card names end in a digit, so this sets the ID apart. */
-const withHash = (title) => title.replace(/ (\d+)$/, " #$1");
-
-/**
- * Heading and rows of an element, property or material card named `title`. `solved` has the rows that
- * the results were solved with, if they may differ, and `choose(field, id)` the command to change a material.
- */
-function card(title, rows, solved, choose, heading = withHash(title)) {
-  const names = SCIENTIFIC.find(([cards]) => cards.test(title))?.[1];
-  const format = (name, v) => (typeof v !== "number" ? v : names?.test(name) ? scientific(v) : num(v));
-  const before = new Map(solved);
-  return [el("h2", { textContent: heading }), list(rows.map(([name, v]) => {
-    const text = format(name, v);
-    const shown = choose && /^MID[1-4]?$/.test(name) ? idButton(text, choose(name, v)) : text;
-    return [name, before.has(name) && before.get(name) !== v ? changedValue(shown, format(name, before.get(name))) : shown];
-  }))];
-}
-
-/** A value that is not the one the results were solved with. */
-const changedValue = (now, before) => el("span", { className: "changed" }, now, ` (solved: ${before})`);
-
-/** The rows of a property card, with the plies of a laminate as a table so that they line up. */
-function propertyCard({ title, values }, materials, solved, choose) {
-  const names = new Map(materials.map((m) => [m.title.split(" ")[1], withHash(m.title)]));
-  const rows = [], plies = [];
-  for (const [name, v] of values) {
-    const ply = name.startsWith("Ply ") && /^MID (\d+), T (.+), (.+°)$/.exec(v);
-    if (ply) {
-      const material = names.get(ply[1]) ?? `MID ${ply[1]}`;
-      const before = new Map(solved).get(name);
-      const cells = [name.slice(4), choose ? idButton(material, choose(`${name} MID`, Number(ply[1]))) : material, num(Number(ply[2])), ply[3]];
-      plies.push(el("tr", before !== undefined && before !== v ? { className: "changed", title: `Solved with ${before}` } : {}, ...cells.map((c) => el("td", {}, c))));
-    }
-    else rows.push([name, v]);
-  }
-  if (!plies.length) return card(title, rows, solved, choose);
-  return [...card(title, rows, solved), el("table", {},
-    el("thead", {}, el("tr", {}, ...["Ply", "Material", "T", "Angle"].map((textContent) => el("th", { textContent })))),
-    el("tbody", {}, ...plies))];
-}
-
-function showInfo() {
-  const box = $("info");
-  const s = state.selection;
-  box.hidden = !s;
-  if (!s) return;
-  const m = state.mesh;
-  const close = el("button", { type: "button", textContent: "×", ariaLabel: "Clear selection", onclick: () => select(null) });
-  const head = (text) => el("header", {}, el("strong", { textContent: text }), close);
-  if (s.grid !== undefined) {
-    const g = s.grid;
-    const [kind, ...names] = CP_NAMES[m.grid_cp_kind[g]];
-    const cp = m.grid_cp[g];
-    const at = (a) => [0, 1, 2].map((k) => a[3 * g + k]);
-    box.replaceChildren(
-      head(`Grid #${m.grid_ids[g]}`),
-      el("h2", { textContent: cp === 0 ? "CP 0 (basic)" : `CP ${cp} (${kind})` }),
-      list(at(m.grid_xyz_cp).map((v, k) => [names[k], v])),
-      el("h2", { textContent: "Basic" }), list(at(m.grid_xyz_basic).map((v, k) => ["XYZ"[k], v])),
-    );
-    return;
-  }
-  const e = s.element;
-  const d = s.subcase === state.subcase ? s.details : null; // those of another subcase or point can differ
-  const prop = m.elem_prop[e];
-  const grids = Array.from(m.conn_ids.subarray(m.conn_offset[e], m.conn_offset[e + 1])).join(", ");
-  const title = `${m.types[m.elem_type[e]]} ${m.elem_ids[e]}`, owner = d?.property?.title;
-  /** The rows of the same card when the results were solved. */
-  const solved = (name) => [d.solved?.property, ...(d.solved?.materials ?? [])].find((c) => c?.title === name)?.values;
-  const choose = (of) => (canEdit() ? (field, id) => chooseMid(of, field, title, id) : null);
-  const cards = d ? [
-    ...(d.values.length ? card(d.type, d.values, d.solved?.values, choose(title), "Element") : []),
-    ...(d.property ? propertyCard(d.property, d.materials, solved(owner), choose(owner)) : []),
-    ...d.materials.flatMap((c) => card(c.title, c.values, solved(c.title))),
-  ] : [];
-  let pid = prop === NONE ? "none" : String(d?.pid ?? m.properties[prop][1]);
-  if (owner && canEdit()) pid = idButton(pid, choosePid(title, owner));
-  if (d?.solved && d.solved.pid !== d.pid) pid = changedValue(pid, d.solved.pid);
-  box.replaceChildren(
-    head(withHash(title)),
-    list([
-      ["Grids", grids], ["Property ID", pid],
-      ...(hasEnergies() && current().frequencies.length ? [[`Strain energy, mode ${state.mode + 1}`, energyRow(e)]] : []),
-      ...(isDrawn(e) ? [] : [["Not drawn", "inside the model"]]),
-    ]),
-    ...cards,
-  );
 }
 
 // ---- section cut -----------------------------------------------------------------------------
@@ -1406,122 +591,6 @@ function flyTo({ element: e, grid }) {
   };
   redraw();
 }
-
-// ---- labels --------------------------------------------------------------------------------
-
-const labels = { ctx: $("labels").getContext("2d"), grids: [], elements: [], face: null, time: 0 };
-const point = new THREE.Vector3();
-const part = new THREE.Vector3();
-
-/** In place of the number of a face: the one where the section plane cuts a solid. */
-const CAP_FACE = 255;
-
-/**
- * Label position of element `e`: the center of its drawn face `face`, or, if it has no faces, the
- * mean of its grid positions. False if it has neither.
- */
-function elementPosition(e, out, face = labels.face[e]) {
-  if (face === CAP_FACE) {
-    if (view.capCenter(e, out)) return true;
-    face = 0; // the plane has moved since
-  }
-  const { conn, conn_offset: offset, faces, faceOffset } = state.mesh;
-  const [ids, from, to] = faceOffset[e + 1] > faceOffset[e]
-    ? [faces, 3 * (faceOffset[e] + face), 3 * (faceOffset[e] + face + 1)] : [conn, offset[e], offset[e + 1]];
-  let n = 0;
-  out.set(0, 0, 0);
-  for (let i = from; i < to; i++) {
-    if (ids[i] !== NONE) { out.add(view.gridPosition(ids[i], part)); n++; }
-  }
-  if (n) out.divideScalar(n);
-  return n > 0;
-}
-
-/** Projects `p` to the window; false if it is outside. */
-function inWindow(p) {
-  p.project(view.camera);
-  return Math.abs(p.x) <= 1 && Math.abs(p.y) <= 1 && Math.abs(p.z) <= 1;
-}
-
-/** Finds a visible point of element `e`, trying the face labeled before first. */
-function locateElement(e, visible) {
-  const { faceOffset } = state.mesh;
-  const n = Math.max(1, faceOffset[e + 1] - faceOffset[e]);
-  if (view.cut?.range.has(e) && elementPosition(e, point, CAP_FACE) && inWindow(point) && visible(e, point)) {
-    labels.face[e] = CAP_FACE;
-    return true;
-  }
-  const first = labels.face[e] === CAP_FACE ? 0 : labels.face[e];
-  for (let k = 0; k < n; k++) {
-    const face = (first + k) % n;
-    if (elementPosition(e, point, face) && inWindow(point) && visible(e, point)) {
-      labels.face[e] = face;
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * Choose what to label: nearest to the viewer first, at most one per cell. `locate(i)` sets
- * `point` to the window position of item `i`, or returns false if it is not visible.
- */
-function chooseLabels(count, locate, keep) {
-  const { clientWidth: w, clientHeight: h } = $("view");
-  const cells = new Map();
-  for (let i = 0; i < count; i++) {
-    if (!locate(i)) continue;
-    if (keep.has(i)) point.z -= 2;
-    const cell = Math.floor(((point.x + 1) / 2) * w / LABEL_CELL[0]) + 1000 * Math.floor(((1 - point.y) / 2) * h / LABEL_CELL[1]);
-    const old = cells.get(cell);
-    if (!old || point.z < old.z) cells.set(cell, { i, z: point.z });
-  }
-  return [...cells.values()].sort((a, b) => a.z - b.z).slice(0, MAX_LABELS).map((c) => c.i);
-}
-
-function drawLabels(now, animated) {
-  const { ctx } = labels;
-  const m = state.mesh;
-  const show = { grids: $("grid-labels").checked, elements: $("element-labels").checked };
-  // Going through all grids is too slow for every frame of a large model. The motion can hide or
-  // uncover some; labels that stay visible are kept then, so that they do not keep changing.
-  const moving = animated && !labelsStale && (show.grids || show.elements);
-  if ((labelsStale && now - labels.time > 150) || (moving && now - labels.time > 250)) {
-    const keep = (items) => new Set(moving ? items : []);
-    labelsStale = false;
-    labels.time = now;
-    const visible = show.grids || show.elements ? view.visibility({ grid: show.grids, element: show.elements }) : null;
-    labels.grids = show.grids ? chooseLabels(m.nGrids, (i) => view.gridShown(i) && inWindow(view.gridPosition(i, point)) && visible.grid(i, point), keep(labels.grids)) : [];
-    labels.elements = show.elements ? chooseLabels(m.nElems, (i) => view.elementShown(i) && locateElement(i, visible.element), keep(labels.elements)) : [];
-  }
-  const { width, height } = ctx.canvas;
-  const ratio = window.devicePixelRatio;
-  ctx.clearRect(0, 0, width, height);
-  ctx.font = `${11 * ratio}px system-ui, sans-serif`;
-  ctx.textAlign = "center";
-  ctx.lineJoin = "round";
-  ctx.lineWidth = 3 * ratio;
-  ctx.strokeStyle = "#12161ccc";
-  // Grid IDs are plain text above the grid, element IDs are on a tag at the element's center.
-  const draw = (items, ids, position, tag) => {
-    for (const i of items) {
-      position(i, point);
-      point.project(view.camera);
-      const x = ((point.x + 1) / 2) * width, y = ((1 - point.y) / 2) * height + (tag ? 4 : -6) * ratio;
-      if (tag) {
-        const w = ctx.measureText(ids[i]).width + 6 * ratio;
-        ctx.fillStyle = "#ffd479";
-        ctx.fillRect(x - w / 2, y - 10.5 * ratio, w, 13.5 * ratio);
-      } else ctx.strokeText(ids[i], x, y);
-      ctx.fillStyle = tag ? "#12161c" : "#ffffff";
-      ctx.fillText(ids[i], x, y);
-    }
-  };
-  if (show.elements) draw(labels.elements, m.elem_ids, elementPosition, true);
-  if (show.grids) draw(labels.grids, m.grid_ids, (i, out) => view.gridPosition(i, out), false);
-  drawCg(ctx);
-}
-
 // ---- axis gizmo ----------------------------------------------------------------------------
 
 const AXES = [
@@ -1576,7 +645,7 @@ function frame(now) {
   if (flight?.(now)) flight = null;
   const shape = checked("shape");
   const animated = shape === "animated" && state.shape;
-  if (!dirty && !animated && !labelsStale) return;
+  if (!dirty && !animated && !labels.stale) return;
   dirty = false;
   // Colors follow the motion; a still shape has the colors of the peak.
   const phase = animated ? Math.sin((2 * Math.PI * now) / PERIOD) : 1;
@@ -1601,110 +670,6 @@ function resize() {
   c.style.height = `${$("view").clientHeight}px`;
   relabel();
 }
-
-// ---- pictures ------------------------------------------------------------------------------
-
-const GIF_FRAMES = 40; // per cycle; a multiple of 4
-const GIF_SIZE = 1200; // pixels, of the longer side at most
-
-const fileName = (extension) => !isSolved() ? `model.${extension}` : `subcase-${current().id}-mode-${state.mode + 1}.${extension}`;
-
-/** Shows `text` on a button, and its own text again after a while if `done`. */
-function tell(button, text, done = false) {
-  const label = button.querySelector("span");
-  label.dataset.text ??= label.textContent;
-  clearTimeout(Number(label.dataset.timer));
-  label.textContent = text;
-  if (done) label.dataset.timer = setTimeout(() => { label.textContent = label.dataset.text; }, 2000);
-}
-
-/** Runs `draw`. Among the colors of a result the selected element would look like a high value, so it is not marked. */
-function forPicture(draw) {
-  const { uSelected, uColorMode } = view.uniforms, selected = uSelected.value;
-  if (uColorMode.value !== COLOR.GROUP) uSelected.value = NONE;
-  try {
-    return draw();
-  } finally {
-    uSelected.value = selected;
-    redraw();
-  }
-}
-
-/** Copies the view as it is now. Saves it instead if the browser does not let the page copy. */
-async function copyImage() {
-  const button = $("copy-image");
-  const canvas = el("canvas", { width: view.canvas.width, height: view.canvas.height });
-  const scale = canvas.width / $("view").clientWidth;
-  forPicture(() => {
-    view.render(); // the drawing buffer is empty once the browser has shown it
-    compose(canvas.getContext("2d"), [view.canvas, $("labels")], drawLegend($("legend"), $("view"), scale), scale);
-  });
-  const png = new Promise((resolve, reject) => {
-    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("The image is too large."))), "image/png");
-  });
-  try {
-    // Safari only allows this right in the click, so the image is handed over as a promise.
-    await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
-    tell(button, "Copied", true);
-  } catch {
-    download(await png, fileName("png"));
-    tell(button, "Saved", true);
-  }
-}
-
-/** Saves one cycle of the motion, whatever shape is shown. Browsers cannot copy a GIF. */
-async function saveGif() {
-  const button = $("save-gif");
-  button.disabled = true;
-  tell(button, "0 %");
-  try {
-    await new Promise((resolve) => { setTimeout(resolve, 30); }); // show that before the page is busy
-    const name = fileName("gif");
-    const gif = forPicture(captureCycle);
-    // The way back shows the same frames. Start at the peak, which is what a still preview shows.
-    const last = GIF_FRAMES / 2;
-    const order = Array.from({ length: GIF_FRAMES }, (_, i) => Math.abs(last - i));
-    download(await gif.encode(order, PERIOD / GIF_FRAMES / 10, (p) => tell(button, `${Math.round(100 * p)} %`)), name);
-    tell(button, "Saved", true);
-  } catch (e) {
-    tell(button, "Failed", true);
-    throw e;
-  } finally {
-    button.disabled = false;
-  }
-}
-
-/** Frames from the lowest to the highest point of the motion. Runs in one go, so nothing can change meanwhile. */
-function captureCycle() {
-  const { clientWidth, clientHeight } = $("view");
-  const scale = Math.min(1, GIF_SIZE / Math.max(clientWidth, clientHeight));
-  const gif = new Gif(Math.round(clientWidth * scale), Math.round(clientHeight * scale));
-  const ctx = el("canvas", { width: gif.width, height: gif.height }).getContext("2d", { willReadFrequently: true });
-  const shape = document.querySelector('input[name="shape"]:checked');
-  document.querySelector('input[name="shape"][value="animated"]').checked = true;
-  try {
-    applyColor(); // the legend differs for a moving shape
-    const legend = drawLegend($("legend"), $("view"), scale);
-    // See-through elements must not vanish: keep even the faintest, on white.
-    const threshold = view.hasTransparent ? Math.min(128, view.lowestAlpha / 2) : 128;
-    labelsStale = false;
-    for (let i = 0; i <= GIF_FRAMES / 2; i++) {
-      const phase = Math.sin(Math.PI * (2 * i / GIF_FRAMES - 0.5));
-      drawModel(phase, phase);
-      labels.time = -Infinity; // choose labels anew in every frame
-      drawLabels(0, true);
-      compose(ctx, [view.canvas, $("labels")], legend, scale);
-      gif.add(ctx.getImageData(0, 0, gif.width, gif.height).data, threshold, view.hasTransparent);
-    }
-  } finally {
-    shape.checked = true;
-    labels.time = 0;
-    applyColor();
-    relabel();
-  }
-  return gif;
-}
-
 // ---- events --------------------------------------------------------------------------------
 
 $("subcase").onchange = (e) => { state.subcase = Number(e.target.value); showModes(); showInfo(); refresh(); };
@@ -1716,9 +681,12 @@ $("close-cut").onclick = () => { toggleCut(false); $("open-palette").focus(); };
 $("flip-cut").onclick = () => { state.cut.sign *= -1; applyCut(); };
 for (const input of document.querySelectorAll('input[name="cut-axis"]')) input.onchange = () => { faceCut(); applyCut(); };
 $("cancel-solve").onclick = cancelSolve;
-$("solve-again").onclick = () => solve();
+$("solve-again").onclick = $("solve").onclick = () => solve();
+$("solve-settings").onclick = () => palette.open([findCommand("Solve settings")]);
+$("modified").onclick = $("run-shown").onclick = () => togglePanel("history");
+for (const id of ["hide-controls", "show-controls"]) $(id).onclick = () => toggleControls();
 $("show-checks").onclick = () => togglePanel("checks");
-for (const id of ["overview", "checks"]) $(`close-${id}`).onclick = () => { openPanel(null); $("open-palette").focus(); };
+for (const id of PANELS) $(`close-${id}`).onclick = () => { openPanel(null); $("open-palette").focus(); };
 $("color").onchange = () => {
   if ($("color").value === "energy" && !state.energy && state.shape) refresh();
   else applyColor();
@@ -1751,23 +719,28 @@ view.canvas.addEventListener("pointerup", (e) => {
 
 // ---- commands ------------------------------------------------------------------------------
 
+/** Hides the sidebar, to leave more room for the model, or shows it again. */
+function toggleControls(hide = !$("controls").hidden) {
+  const inside = [$("controls"), $("show-controls")].some((e) => e.contains(document.activeElement));
+  $("controls").hidden = hide;
+  $("show-controls").hidden = !hide;
+  if (inside) $(hide ? "show-controls" : "hide-controls").focus();
+}
+
 const hasMesh = () => state.mesh !== null, hasShape = () => state.shape !== null;
 const lookFrom = (direction) => { flight = null; view.view(direction); relabel(); };
 
-/** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
 /** The command palette, once it is made from the commands below. */
 let palette = null;
 
-/** Whether the model can be solved again with other values. */
-const canEdit = () => hasMesh() && Boolean(state.info?.model.deck);
-
+/** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
 const COMMANDS = [
   {
     title: () => (isSolving() ? "Cancel solving" : "Solve for modes (SOL 103)"), words: "run analysis sol 103 normal modes eigenvalues frequencies solver",
     available: () => hasMesh() && (isSolving() || canSolve()), run: () => (isSolving() ? cancelSolve() : solve()),
   },
   {
-    title: "Solution settings", words: "parameters param eigrl modes frequency wtmass coupmass autospc k6rot grdpnt title",
+    title: "Solve settings", words: "solution parameters param eigrl modes frequency wtmass coupmass autospc k6rot grdpnt title",
     available: () => hasMesh() && Boolean(state.info?.model.deck), options: settingOptions,
   },
   {
@@ -1788,25 +761,31 @@ const COMMANDS = [
   },
   {
     title: "Add property", words: "new create copy pshell pcomp psolid pbar pbeam prod pelas pbush pid", prompt: "Kind of property, or one to copy",
-    available: () => canEdit(), options: () => addOptions(NEW_PROPERTIES, state.info.model.properties, "Edit property"),
+    available: () => canEdit(), options: () => addOptions(NEW_PROPERTIES, state.info.model.properties, () => findCommand("Edit property")),
   },
   {
     title: "Add material", words: "new create copy mat1 mat8 mid", prompt: "Kind of material, or one to copy",
-    available: () => canEdit(), options: () => addOptions(NEW_MATERIALS, state.info.model.materials, "Edit material"),
+    available: () => canEdit(), options: () => addOptions(NEW_MATERIALS, state.info.model.materials, () => findCommand("Edit material")),
   },
-  ...["Solution settings", "Edit property", "Edit material", "Edit element", "Assign property", "Add property", "Add material"].map((title) => ({
+  ...["Solve settings", "Edit property", "Edit material", "Edit element", "Assign property", "Add property", "Add material"].map((title) => ({
     title, words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info?.model.error),
     run: () => showError(new Error(`This cannot be solved: ${state.info.model.error}`)),
   })),
+  { title: "Undo last change", words: "revert back", keys: "Mod+Z", detail: () => state.info.model.undo ?? "", available: () => canEdit() && state.info.model.undo !== null, run: () => step(true) },
+  { title: "Redo", words: "again", keys: "Mod+Shift+Z", detail: () => state.info.model.redo ?? "", available: () => canEdit() && state.info.model.redo !== null, run: () => step(false) },
+  { title: () => ($("history").hidden ? "Changes and solves" : "Close changes and solves"), words: "history list compare mac frequencies nominal modified revert", available: () => canEdit(), run: () => togglePanel("history") },
+  { title: "Copy changes", words: "export python settings edits", available: () => canEdit() && state.info.model.changes.length > 0, run: copyChanges },
   { title: "Reload file", words: "read again open bdf refresh", available: () => hasMesh() && !isSolving() && Boolean(state.info?.model.can_reload), run: reloadFile },
-  { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved() && !sweep, run: () => togglePanel("overview") },
-  { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: () => hasMesh() && !sweep, run: () => togglePanel("checks") },
+  { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved() && !state.sweep, run: () => togglePanel("overview") },
+  { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: () => hasMesh() && !state.sweep, run: () => togglePanel("checks") },
   { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && hasEnergies() && !isRigid() && !isUnstable(), run: findHighestEnergy },
   { title: "Next mode", keys: "Mod+ArrowRight", available: () => state.info !== null && state.mode < current().frequencies.length - 1, run: () => setMode(state.mode + 1) },
   { title: "Previous mode", keys: "Mod+ArrowLeft", available: () => state.info !== null && state.mode > 0, run: () => setMode(state.mode - 1) },
   { title: () => (state.cut.on ? "Turn off section cut" : "Section cut"), words: "plane slice clip inside", available: hasMesh, run: () => toggleCut() },
   { title: "Copy image", words: "screenshot picture clipboard png", available: hasMesh, run: copyImage },
   { title: "Save GIF", words: "animation export download", available: () => hasShape() && !$("save-gif").disabled, run: saveGif },
+  { title: "Picture options", words: "caption background image gif", available: hasMesh, options: PICTURE_OPTIONS },
+  { title: () => ($("controls").hidden ? "Show the sidebar" : "Hide the sidebar"), words: "controls collapse", run: () => toggleControls() },
   { title: "Fit the model in the window", words: "view zoom reset", available: hasMesh, run: () => { flight = null; view.fit(); relabel(); } },
   {
     title: "Change view angle", words: "camera orientation isometric standard views +x -x +y -y +z -z", available: hasMesh,
@@ -1817,6 +796,8 @@ const COMMANDS = [
     ],
   },
 ];
+
+const findCommand = (title) => COMMANDS.find((c) => c.title === title && c.available());
 
 /** Colors by strain energy first, which computes it if needed. */
 async function findHighestEnergy() {
@@ -1849,9 +830,14 @@ function searchNumber(typed) {
   }
 }
 
+Object.assign(app, {
+  applyColor, catchUp, changeSettings, drawModel, goTo, isDrawn, matches, palette, redraw, relabel, select, setMode, showError, showModel, solve, takeInfo,
+});
+
 new ResizeObserver(resize).observe($("view"));
 resize();
 $("amplitude").oninput();
+if (innerWidth < 700) toggleControls(true);
 globalThis.nastranViewer = { view, state }; // for use from the browser console
 requestAnimationFrame(frame);
 
@@ -1860,8 +846,8 @@ await load("Loading…", async () => {
   if (state.info.sweep) {
     if (!hasEnergies()) $("color").querySelector('[value="energy"]').remove();
     const { SweepPanel } = await import("./sweep.js");
-    sweep = new SweepPanel($("sweep"), state.info, goToPoint);
-    state.subcase = sweep.nominal;
+    state.sweep = new SweepPanel($("sweep"), state.info, goToPoint);
+    state.subcase = state.sweep.nominal;
   }
   showSubcases();
 });

@@ -614,8 +614,8 @@ impl PyModel {
                 "coupmass" => s.coupmass = Some(v.extract().map_err(|_| bad("true or false"))?),
                 "autospc" => s.autospc = Some(v.extract().map_err(|_| bad("true or false"))?),
                 "grdpnt" => {
-                    let known = |g: &i32| *g == 0 || u32::try_from(*g).is_ok_and(|g| self.handle.source().model().grids.ids.contains(&g));
-                    s.grdpnt = Some(v.extract::<i32>().ok().filter(known).ok_or_else(|| bad("0 or the ID of a grid"))?);
+                    let known = |g: &i32| matches!(g, -1 | 0) || u32::try_from(*g).is_ok_and(|g| self.handle.source().model().grids.ids.contains(&g));
+                    s.grdpnt = Some(v.extract::<i32>().ok().filter(known).ok_or_else(|| bad("the ID of a grid, 0 or -1"))?);
                 }
                 "cards" => {
                     let cards: BTreeMap<String, BTreeMap<String, Option<f64>>> = v.extract().map_err(|_| bad("values by card and name"))?;

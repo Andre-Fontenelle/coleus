@@ -1,0 +1,304 @@
+"""Changes, undo and solve history of the viewer, and its command line.
+
+The U-numbers are the issues in section 2 of reviews/NASTRAN_VIEWER_ADVERSARIAL_REVIEW.md.
+"""
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+from collections.abc import Iterator
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.rust_only
+
+_nastran_rs = pytest.importorskip("_nastran_rs")
+
+import nastran_viewer  # noqa: E402
+from nastran_viewer import _history, _server  # noqa: E402
+from tests.test_viewer import DECKS, get, post, wait_for_solve  # noqa: E402
+
+THIN = {"cards": {"PSHELL 11": {"T": 0.008}}}
+
+
+class Page:
+    """What the page asks of the server."""
+
+    def __init__(self, viewer: Any) -> None:
+        self.viewer, self.url = viewer, viewer.url
+
+    def info(self) -> dict[str, Any]:
+        return json.loads(get(self.url + "api/info")[2])
+
+    @property
+    def model(self) -> dict[str, Any]:
+        return self.info()["model"]
+
+    def post(self, path: str, body: object = None) -> dict[str, Any]:
+        status, answer = post(f"{self.url}api/{path}", body)
+        assert status == 200, answer
+        return answer
+
+    def change(self, settings: dict[str, Any]) -> dict[str, Any]:
+        return self.post("settings", settings)["model"]
+
+    def solve(self) -> dict[str, Any]:
+        self.post("solve")
+        assert wait_for_solve(self.url) == {"state": "done"}
+        return self.info()
+
+    def compare(self, number: int, subcase: int = 0) -> dict[str, Any]:
+        return json.loads(get(f"{self.url}api/runs/{number}/{subcase}")[2])
+
+
+@pytest.fixture
+def page() -> Iterator[Page]:
+    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+        yield Page(viewer)
+
+
+def test_undo_and_redo(page) -> None:  # U3
+    assert page.model["undo"] is None
+    assert page.change(THIN)["undo"] == "PSHELL #11 T"
+    both = {**THIN, "modes": 3}
+    assert page.change(both)["undo"] == "solve settings"
+    assert page.change(both)["undo"] == "solve settings"  # nothing changed, so there is nothing more to undo
+    model = page.post("undo")["model"]
+    assert model["settings"] == THIN and model["redo"] == "solve settings" and model["undo"] == "PSHELL #11 T"
+    assert page.post("undo")["model"]["settings"] == {}
+    assert post(page.url + "api/undo")[0] == 400
+    assert page.post("redo")["model"]["settings"] == THIN
+    # Another change leaves nothing to make again.
+    assert page.change({"wtmass": 2.0})["redo"] is None
+    assert post(page.url + "api/undo?revision=0,0")[0] == 409
+
+
+def test_undo_of_a_new_card_and_of_many_elements(page) -> None:  # U3
+    new = {"added": {"PSHELL 20": 0}, "cards": {"PSHELL 20": {"MID1": 1, "T": 0.02}}}
+    assert page.change(new)["undo"] == "new PSHELL #20"
+    many = {**new, "cards": {**new["cards"], **{f"CQUAD4 {e}": {"PID": 20} for e in (101, 102)}}}
+    assert page.change(many)["undo"] == "2 elements"
+    assert page.post("undo")["model"]["settings"] == new
+    model = page.post("undo")["model"]
+    assert model["settings"] == {} and "PSHELL 20" not in model["properties"]
+
+
+def test_list_of_changes(page) -> None:  # U4
+    model = page.change({
+        "modes": 3, "added": {"PSHELL 20": 0},
+        "cards": {
+            "PSHELL 11": {"T": 0.008}, "PSHELL 20": {"MID1": 1, "T": 0.02}, "MAT1 1": {"E": 8e10},
+            "CQUAD4 101": {"PID": 20}, "CQUAD4 102": {"PID": 20},
+        },
+    })  # fmt: skip
+    rows = {json.dumps(row, sort_keys=True) for row in model["changes"]}
+    expected = [
+        {"setting": "modes", "value": 3, "file": None, "varies": True},
+        {"card": "PSHELL 20", "new": True},
+        {"card": "PSHELL 11", "name": "T", "value": 0.008, "file": 0.01},
+        {"card": "MAT1 1", "name": "E", "value": 8e10, "file": 7e10},
+        {"elements": 2, "family": "PSHELL", "name": "PID", "value": 20},
+    ]
+    assert rows == {json.dumps(row, sort_keys=True) for row in expected}
+    assert page.change({"cards": {"CQUAD4 101": {"PID": 12}}})["changes"][0]["card"] == "CQUAD4 101"
+
+
+def test_changes_can_be_taken_out(page) -> None:  # U5
+    page.change({**THIN, "autospc": False, "v1": None})
+    settings = page.viewer.settings
+    assert settings["cards"] == THIN["cards"]
+    settings["cards"].clear()
+    assert page.viewer.settings["cards"] == THIN["cards"]  # it was a copy
+    text = get(page.url + "api/changes")[2].decode()
+    assert "read_bdf_file('viewer_shells.bdf')" in text
+    scope: dict[str, Any] = {}
+    exec(text.splitlines()[0], scope)
+    assert scope["settings"] == page.viewer.settings
+    results = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf").solve(page.viewer.settings)
+    shown = page.solve()["subcases"]
+    assert np.allclose(shown[0]["frequencies"], results[0].result.frequencies_hz)
+
+
+def test_going_back_to_a_solve_brings_its_settings_and_results(page, monkeypatch) -> None:  # U14
+    nominal = page.solve()
+    page.change(THIN)
+    thin = page.solve()
+    page.change({"modes": 2})
+    page.solve()
+    runs = page.model["runs"]
+    assert [(r["number"], r["nominal"], r["shown"], r["n_changes"]) for r in runs] == [
+        (1, True, False, 0), (2, False, False, 1), (3, False, True, 1),
+    ]  # fmt: skip
+    assert runs[1]["frequencies"] == [s["frequencies"] for s in thin["subcases"]] != runs[0]["frequencies"]
+
+    monkeypatch.setattr(_server.Solver, "_run", None)  # nothing is solved from here on
+    back = page.post("runs/2")
+    assert back["model"]["settings"] == THIN and not back["model"]["stale"]
+    assert back["subcases"] == thin["subcases"] and back["model"]["undo"] == "back to solve 2"
+    back = page.post("runs/1")
+    assert back["model"]["settings"] == {} and back["subcases"] == nominal["subcases"]
+    # Undo changes the settings only. Solving them again finds the results of before.
+    assert page.post("undo")["model"]["stale"]
+    assert page.solve()["subcases"] == thin["subcases"]
+    assert post(page.url + "api/runs/9")[0] in (400, 404) and post(page.url + "api/runs/1?revision=0,0")[0] == 409
+
+
+def test_modes_are_compared_with_the_nominal_solve(page) -> None:  # U14
+    page.change({"cards": {"MAT1 1": {"E": 14e10}, "MAT8 2": {"E1": 2.7e11, "E2": 1.8e10, "G12": 1e10, "G1Z": 1e10, "G2Z": 6e9}}})
+    page.solve()
+    alone = page.compare(1)
+    assert alone["reference"] == 1 and not alone["nominal"] and alone["known"]
+    page.change({})
+    page.solve()  # the nominal solve can come later
+    c = page.compare(1)
+    assert c["reference"] == 2 and c["nominal"] and c["known"]
+    # Everything is twice as stiff, apart from K6ROT: the same shapes, at sqrt(2) times the frequency.
+    assert [m["match"] for m in c["modes"]] == list(range(len(c["modes"])))
+    assert min(m["mac"] for m in c["modes"]) > 0.98
+    assert np.allclose(np.array(c["frequencies"]) / c["reference_frequencies"], np.sqrt(2), rtol=0.02)
+    free = page.compare(1, 2)
+    assert sum(free["rigid"]) == 6 and min(m["mac"] for m in free["modes"]) > 0.95
+
+
+def test_dropped_results_keep_frequencies_and_mac(page, monkeypatch) -> None:  # U14
+    page.solve()
+    page.change(THIN)
+    page.solve()
+    before = page.compare(2)
+    monkeypatch.setattr(_server, "KEEP_RESULTS", 0)
+    page.change({"modes": 2})
+    page.solve()
+    runs = page.model["runs"]
+    assert [r["kept"] for r in runs] == [True, False, True]  # the nominal one stays, for comparing
+    assert page.compare(2) == before
+    back = page.post("runs/2")
+    assert back["model"]["settings"] == THIN and back["model"]["stale"]
+    page.solve()
+    assert [r["number"] for r in page.model["runs"]] == [1, 2, 3] and page.model["runs"][1]["shown"]
+
+
+def test_results_are_the_nominal_solve_and_reading_the_file_again_drops_all(tmp_path: Path) -> None:  # U14, U3
+    path = tmp_path / "deck.bdf"
+    path.write_text((DECKS / "viewer_solids.bdf").read_text())
+    with nastran_viewer.show(_nastran_rs.run_bdf_file(str(path)), block=False, open_browser=False) as viewer:
+        [run] = Page(viewer).model["runs"]
+        assert run["nominal"] and run["shown"]
+    with nastran_viewer.show(path, block=False, open_browser=False) as viewer:
+        page = Page(viewer)
+        assert page.model["runs"] == []
+        page.change({"modes": 2})
+        page.solve()
+        model = page.post("reload")["model"]
+        assert model["runs"] == model["changes"] == [] and model["undo"] is None
+
+
+def test_no_solve_can_be_chosen_while_solving(page, monkeypatch) -> None:  # U14
+    page.solve()
+    page.viewer._server.solver._token = object()
+    status, answer = post(page.url + "api/runs/1")
+    assert status == 400 and "being solved" in answer["error"]
+    page.viewer._server.solver._token = None
+
+
+def _result(phi: np.ndarray, eigenvalues: list[float]) -> SimpleNamespace:
+    n = phi.shape[0] // 6
+    dofs = np.array([(g + 1, c, 0) for g in range(n) for c in range(1, 7)])
+    xyz = np.column_stack([np.arange(n), np.zeros(n), np.zeros(n)])
+    return SimpleNamespace(g_dof_map=dofs, phi_g=phi, eigenvalues=eigenvalues, is_rigid_body=[False] * len(eigenvalues), grid_xyz_basic=xyz)
+
+
+def test_mac_of_modes_with_equal_frequencies_and_of_rotations_only() -> None:  # U14
+    rng = np.random.default_rng(1)
+    phi = np.linalg.qr(rng.normal(size=(24, 3)))[0]
+    c, s = np.cos(0.8), np.sin(0.8)
+    turned = phi @ np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+    apart = _history.mac(_result(phi, [1.0, 2.0, 3.0]), _result(turned, [1.0, 2.0, 3.0]))
+    assert apart[0, 0] < 0.6
+    # The first two have the same frequency, so any mix of them is the same pair of modes.
+    equal = _history.mac(_result(phi, [2.0, 2.0, 3.0]), _result(turned, [2.0, 2.0, 3.0]))
+    assert np.allclose(np.diag(equal), 1) and equal[0, 1] == equal[1, 0] == 0
+    # Twisting of a line of grids has no translations.
+    twist = np.zeros((24, 2))
+    twist[3::6, 0], twist[3::6, 1] = [1, 2, 3, 4], [1, -1, 1, -1]
+    assert np.allclose(np.diag(_history.mac(_result(twist, [1.0, 2.0]), _result(twist, [1.0, 2.0]))), 1)
+
+
+def test_pairs_use_each_mode_once() -> None:  # U14
+    table = np.array([[0.9, 0.8], [0.95, 0.1], [0.0, 0.0]])
+    assert _history.pair(table) == [(1, 0.8), (0, 0.95), None]
+
+
+def test_names_of_subcases_and_title() -> None:  # U21
+    result = _nastran_rs.run_bdf_file(str(DECKS / "viewer_solids.bdf"))[0]
+    assert result.result.title.endswith("DEFAULT")
+    with nastran_viewer.show([result, result], block=False, open_browser=False) as viewer:
+        a, b = Page(viewer).info()["subcases"]
+        assert "DEFAULT" not in a["title"] + a["name"] and a["name"] != b["name"]
+    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+        assert [s["name"] for s in Page(viewer).solve()["subcases"]] == ["1: K6ROT 100", "2: K6ROT 1E4", "3: Free"]
+
+
+def test_grdpnt_of_minus_one_can_be_set() -> None:  # U22
+    model = _nastran_rs.read_bdf_file(DECKS / "viewer_solids.bdf")
+    model.validate({"grdpnt": -1})
+    assert np.allclose(model.solve({"grdpnt": -1})[0].result.gpwg_cg, model.solve({"grdpnt": 0})[0].result.gpwg_cg)
+    with pytest.raises(ValueError, match="0 or -1"):
+        model.validate({"grdpnt": -2})
+
+
+def test_tapered_beam_says_that_its_values_are_averages() -> None:  # U23
+    deck = (DECKS / "viewer_lines.bdf").read_text()
+    card = next(line for line in deck.splitlines() if line.startswith("PBEAM,2,"))
+    tapered = f"{card}\n,,,,,,,,\n,YES,1.,2.-3,4.-7,2.-7,6.-8,4.-7"
+    for text, expected in ((deck, None), (deck.replace(card, tapered), "averages over the length")):
+        values = dict(_nastran_rs.read_bdf_str(text).element_info(3)["property"]["values"])
+        assert values.get("Tapered") == expected
+        assert np.isclose(values["A"], 1.5e-3 if expected else 1e-3)
+
+
+# --- command line (U17) ---------------------------------------------------------------------------
+
+def _start(*args: str) -> subprocess.Popen[str]:
+    code = (
+        "import signal, sys, runpy, webbrowser; signal.signal(signal.SIGINT, signal.default_int_handler);"
+        "webbrowser.open = lambda url: None; sys.argv = ['nastran_viewer', *sys.argv[1:]];"
+        "runpy.run_module('nastran_viewer', run_name='__main__')"
+    )
+    return subprocess.Popen([sys.executable, "-c", code, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=DECKS.parents[1])
+
+
+@pytest.mark.parametrize(
+    ("args", "code", "message"),
+    [(["--help"], 0, "--no-solve"), (["nowhere.bdf"], 2, "no file or folder nowhere.bdf"), ([], 2, "path"), (["{empty}"], 1, "cannot be shown")],
+)
+def test_command_line_errors_are_one_line(tmp_path: Path, args, code, message) -> None:
+    empty = tmp_path / "empty.bdf"
+    empty.write_text("BEGIN BULK\nENDDATA\n")
+    p = _start(*(a.format(empty=empty) for a in args))
+    out, err = p.communicate(timeout=30)
+    assert p.returncode == code and message in out + err and "Traceback" not in err
+
+
+@pytest.mark.skipif(os.name == "nt", reason="SIGINT cannot be sent to one process on Windows")
+@pytest.mark.parametrize("what", ["solved", "not solved", "cannot be solved"])
+def test_command_line_shows_the_model(tmp_path: Path, what) -> None:
+    path = tmp_path / "deck.bdf"
+    deck = (DECKS / "viewer_solids.bdf").read_text()
+    path.write_text("\n".join(line for line in deck.splitlines() if not line.startswith("MAT1")) if what == "cannot be solved" else deck)
+    p = _start(str(path), *(["--no-solve"] if what == "not solved" else []))
+    try:
+        url = p.stdout.readline().split()[3]
+        [subcase] = json.loads(get(url + "api/info")[2])["subcases"]
+        assert subcase["solved"] == (what == "solved")
+        p.send_signal(signal.SIGINT)
+        _, err = p.communicate(timeout=20)
+    finally:
+        p.kill()
+    assert p.returncode == 0 and "Traceback" not in err and ("Not solved" in err) == (what == "cannot be solved")

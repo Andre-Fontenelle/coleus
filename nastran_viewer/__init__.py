@@ -14,10 +14,12 @@ A sweep over material properties can also be kept in a folder, to show it again 
 """
 from __future__ import annotations
 
+import copy
 import os
 import threading
 import webbrowser
 from pathlib import Path
+from typing import Any
 
 from ._server import Subcase, ViewerServer, solved_subcases
 from ._sweep import Sweep
@@ -39,6 +41,11 @@ class Viewer:
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self._server.server_port}/"
+
+    @property
+    def settings(self) -> dict[str, Any]:
+        """The changes made in the page so far, for `RustModel.solve` or `RustModel.sweep`. A copy."""
+        return copy.deepcopy(self._server.solver.settings)
 
     def close(self) -> None:
         """Stop serving. Pages that are still open stop loading new data."""

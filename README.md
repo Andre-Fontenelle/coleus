@@ -496,18 +496,21 @@ viewer.close()
 
 Given a `.bdf` file, the viewer shows the model without anything that needs modes. The deck can be for any solution and does not have to be ready to run. The model checks list undefined grids, properties and materials, unconnected grids, and the cards that are not shown, along with the mass properties. For a model in memory, pass `_nastran_rs.read_bdf_str(text)`.
 
-These commands (Cmd+K) solve it. For results passed in from Python, they solve the same subcases again with the same solver options, and the results in Python stay as they are:
+The **Solve** and **Solve settings** buttons are there until the model is solved. These commands (Cmd+K) do the same and more. For results passed in from Python, they solve the same subcases again with the same solver options, and the results in Python stay as they are:
 
 - **Solve for modes (SOL 103)** solves the deck with its constraints and `EIGRL`, and shows the modes. Without an `EIGRL` card it finds the 10 lowest.
-- **Solution settings** lists the number of modes, frequency range, title and the `PARAM`s `WTMASS`, `COUPMASS`, `AUTOSPC`, `K6ROT` and `GRDPNT`. Changes apply to all subcases from the next solve on. They last while the viewer runs, and the file is never changed.
+- **Solve settings** lists the number of modes, frequency range, title and the `PARAM`s `WTMASS`, `COUPMASS`, `AUTOSPC`, `K6ROT` and `GRDPNT`. Changes apply to all subcases from the next solve on. They last while the viewer runs, and the file is never changed.
 - **Edit property**, **Edit material** and **Edit element** find a card by its ID and list its values, such as `T`, `E`, `RHO` or `ZOFFS`. Properties and `CONROD`s list those of their materials too, and can refer to another material of the file. Changed values count from the next solve on, like the settings, and show the original next to them. A change to a material applies to everything that uses it. The grids and coordinate systems of an element cannot be changed.
 - **Add property** and **Add material** create a card, blank or as a copy of another one, and go on to its values. A new material can be chosen as the `MID` of a property. New cards exist only in the viewer and are not written to the file.
-- **Assign property** gives a property to all elements of another one, or to those with the IDs you type, such as `1-50, 77`. For a single element, choose it as the `PID` in **Edit element**, or click the property ID in the panel of the selected element. The material IDs there can be changed the same way, for that element only or for all with its property.
-- **Reload file** reads the file again after you edit it, and drops the results and changed settings. It is only there for a model opened from a file.
+- **Assign property** gives a property to all elements of another one, or to those with the IDs you type, such as `1-50, 77`. For a single element, choose it as the `PID` in **Edit element**, or click the property ID in the panel of the selected element. The material IDs there can be changed the same way, for that element only or for all with its property. The "Edit" button beside a card in that panel, or on the row of a property under Groups, lists its values.
+- **Undo last change** (Cmd+Z) and **Redo** (Cmd+Shift+Z) go through the changes one by one.
+- **Changes and solves** opens a panel with every difference from the file, each with a reset, and every solve so far. "Modified: 3 changes" under the title opens it too. Click a solve to go back to its settings and results. The nominal solve, with the values of the file, has a green frame. The modes of the solve on screen are listed beside the most similar ones of the nominal solve, with the change in frequency and the MAC. Without a nominal solve, they are compared with the first one. The viewer keeps up to 2 GB of results; beyond that, the oldest solves keep their frequencies and MAC but have to be solved again to be shown.
+- **Copy changes** copies the changes as Python code. `viewer.settings` has them too, for `RustModel.solve`.
+- **Reload file** reads the file again after you edit it, and drops the changes and all solves, after asking. It is only there for a model opened from a file.
 
 From Python, `_nastran_rs.read_bdf_file("wing.bdf").solve({"modes": 20, "cards": {"MAT1 1": {"E": 7e10}}})` does the same.
 
-`python -m nastran_viewer wing.bdf` solves a deck and shows it. Given a folder from `save_sweep`, it opens that sweep.
+`python -m nastran_viewer wing.bdf` solves a deck and shows it, or shows only the model if it cannot be solved. `--no-solve` skips the solve. Given a folder from `save_sweep`, it opens that sweep.
 
 ### Material sweeps
 
@@ -536,9 +539,9 @@ With results, the viewer has all of these:
 - **Section cut** (from the commands): hides the model on one side of a plane across X, Y or Z, which a slider moves. The plane goes through the undeformed model, so the same part stays visible as it moves. Clicks and ID labels only reach what is left.
 - **Shape**: undeformed, deformed or animated; the amplitude is the peak displacement as a percentage of the model's bounding-box diagonal.
 - **Color**: by group, by displacement X/Y/Z (basic system) or magnitude, or by strain energy as a percentage of the mode's total. While animated, displacement and strain energy colors follow the motion on a scale fixed at its peak. "Find element" in the strain energy legend selects the element with the highest value and zooms in on it.
-- **Groups**: color, opacity and visibility per element type or per property ID. Click a group to hide or show it, drag across it to set its opacity, and click its color to change it. With more than 20 properties, those on the same type of card share a row, which controls them all; its arrow lists them. While coloring by strain energy, each row shows the group's share of the mode's total in place of its number of elements.
+- **Groups**: color, opacity and visibility per element type or per property ID. Click a group to hide or show it, drag across it to set its opacity, and click its color to change it. The rest of the model fades while the pointer is on a row. With more than 20 properties, those on the same type of card share a row, which controls them all; its arrow lists them. While coloring by strain energy, each row shows the group's share of the mode's total in place of its number of elements.
 - **Click** a grid for its coordinates in CP and basic, or an element for its grids, property and material values. A grid under the pointer wins over the element; zoom in to click elements of a dense mesh.
-- **Copy image** puts a picture of the model, its labels and the legend on the clipboard, with a transparent background. **Save GIF** downloads one cycle of the motion, also with a transparent background.
+- **Copy image** puts a picture of the model, its labels and the legend on the clipboard, with a transparent background and a caption with the model, mode and frequency. **Save GIF** downloads one cycle of the motion, in the same way. The command **Picture options** turns the caption off, or a dark background on.
 
 Beams are drawn from grid to grid without their offsets, and solids by their corner nodes. Masses, grounded springs and zero-length elements are markers. Springs that only connect scalar points have no position and are not drawn.
 

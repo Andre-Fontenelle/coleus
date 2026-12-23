@@ -19,7 +19,7 @@ _nastran_rs = pytest.importorskip("_nastran_rs")
 playwright = pytest.importorskip("playwright.sync_api", reason="the tests of the viewer's page need Playwright")
 
 import nastran_viewer  # noqa: E402
-from tests.test_viewer import CUBE, DECKS, UNSTABLE, WITHOUT_MASS, get, post, wait_for_solve  # noqa: E402
+from tests.test_viewer import CUBE, DECKS, UNFINISHED, UNSTABLE, WITHOUT_MASS, get, post, wait_for_solve  # noqa: E402
 
 NONE = 0xFFFFFFFF
 SHELLS = (DECKS / "viewer_shells.bdf").read_text()
@@ -126,7 +126,7 @@ def panel(page: Page) -> dict[str, str]:
         const out = {};
         let heading = "";
         for (const e of document.querySelectorAll("#info h2, #info dt")) {
-            if (e.tagName === "H2") heading = `${e.textContent} `;
+            if (e.tagName === "H2") heading = `${e.firstChild.textContent} `;
             else out[heading + e.textContent] = e.nextSibling.textContent;
         }
         return out;
@@ -260,7 +260,7 @@ def set_value(page: Page, command: str, card: str, name: str, value: str) -> Non
 def test_page_notices_that_another_one_solved(show) -> None:
     first = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
     second = show(beside=first)
-    choose(second, "Solution settings", "Mass factor (WTMASS)")
+    choose(second, "Solve settings", "Mass factor (WTMASS)")
     enter(second, "4")
     close_palette(second)
     old = info(first)["subcases"][0]["frequencies"]
@@ -386,7 +386,7 @@ def test_going_to_an_id_works_after_a_reload_of_an_animated_model(show, tmp_path
     page = show(path)
     solve(page)
     page.locator("input[name=shape][value=animated]").check(force=True)
-    choose(page, "Reload file")
+    choose(page, "Reload file", "Reload, and drop 1 solve")
     settled(page)
     camera = "nastranViewer.view.camera.position.toArray()"
     before = page.evaluate(camera)
@@ -407,7 +407,7 @@ def test_reassigned_solid_is_drawn_when_the_others_are_hidden(show) -> None:
     place, first = page.evaluate(camera), "nastranViewer.state.groups.property.groups.find((g) => g.name === 'PSOLID #1')"
     page.evaluate(f"{first}.opacity = 0.5")
     choose(page, "Assign property", "PSOLID #2")
-    choose(page, "1 element with this ID", typed="14")
+    choose(page, "Change 1 element", typed="14")
     settled(page)
     close_palette(page)
     faces = page.evaluate("Array.from(nastranViewer.state.mesh.tri_elem).filter((e) => e === 13).length")
@@ -669,3 +669,291 @@ def test_a_lost_server_is_reported(show, monkeypatch) -> None:
     page.click("#next-mode")
     settled(page)
     assert error(page) == "The viewer is no longer running."
+
+
+# The tests below are for the issues in section 2 of the review, on style and use.
+
+def history(page: Page) -> None:
+    choose(page, "Changes and solves")
+    settled(page)
+
+
+def set_thickness(page: Page, value: str) -> None:
+    choose(page, "Edit property", "PSHELL #11", "T")
+    enter(page, value)
+    close_palette(page)
+
+
+# --- changes: U2, U3, U4, U5 ----------------------------------------------------------------------
+
+def test_changes_are_announced_listed_and_undone(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    modified = page.locator("#modified")
+    assert modified.is_hidden()
+    set_thickness(page, ".02")
+    choose(page, "Edit material", "MAT1 #1", "E")
+    enter(page, "8.+10")
+    close_palette(page)
+    assert modified.inner_text() == "Modified: 2 changes"
+    solve(page)
+    assert modified.is_visible()  # also while the results are up to date
+    modified.click()
+    rows = page.locator("#history-list ul:not(.runs) li")
+    assert [r.split("\n") for r in rows.all_inner_texts()] == [
+        ["PSHELL #11 T", "0.02", "file: 0.01", "Reset"], ["MAT1 #1 E", "8e+10", "file: 7e+10", "Reset"],
+    ]  # fmt: skip
+    rows.first.get_by_role("button", name="Reset").click()
+    settled(page)
+    assert rows.count() == 1 and list(info(page)["model"]["settings"]["cards"]) == ["MAT1 1"]
+    page.keyboard.press("Meta+z" if page.evaluate("navigator.platform.startsWith('Mac')") else "Control+z")
+    settled(page)
+    assert rows.count() == 2
+    page.get_by_role("button", name="Reset all").click()
+    settled(page)
+    assert modified.is_hidden() and page.errors == []
+    page.get_by_role("button", name="Undo", exact=True).click()
+    settled(page)
+    assert modified.inner_text() == "Modified: 2 changes"
+
+
+def test_only_the_edited_card_is_called_changed(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    choose(page, "Edit material", "MAT1 #1", "E")
+    enter(page, "8.+10")
+    close_palette(page)
+    choose(page, "Edit property")
+    assert page.locator("#commands [role=option]", has_text="PSHELL #11").inner_text().split() == ["PSHELL", "#11", "material", "changed", "›"]
+
+
+def test_assigning_says_how_many_elements_change(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    of = page.evaluate("""() => { const { mesh: m } = nastranViewer.state; return Array.from(m.elem_ids, (id, e) => [id, m.properties[m.elem_prop[e]]?.[1]]); }""")
+    have = sum(pid == 11 for _, pid in of)
+    other = sum(pid == 12 for _, pid in of)
+    assert have and other
+    choose(page, "Assign property", "PSHELL #11")
+    page.fill("#palette input", "1-99999")
+    row = page.locator("#commands [role=option]").first.inner_text()
+    assert f"Change {other} element" in row and f"{have} already ha" in row
+    page.fill("#palette input", str(next(i for i, pid in of if pid == 11)))
+    assert "Nothing to change" in page.locator("#commands [role=option]").first.inner_text()
+
+
+def test_reading_the_file_again_asks_first(show, tmp_path: Path) -> None:
+    path = tmp_path / "shells.bdf"
+    path.write_text(SHELLS)
+    page = show(path)
+    set_thickness(page, ".02")
+    choose(page, "Reload file", "Keep them")
+    assert info(page)["model"]["settings"] != {}
+    choose(page, "Reload file", "Reload, and drop 1 change")
+    settled(page)
+    assert info(page)["model"]["settings"] == {} and page.locator("#modified").is_hidden()
+
+
+def test_changes_are_copied_as_python(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    set_thickness(page, ".02")
+    text = page.evaluate("""() => new Promise((resolve) => {
+        navigator.clipboard.write = async ([item]) => resolve(await (await item.getType("text/plain")).text());
+        document.getElementById("open-palette").click();
+        const input = document.querySelector("#palette input");
+        input.value = "copy changes";
+        input.oninput();
+        document.querySelector("#commands [role=option]").click();
+    })""")
+    scope: dict[str, Any] = {}
+    exec(text, scope)
+    assert scope["settings"] == {"cards": {"PSHELL 11": {"T": 0.02}}}
+
+
+# --- solves: U6, U14 ------------------------------------------------------------------------------
+
+def test_solve_and_its_settings_have_buttons_until_solved(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page.click("#solve-settings")
+    choose(page, "Number of modes (ND)")
+    enter(page, "2")
+    close_palette(page)
+    page.click("#solve")
+    settled(page)
+    assert page.locator("#unsolved").is_hidden() and page.locator("#mode option").count() == 2
+    page.reload()
+    settled(page)
+    assert page.locator("#unsolved").is_hidden()
+
+
+def test_deck_that_cannot_be_solved_says_why(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(UNFINISHED))
+    assert info(page)["model"]["error"] in page.locator("#not-solvable").inner_text()
+    assert page.locator("#solve").is_hidden() and page.locator("#solve-settings").is_hidden()
+
+
+def test_clicking_a_solve_goes_back_to_it(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    solve(page)
+    first = page.locator("#mode-text").inner_text()
+    set_thickness(page, ".02")
+    solve(page)
+    second = page.locator("#mode-text").inner_text()
+    assert first != second and page.locator("#run-shown").inner_text() == "Results: solve 2, 1 change"
+    page.click("#run-shown")
+    settled(page)
+    runs = page.locator("#history .run")
+    assert runs.count() == 2 and "nominal" in runs.nth(0).get_attribute("class") and "nominal" not in runs.nth(1).get_attribute("class")
+    assert "PSHELL #11 T 0.02" in runs.nth(1).inner_text() and runs.nth(1).get_attribute("aria-current") == "true"
+    rows = page.locator("#comparison tbody tr")
+    assert rows.count() == page.locator("#mode option").count()
+    assert all(0 <= float(r.split("\t")[-1]) <= 1 for r in rows.all_inner_texts())
+    camera = page.evaluate("nastranViewer.view.camera.position.toArray()")
+    runs.nth(0).click()
+    settled(page)
+    assert page.locator("#mode-text").inner_text() == first and info(page)["model"]["settings"] == {}
+    assert page.locator("#modified").is_hidden() and page.locator("#stale").is_hidden()
+    runs.nth(1).click()
+    settled(page)
+    assert page.locator("#mode-text").inner_text() == second and page.locator("#modified").is_visible()
+    assert page.evaluate("nastranViewer.view.camera.position.toArray()") == camera
+    rows.nth(1).click()
+    settled(page)
+    assert state(page, "mode") == 1 and rows.nth(1).get_attribute("aria-current") == "true"
+    assert page.errors == []
+
+
+# --- editing: U7, U8 ------------------------------------------------------------------------------
+
+def test_card_headings_lead_to_their_values(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    select(page, "CQUAD4 #101")
+    number = page.evaluate("nastranViewer.state.groups.property.groups.find((g) => g.name === 'PSHELL #11').count")
+    assert page.locator("#info .users").first.inner_text() == f"used by {number} elements"
+    page.click("#info button[aria-label='Edit PSHELL #11']")
+    page.locator("#palette").wait_for()
+    choose(page, "T")
+    trail = page.locator("#palette nav")
+    assert trail.inner_text().split("\n") == ["Commands", "PSHELL #11", "T"]
+    enter(page, ".02")
+    assert panel(page)["PSHELL #11 T"].startswith("0.02")
+    choose(page, "T")
+    trail.get_by_role("button", name="PSHELL #11").click()
+    assert page.locator("#commands [role=option]").count() > 5
+    trail.get_by_role("button", name="Commands").click()
+    assert trail.is_hidden() and page.locator("#commands [role=option]", has_text="Edit property").count() == 1
+
+
+# --- pictures: U9 ---------------------------------------------------------------------------------
+
+def test_pictures_say_what_they_show(show, tmp_path: Path) -> None:
+    path = tmp_path / "wing box.bdf"
+    path.write_text(SHELLS)
+    page = show(path)
+    set_thickness(page, ".02")
+    solve(page)
+    pixels = """() => new Promise((resolve) => {
+        const texts = [], { fillText } = CanvasRenderingContext2D.prototype;
+        CanvasRenderingContext2D.prototype.fillText = function (text, ...rest) { texts.push(text); return fillText.call(this, text, ...rest); };
+        navigator.clipboard.write = async ([item]) => {
+            const image = await createImageBitmap(await item.getType("image/png"));
+            CanvasRenderingContext2D.prototype.fillText = fillText;
+            const ctx = new OffscreenCanvas(image.width, image.height).getContext("2d");
+            ctx.drawImage(image, 0, 0);
+            resolve({ texts, corner: Array.from(ctx.getImageData(image.width - 2, 2, 1, 1).data) });
+        };
+        document.getElementById("copy-image").click();
+    })"""
+    picture = page.evaluate(pixels)
+    assert picture["corner"][3] == 0
+    f = page.locator("#mode-text").inner_text()
+    assert picture["texts"][-3:] == ["Viewer shells - K6ROT 100", f"Subcase 1: K6ROT 100, Mode 1, {f}", "Modified: 1 change from the file"]
+    choose(page, "Picture options", "Dark background")
+    page.locator("#commands .title", has_text="Caption").click()
+    close_palette(page)
+    picture = page.evaluate(pixels)
+    assert picture["corner"] == [18, 22, 28, 255] and not any("Mode 1" in t for t in picture["texts"])
+    page.evaluate("() => { navigator.clipboard.write = async () => { throw new Error('no'); }; }")
+    with page.expect_download() as download:
+        page.click("#copy-image")
+    assert download.value.suggested_filename == "wing-box-subcase-1-mode-1.png"
+
+
+# --- groups and layout: U10, U11 ------------------------------------------------------------------
+
+def test_a_group_stands_out_while_it_is_pointed_at(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page.locator("input[name=grouping][value=property]").check(force=True)
+    alphas = """() => {
+        const { view, state } = nastranViewer, { groups, of } = state.groups.property, data = view.uniforms.uElem.value.image.data;
+        return Object.fromEntries(groups.map((g) => [g.name, data[4 * of.indexOf(g.index) + 3]]));
+    }"""
+    before = page.evaluate(alphas)
+    assert set(before.values()) == {255}
+    row = page.locator("#groups li", has_text="PSHELL #11")
+    row.hover()
+    page.wait_for_function(f"Object.values(({alphas})()).some((a) => a < 255)")
+    during = page.evaluate(alphas)
+    assert during.pop("PSHELL #11") == 255 and max(during.values()) < 40
+    page.mouse.move(800, 400)
+    page.wait_for_function(f"Object.values(({alphas})()).every((a) => a === 255)")
+    # A click still hides the group.
+    row.locator(".name").click(force=True)
+    page.mouse.move(800, 400)
+    page.wait_for_timeout(250)
+    assert page.evaluate(alphas)["PSHELL #11"] == 0
+    row.hover()
+    row.get_by_role("button", name="Edit PSHELL #11").click()
+    page.locator("#palette nav", has_text="PSHELL #11").wait_for()
+
+
+@pytest.mark.parametrize("size", [(900, 600), (700, 500), (600, 700)])
+def test_narrow_windows_leave_room_for_the_model(show, size) -> None:
+    page = show(_nastran_rs.run_bdf_str(SHELLS))
+    page.set_viewport_size({"width": size[0], "height": size[1]})
+    choose(page, "Mode overview")
+    settled(page)
+    box = {name: page.locator(name).bounding_box() for name in ("#view", "#overview", "#actions", "#gizmo")}
+    assert box["#view"]["width"] >= 300
+    assert box["#overview"]["y"] >= box["#actions"]["y"] + box["#actions"]["height"]
+    assert box["#actions"]["x"] + box["#actions"]["width"] <= box["#gizmo"]["x"]
+    page.click("#close-overview")
+    page.click("#hide-controls")
+    page.wait_for_function("document.getElementById('view').clientWidth === innerWidth")
+    page.click("#show-controls")
+    assert page.locator("#controls").is_visible() and page.errors == []
+
+
+# --- the rest: U12, U16, U20 ----------------------------------------------------------------------
+
+def test_mode_and_track_are_told_apart(show) -> None:
+    page = show(shells_sweep())
+    page.evaluate("""() => {
+        const { sweep, subcase } = nastranViewer.state;
+        sweep.names.set(sweep.points[subcase].track[1], 7);
+    }""")
+    page.click("#next-mode")
+    settled(page)
+    assert "(track 7)" in page.locator("#mode-count").inner_text()
+    page.click("#previous-mode")
+    settled(page)
+    assert "track" not in page.locator("#mode-count").inner_text()
+
+
+def test_problems_are_counted_and_link_to_their_elements(show) -> None:
+    deck = "\n".join(line for line in CUBE.splitlines() if not line.startswith(("PSOLID", "MAT1")))
+    page = show(_nastran_rs.read_bdf_str(deck))
+    warnings = json.loads(get(page.url + "api/0/checks")[2])["warnings"]
+    more = [int(m[1]) for w in warnings if (m := re.match(r"(\d+) more elements", w))]
+    assert more
+    assert page.locator("#show-checks span").inner_text() == f"{len(warnings) - 1 + more[0]} problems"
+    page.click("#show-checks")
+    link = page.locator("#checks-list li button").first
+    eid = int(link.inner_text())
+    link.click()
+    settled(page)
+    assert page.evaluate("(() => { const { state } = nastranViewer; return state.mesh.elem_ids[state.selection.element]; })()") == eid
+
+
+def test_saved_sweep_says_why_there_are_no_values(show, tmp_path: Path) -> None:
+    nastran_viewer.save_sweep(shells_sweep(), tmp_path / "sweep")
+    page = show(tmp_path / "sweep")
+    select(page, "CQUAD4 #101")
+    assert "saved sweep has no element values" in page.locator("#info").inner_text()

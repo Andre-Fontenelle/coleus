@@ -7,6 +7,20 @@
 body { margin: 0; height: 100vh; display: flex; background: var(--bg); color: var(--text); font: 13px/1.45 system-ui, sans-serif; }
 #controls { width: 290px; flex: none; overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 14px; }
 h1 { font-size: 15px; margin: 0 0 12px; overflow-wrap: anywhere; }
+#controls header { display: flex; justify-content: space-between; align-items: start; gap: 8px; }
+#hide-controls { flex: none; padding: 0 7px; border: 0; background: none; color: var(--muted); }
+#hide-controls:hover { color: var(--text); }
+/* Lines in the sidebar that open the panel with the changes and solves. */
+.history-link { display: block; padding: 0; border: 0; background: none; color: var(--accent); text-align: left; }
+.history-link:hover { text-decoration: underline; }
+.history-link.changed { color: #ffd479; }
+#modified { margin: -8px 0 12px; }
+#run-shown { margin-top: 6px; }
+.buttons { display: flex; gap: 6px; }
+.buttons button { flex: 1; }
+.primary { background: var(--accent); border-color: var(--accent); color: #0b1622; font-weight: 600; }
+button:disabled { opacity: .5; cursor: default; }
+#not-solvable { margin: 0; color: #ff9d5c; }
 h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; }
 section { padding-bottom: 14px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
 section:last-child { border: 0; margin: 0; }
@@ -74,6 +88,11 @@ input { accent-color: var(--accent); }
 #groups .fill { height: 100%; opacity: .32; }
 #groups span { position: relative; pointer-events: none; }
 #groups .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Only in sight while the row is used, but always there for the keyboard. */
+#groups .edit { position: relative; flex: none; width: 20px; height: 20px; margin: 0 -4px; padding: 2px; border: 0; background: none; color: #c5ced8; opacity: 0; }
+#groups li:hover .edit, #groups li:focus-within .edit { opacity: 1; }
+#groups .edit:hover { color: var(--accent); }
+#groups .edit svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.6; }
 #groups .count, #groups .value { color: #a9b3be; font-size: 12px; font-variant-numeric: tabular-nums; }
 #groups .value, #group-columns span:last-child { min-width: 46px; text-align: right; }
 #groups .top { color: var(--text); font-weight: 600; }
@@ -99,7 +118,36 @@ input { accent-color: var(--accent); }
 
 #stage { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 #overview { flex: none; width: 420px; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--line); padding: 10px 12px; }
-#overview header, #checks header, #info header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+#history { flex: none; width: 420px; overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); padding: 10px 12px; }
+#history h2 { margin: 14px 0 4px; }
+#history p { margin: 4px 0; color: var(--muted); }
+#history ul { list-style: none; margin: 6px 0 0; padding: 0; }
+#history li { margin-bottom: 4px; }
+#history .tools { display: flex; gap: 6px; }
+#history .tools button { padding: 2px 8px; }
+#history ul:not(.runs) li { padding: 4px 8px; border-left: 3px solid #ffd479; border-radius: 3px; background: #252d37; }
+#history ul:not(.runs) li > div { display: flex; justify-content: space-between; gap: 12px; }
+#history ul:not(.runs) button { padding: 0; border: 0; background: none; color: var(--accent); text-align: left; }
+#history ul:not(.runs) button:hover { text-decoration: underline; }
+#history .now { font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
+#history .file { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+#history .run { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; width: 100%; padding: 5px 8px; text-align: left; }
+#history .run .first { font-variant-numeric: tabular-nums; }
+#history .run .text { grid-column: 1 / -1; color: var(--muted); overflow-wrap: anywhere; }
+/* The solve with the values of the file is told apart from the others by its frame, the one that is shown by its background. */
+#history .run.nominal { border-color: #7bc48a; box-shadow: inset 4px 0 #7bc48a; padding-left: 13px; }
+#history .run.nominal strong { color: #7bc48a; }
+#history .run.shown { background: #2c4a63; opacity: 1; }
+#history .run.shown .text { color: #c5ced8; }
+#comparison table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; text-align: right; }
+#comparison th, #comparison td { padding: 3px 5px; font-weight: 400; }
+#comparison th { color: var(--muted); border-bottom: 1px solid var(--line); }
+#comparison tbody tr { cursor: pointer; }
+#comparison tbody tr:hover { background: #252d37; }
+#comparison tr[aria-current] { background: #2c4a63; }
+#comparison tbody button { width: 100%; padding: 0; border: 0; background: none; text-align: right; }
+#comparison .unlike { color: #ff9d5c; }
+#overview header, #checks header, #history header, #info header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
 #overview p { margin: 0; color: var(--muted); }
 #overview .segmented { flex: none; }
 #overview .scroll { min-height: 0; overflow-y: auto; }
@@ -125,8 +173,9 @@ input { accent-color: var(--accent); }
 #checks li { margin-bottom: 4px; padding: 5px 8px; border-left: 3px solid #ff8033; border-radius: 3px; background: #252d37; overflow-wrap: anywhere; }
 #checks li.usual { border-color: #465260; }
 #checks label { display: flex; gap: 6px; align-items: center; cursor: pointer; }
+#checks label ~ button, #checks label ~ span { margin: 0 3px; }
 #checks label span { flex: 1; font-weight: 600; }
-#checks li button { padding: 0 3px; border: 0; background: none; color: var(--accent); font-variant-numeric: tabular-nums; }
+#checks li button { padding: 0; border: 0; background: none; color: var(--accent); font-variant-numeric: tabular-nums; }
 #checks li button:hover { text-decoration: underline; }
 #checks table { width: 100%; table-layout: fixed; border-collapse: collapse; font-variant-numeric: tabular-nums; text-align: right; }
 #checks th { color: var(--muted); font-weight: 400; }
@@ -140,6 +189,10 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #show-checks[aria-expanded="true"] { background: #ff8033; border-color: #ff8033; color: #12161c; }
 #palette { width: min(520px, 90vw); margin: 12vh auto auto; padding: 0; background: var(--panel); border: 1px solid #465260; border-radius: 9px; box-shadow: 0 16px 48px #000a; color: var(--text); overflow: hidden; }
 #palette::backdrop { background: #0004; }
+#palette nav { display: flex; flex-wrap: wrap; gap: 0 6px; padding: 8px 14px 0; color: var(--muted); font-size: 12px; }
+#palette nav button { padding: 0; border: 0; background: none; color: var(--accent); }
+#palette nav button:hover { text-decoration: underline; }
+#palette nav button::after { content: "›"; display: inline-block; margin-left: 6px; color: var(--muted); }
 #palette input { display: block; width: 100%; padding: 12px 14px; background: none; border: 0; border-bottom: 1px solid var(--line); outline: none; color: var(--text); font: 15px system-ui, sans-serif; }
 #palette input::placeholder { color: var(--muted); opacity: 1; }
 #palette p { margin: 0; padding: 12px 14px; color: var(--muted); }
@@ -174,7 +227,7 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 /* Fixed, so that the buttons do not move while they show progress. */
 .action span { min-width: 68px; text-align: left; white-space: nowrap; }
 #save-gif span { min-width: 52px; }
-.action:disabled { cursor: progress; color: var(--muted); }
+.action:disabled { opacity: 1; cursor: progress; color: var(--muted); }
 #busy { top: 12px; left: 50%; transform: translateX(-50%); }
 #busy::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 8px; vertical-align: -1px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
@@ -184,6 +237,8 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #info { top: 150px; right: 12px; width: 290px; max-height: calc(100% - 162px); overflow-y: auto; }
 #info strong { font-size: 14px; }
 #info h2, #checks h2 { margin: 10px 0 2px; }
+#info p { margin: 0 0 3px; color: var(--muted); font-size: 12px; }
+#info dl + p { margin-top: 10px; }
 #info dl, #checks dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 12px; margin: 0; }
 #info dt, #checks dt { color: var(--muted); }
 #info dd, #checks dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
@@ -198,6 +253,29 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #info tbody tr:first-child td { padding-top: 3px; }
 #info td:first-child { color: var(--muted); }
 #info th:last-child, #info td:last-child { text-align: right; }
+
+/* In narrow windows the panels lie over the view, below its buttons, instead of taking its room. */
+@media (max-width: 1100px) {
+  body { position: relative; }
+  #overview, #checks, #history { position: absolute; z-index: 3; top: 52px; bottom: 0; left: 290px; border-top: 1px solid var(--line); max-width: calc(100% - 290px); box-shadow: 12px 0 32px #0008; }
+  #controls[hidden] ~ #overview, #controls[hidden] ~ #checks, #controls[hidden] ~ #history { left: 0; max-width: 100%; }
+}
+/* There is no room for the panel of the element beside them. It is back when they are closed. */
+@media (max-width: 1024px) {
+  #overview:not([hidden]) ~ #stage #info, #checks:not([hidden]) ~ #stage #info, #history:not([hidden]) ~ #stage #info { display: none; }
+}
+@media (max-width: 700px) {
+  #overview, #checks, #history { left: 0; max-width: 100%; }
+}
+/* In a narrow view the buttons are icons only, and the panels in its corners do not meet. */
+#stage { container-type: size; }
+@container (max-width: 640px) {
+  .wide-only, #copy-image:not(.telling) span, #save-gif:not(.telling) span { position: absolute; clip-path: inset(50%); }
+  #open-palette kbd { margin-left: 0; }
+  #legend { width: min(250px, calc(100% - 24px)); }
+  #info { width: min(290px, calc(100% - 24px)); max-height: calc(100% - 300px); }
+  #error { right: 12px; top: 150px; }
+}
 
 /* Sweep panel, above the view. */
 #sweep { flex: 0 0 46%; min-height: 250px; margin: 0; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; background: var(--panel); border-bottom: 1px solid var(--line); }

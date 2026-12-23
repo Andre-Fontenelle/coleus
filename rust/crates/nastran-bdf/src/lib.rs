@@ -1392,6 +1392,7 @@ fn parse_pbeam(
             m2: avg(m2a, m2b),
             n1: avg(n1a, n1b),
             n2: avg(n2a, n2b),
+            averaged: tapered,
         },
     );
     Ok(())

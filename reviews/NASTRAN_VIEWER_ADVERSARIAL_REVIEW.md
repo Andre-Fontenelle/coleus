@@ -80,9 +80,12 @@ Behavior that changed with the fixes:
 - **Parser, low to medium (F4):** a `MAT1` with E = 2e11, G = 2.7e10 and NU blank is read with NU = 2.70 and no warning.
   All its modes come out unstable. With V9 fixed the viewer at least shows that; the missing warning belongs in the deck reader.
 
-## 2. Style and UX, to be judged
+## 2. Style and UX
 
-Nothing in this section has been changed. Size is that of the suggested change.
+After these were judged, all were addressed except **U1**, **U13** and **U15**, which are unchanged. Two were done
+differently from the suggestion below: for U6 there is also a "Solve settings" button, only while the model is unsolved;
+for U14 the viewer keeps every solve with its frequencies and MAC, and a click goes back to its settings. The tests in
+`tests/test_viewer_history.py` and `tests/test_viewer_page.py` name the item they are for. Size is that of the suggested change.
 
 | ID | Severity | Problem | Suggested change | Size | From |
 |---|---|---|---|---|---|

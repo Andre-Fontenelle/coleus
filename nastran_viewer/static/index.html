@@ -13,7 +13,12 @@
 </head>
 <body>
   <aside id="controls">
-    <h1 id="title">NASTRAN viewer</h1>
+    <header><h1 id="title">NASTRAN viewer</h1><button type="button" id="hide-controls" title="Hide the sidebar" aria-label="Hide the sidebar">«</button></header>
+    <button type="button" id="modified" class="history-link changed" title="The model differs from the file. Show the changes" aria-controls="history" aria-expanded="false" hidden></button>
+    <section id="unsolved" hidden>
+      <div class="buttons"><button type="button" id="solve" class="primary" title="Solve for the modes (SOL 103)">Solve</button><button type="button" id="solve-settings" title="Number of modes, frequency range and parameters">Solve settings</button></div>
+      <p id="not-solvable" hidden></p>
+    </section>
     <section class="results">
       <label class="menu-row" id="subcase-row" hidden><select id="subcase"></select><span>Subcase</span><output id="subcase-text"></output></label>
       <div class="stepper">
@@ -21,6 +26,7 @@
         <label class="menu-row"><select id="mode" aria-label="Mode"></select><span id="mode-count">Mode</span><output id="mode-text"></output></label>
         <button type="button" id="next-mode" title="Next mode" aria-label="Next mode" disabled><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 1.5 7 5 3.5 8.5"/></svg></button>
       </div>
+      <button type="button" id="run-shown" class="history-link" title="Show all solves" hidden></button>
       <p id="stale" class="with-action" hidden>Settings changed <button type="button" id="solve-again">Solve again</button></p>
     </section>
     <section class="results">
@@ -91,6 +97,11 @@
       <ul id="groups"></ul>
     </section>
   </aside>
+  <aside id="history" aria-label="Changes and solves" hidden>
+    <header><strong>Changes and solves</strong><button type="button" id="close-history" aria-label="Close">×</button></header>
+    <div id="history-list"></div>
+    <div id="comparison"></div>
+  </aside>
   <aside id="overview" aria-label="Mode overview" hidden>
     <header><strong>Mode overview</strong><button type="button" id="close-overview" aria-label="Close">×</button></header>
     <p>Effective mass, in percent of the model's</p>
@@ -114,11 +125,12 @@
     <canvas id="labels"></canvas>
     <div id="gizmo" role="group" aria-label="Standard views"></div>
     <div id="actions">
+      <button type="button" id="show-controls" class="action" title="Show the sidebar" aria-label="Show the sidebar" hidden>»</button>
       <button type="button" id="open-palette" class="action" aria-haspopup="dialog">
-        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m12.5 12.5 5 5"/></svg>Search or run a command<kbd></kbd></button>
-      <button type="button" id="copy-image" class="action" title="Copy a picture of the view, with a transparent background">
+        <svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="8.5" cy="8.5" r="5.5"/><path d="m12.5 12.5 5 5"/></svg><span class="wide-only">Search or run a command</span><kbd></kbd></button>
+      <button type="button" id="copy-image" class="action" title="Copy a picture of the view. The command Picture options has the caption and background" aria-label="Copy image">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 6h4l1.5-2.5h5L14 6h4v10.5H2z"/><circle cx="10" cy="11" r="3"/></svg><span role="status">Copy image</span></button>
-      <button type="button" id="save-gif" class="action" title="Save one cycle of the motion as an animated GIF">
+      <button type="button" id="save-gif" class="action" title="Save one cycle of the motion as an animated GIF" aria-label="Save GIF">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h16v12H2zM5.5 4v12M14.5 4v12M2 8h3.5M2 12h3.5M14.5 8H18M14.5 12H18"/></svg><span>Save GIF</span></button>
       <button type="button" id="cancel-solve" class="action" title="Cancel solving; it stops at the end of the current step" hidden>
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg><span role="status"></span></button>

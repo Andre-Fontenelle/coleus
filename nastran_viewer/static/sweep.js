@@ -1,6 +1,7 @@
 // Panel for a sweep over one or two material properties: how every mode moves, and what is known about it.
 // A mode is followed by its shape. What belongs together was decided by `track_modes` in Rust.
 
+import { el, withHash } from "./common.js";
 import { RAMPS } from "./scene.js";
 
 const NS = "http://www.w3.org/2000/svg";
@@ -8,13 +9,6 @@ const svgEl = (tag, attributes = {}, text) => {
   const e = document.createElementNS(NS, tag);
   for (const [k, v] of Object.entries(attributes)) e.setAttribute(k, v);
   if (text !== undefined) e.textContent = text;
-  return e;
-};
-/** "MAT1 3" as "MAT1 #3". */
-const withHash = (title) => title.replace(/ (\d+)$/, " #$1");
-const el = (tag, props = {}, ...children) => {
-  const e = Object.assign(document.createElement(tag), props);
-  e.append(...children);
   return e;
 };
 const short = (v) => Number(v.toPrecision(4)).toString();
@@ -128,6 +122,12 @@ export class SweepPanel {
     return this.axes[this.axis].values.map((_, k) => this.index(this.ij.map((i, axis) => (axis === this.axis ? k : i))));
   }
   at(point) { const ij = this.position(point); return this.axes.map((a, axis) => `${a.label} ${this.tick(axis, ij[axis])}`).join(", "); }
+
+  /** " (track 3)" for a mode whose line in the chart has another number, else nothing. */
+  trackNote(point, mode) {
+    const name = this.names.get(this.points[point].track[mode]);
+    return name === undefined || name === mode + 1 ? "" : ` (track ${name})`;
+  }
 
   /** Goes to another point and stays on the same track, also through points that lack it. */
   moveTo(ij) {

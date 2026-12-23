@@ -910,6 +910,9 @@ fn property_card(model: &Model, prop: PropRef, mids: &mut Vec<u32>) -> Card {
                 o.int("MID", p.mid).real("A", p.area).real("I1", p.i1).real("I2", p.i2).real("I12", p.i12);
                 o.real("J", p.j).real("K1", p.k1).real("K2", p.k2).real("NSM", p.nsm).real("NSI", p.nsi);
                 o.real("CW", p.cw).real("M1", p.m1).real("M2", p.m2).real("N1", p.n1).real("N2", p.n2);
+                if p.averaged {
+                    o.text("Tapered", "averages over the length");
+                }
             }
         }
         "PROD" => {

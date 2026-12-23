@@ -49,13 +49,45 @@ export function drawLegend(legend, container, scale) {
   return { image, x: box.x - origin.x, y: box.y - origin.y, width: box.width, height: box.height };
 }
 
-/** Draws the canvases in `layers` over each other, and then the legend, on `ctx`; `scale` is its pixels per CSS pixel. */
-export function compose(ctx, layers, legend, scale) {
+/** Lines of text in the top left corner, on a panel like that of the legend. The first stands out. */
+function drawCaption(ctx, lines, scale) {
+  const { width } = ctx.canvas, room = width / scale - 24;
+  const font = (i) => `${i ? 400 : 600} ${i ? 12 : 13}px system-ui, sans-serif`;
+  ctx.save();
+  ctx.scale(scale, scale);
+  const widths = lines.map((line, i) => { ctx.font = font(i); return ctx.measureText(line).width; });
+  const box = Math.min(room, Math.max(...widths) + 24);
+  ctx.beginPath();
+  ctx.roundRect(12.5, 12.5, box - 1, 17 * lines.length + 13, 7);
+  ctx.fillStyle = "#1b2129";
+  ctx.fill();
+  ctx.strokeStyle = "#303945";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.textAlign = "left";
+  lines.forEach((line, i) => {
+    ctx.font = font(i);
+    ctx.fillStyle = i ? "#b4bec9" : "#e4e8ed";
+    ctx.fillText(line, 24, 31 + 17 * i, box - 24); // squeezed if it is too long
+  });
+  ctx.restore();
+}
+
+/**
+ * Draws the canvases in `layers` over each other, and then the legend, on `ctx`; `scale` is its pixels per CSS pixel.
+ * Without the color `background` it stays transparent. `caption` has lines of text.
+ */
+export function compose(ctx, layers, legend, scale, { background = null, caption = [] } = {}) {
   const { width, height } = ctx.canvas;
   ctx.clearRect(0, 0, width, height);
+  if (background) {
+    ctx.fillStyle = background;
+    ctx.fillRect(0, 0, width, height);
+  }
   ctx.imageSmoothingQuality = "high";
   for (const layer of layers) ctx.drawImage(layer, 0, 0, width, height);
   if (legend) ctx.drawImage(legend.image, legend.x * scale, legend.y * scale, legend.width * scale, legend.height * scale);
+  if (caption.length) drawCaption(ctx, caption, scale);
 }
 
 export function download(blob, name) {

@@ -15,6 +15,8 @@ from urllib.parse import parse_qs, urlsplit
 
 import numpy as np
 
+from ._history import ELEMENTS_OF, FAMILY, FAMILY_OF, Modes, Run, as_python, difference, list_changes, pair
+
 STATIC = Path(__file__).parent / "static"
 # The wheel carries its own copy; a source checkout uses the one in the repository.
 VENDOR = next(
@@ -38,17 +40,9 @@ def solved_subcases(results: Any) -> list[Subcase]:
     return [Subcase(r.subcase_id, r.label, r.result) for r in results]
 
 
-# The property each type of element refers to; solids are not listed.
-_PROPERTY_OF = {
-    "CBAR": "PBAR",
-    "CBEAM": "PBEAM",
-    "CROD": "PROD",
-    "CELAS1": "PELAS",
-    "CBUSH": "PBUSH",
-    "CQUAD4": "PSHELL",
-    "CTRIA3": "PSHELL",
-}
-_FAMILY = {"PCOMP": "PSHELL"}
+# Whole results of earlier solves are kept up to this size, in bytes; the oldest are dropped first.
+KEEP_RESULTS = 2_000_000_000
+UNDO_STEPS = 200
 
 
 class Outdated(Exception):
@@ -58,8 +52,8 @@ class Outdated(Exception):
 class Solver:
     """Solves the model being shown, in the background, at the request of the page.
 
-    It holds the settings that the user changed from those of the deck, and those that the results
-    being shown were solved with.
+    It holds the settings that the user changed from those of the deck, those that the results being
+    shown were solved with, and all solves so far.
     """
 
     def __init__(self, server: ViewerServer) -> None:
@@ -71,6 +65,12 @@ class Solver:
         self.edited: list[str] = []
         self.incomplete: dict[str, list[str]] = {}
         self.solved_with: dict[str, Any] | None = None
+        self.changes: list[dict[str, Any]] = []
+        # What to go back and forward to, each with a few words on the change.
+        self._past: list[tuple[str, dict[str, Any]]] = []
+        self._future: list[tuple[str, dict[str, Any]]] = []
+        self.runs: list[Run] = []
+        self._run_number = 0
         self._closed = False
         # How often the settings and the results have changed, for pages to tell whether they are up to date.
         self.revision = (0, 0)
@@ -84,6 +84,8 @@ class Solver:
                 self.model = _nastran_rs.model_of_results([s.result for s in server.subcases])
             except ValueError:
                 self.model = None
+            else:
+                self._add_run({}, [], server.subcases)
         self._list_cards()
 
     def _list_cards(self) -> None:
@@ -100,6 +102,12 @@ class Solver:
             "deck": None if error or not self.model else self.model.settings,
             "error": _plain(error) if error else None,
             "edited": self.edited,
+            "changes": self.changes,
+            "undo": self._past[-1][0] if self._past else None,
+            "redo": self._future[-1][0] if self._future else None,
+            "runs": [self._run_info(run) for run in self.runs],
+            "elements_of": ELEMENTS_OF,
+            "file": self.file,
             "incomplete": self.incomplete,
             "regrouped": self._regrouped(),
             "materials": self.materials,
@@ -107,6 +115,100 @@ class Solver:
             "stale": self.solved_with not in (None, self.settings),
             "can_reload": self.model is not None and self.model.path is not None,
         }
+
+    @property
+    def file(self) -> str:
+        """Name of the file of the model, or empty."""
+        return self.model.path.name if self.model is not None and self.model.path else ""
+
+    def _run_info(self, run: Run) -> dict[str, Any]:
+        return {
+            "number": run.number,
+            "nominal": run.nominal,
+            "shown": run.settings == self.solved_with,
+            "kept": run.subcases is not None,
+            "changes": run.changes[:3],
+            "n_changes": len(run.changes),
+            "frequencies": [m.frequencies for m in run.modes],
+            "rigid": [m.rigid for m in run.modes],
+        }
+
+    def _add_run(self, settings: dict[str, Any], changes: list[dict[str, Any]], subcases: list[Subcase]) -> None:
+        """Keep a solve. One with the same settings, whose results were dropped, is replaced."""
+        modes = [
+            Modes(r.frequencies_hz.tolist(), r.is_rigid_body.tolist(), _unstable(r).tolist())
+            for r in (sc.result for sc in subcases)
+        ]
+        known = next((i for i, run in enumerate(self.runs) if run.settings == settings), None)
+        if known is None:
+            self._run_number += 1
+            self.runs.append(Run(self._run_number, settings, changes, subcases, modes))
+        else:
+            self.runs[known] = Run(self.runs[known].number, settings, changes, subcases, modes)
+        size = sum(run.size() for run in self.runs)
+        for run in self.runs:
+            if size <= KEEP_RESULTS:
+                break
+            if run is self._reference() or run.settings == settings or run.subcases is None:
+                continue
+            for i in range(len(run.modes)):
+                run.compare(self._reference(), i)
+            size -= run.size()
+            run.subcases = None
+
+    def _reference(self) -> Run:
+        """What the others are compared with: the solve with the values of the file or, without one, the first."""
+        return next((run for run in self.runs if run.nominal), self.runs[0])
+
+    def comparison(self, number: int, subcase: int) -> dict[str, Any]:
+        """The modes of a solve, each with the one of the reference solve that is most like it."""
+        with self._lock:
+            run = self._run_with(number)
+            reference = self._reference()
+        mac = None if run is reference else run.compare(reference, subcase)
+        pairs = [None] * len(run.modes[subcase].frequencies) if mac is None else pair(mac)
+        return {
+            "number": number,
+            "reference": reference.number,
+            "nominal": reference.nominal,
+            "known": mac is not None or run is reference,
+            "modes": [{"match": p[0], "mac": p[1]} if p else None for p in pairs],
+            **run.modes[subcase]._asdict(),
+            "reference_frequencies": reference.modes[subcase].frequencies,
+        }
+
+    def _run_with(self, number: int) -> Run:
+        run = next((run for run in self.runs if run.number == number), None)
+        if run is None:
+            raise KeyError(f"no solve {number}")
+        return run
+
+    def go_to_run(self, number: int, revision: tuple[int, ...] | None = None) -> None:
+        """Bring back the settings of a solve and, if they were kept, its results."""
+        with self._lock:
+            self._check(revision)
+            if self._token is not None:
+                raise ValueError("the model is being solved")
+            run = self._run_with(number)
+            if run.settings != self.settings:
+                self._apply(run.settings, "back to the nominal solve" if run.nominal else f"back to solve {number}")
+            self._show_run(run)
+
+    def _show_run(self, run: Run) -> None:
+        if run.subcases is not None and self.solved_with != run.settings:
+            self._server.subcases, self.solved_with = run.subcases, run.settings
+            self.revision = (self.revision[0], self.revision[1] + 1)
+
+    def step(self, back: bool, revision: tuple[int, ...] | None = None) -> None:
+        """Undo the last change, or make it again."""
+        with self._lock:
+            self._check(revision)
+            source, target = (self._past, self._future) if back else (self._future, self._past)
+            if not source:
+                raise ValueError(f"there is nothing to {'undo' if back else 'redo'}")
+            what, settings = source.pop()
+            target.append((what, self.settings))
+            self._set(settings)
 
     def shown(self, revision: tuple[int, ...] | None, with_settings: bool) -> tuple[list[Subcase], Any, dict[str, Any], Any]:
         """Subcases, model, settings and those of the results, for a page that knows `revision`."""
@@ -132,11 +234,11 @@ class Solver:
         if not titles:
             return []
         deck = self.model.values_of(titles)
-        properties = {(_FAMILY.get(card, card), int(pid)): f"{card} {pid}" for card, pid in map(str.split, self.properties)}
+        properties = {(FAMILY.get(card, card), int(pid)): f"{card} {pid}" for card, pid in map(str.split, self.properties)}
         out = []
         for title in titles:
             card, eid = title.split()
-            family, pid = _PROPERTY_OF.get(card, "PSOLID"), int(now.get(title, deck[title]["PID"]))
+            family, pid = FAMILY_OF.get(card, "PSOLID"), int(now.get(title, deck[title]["PID"]))
             # The one in the deck may not be defined.
             out.append((int(eid), properties.get((family, pid), f"{family} {pid}")))
         return out
@@ -181,6 +283,12 @@ class Solver:
             )
         return out
 
+    def users(self, material: str, settings: dict[str, Any]) -> dict[str, Any]:
+        """The properties that refer to a material, and the number of elements that do so themselves."""
+        users = self.model.users_of(int(material.split()[1]), settings)
+        properties = [u for u in users if u.startswith("P")]
+        return {"properties": properties, "elements": len(users) - len(properties)}
+
     def start(self) -> None:
         """Does nothing if a solve is running, or if the results are up to date."""
         import _nastran_rs
@@ -188,9 +296,14 @@ class Solver:
         with self._lock:
             if self._closed or self.model is None or self._token is not None or self.solved_with == self.settings:
                 return
+            known = next((run for run in self.runs if run.settings == self.settings and run.subcases is not None), None)
+            if known:
+                self._show_run(known)
+                self.status = {"state": "done"}
+                return
             self._token = _nastran_rs.CancellationToken()
             self.status = {"state": "running", "fraction": 0.0}
-            args = (self.model, self.settings, self._token)
+            args = (self.model, self.settings, self.changes, self._token)
             threading.Thread(target=self._run, args=args, name="nastran-solve", daemon=True).start()
 
     def cancel(self) -> None:
@@ -207,11 +320,7 @@ class Solver:
     def change(self, settings: dict[str, Any], revision: tuple[int, ...] | None = None) -> None:
         """Replace the settings that differ from the deck. They count from the next solve on."""
         with self._lock:
-            if revision and revision[0] != self.revision[0]:
-                raise Outdated(
-                    "The model was changed meanwhile, for instance in another page, so this change was not made. "
-                    "The present values are shown now."
-                )
+            self._check(revision)
             if self.model is None:
                 raise ValueError("the results are from different runs")
             self.model.validate(settings)
@@ -223,15 +332,39 @@ class Solver:
             for title, values in changed.items():
                 if kept := {name: v for name, v in values.items() if v != original[title][name]}:
                     cards[title] = kept
-            self.settings = {k: v for k, v in settings.items() if k not in ("cards", "added") and any(v != d for d in deck[k])}
+            new = {k: v for k, v in settings.items() if k not in ("cards", "added") and any(v != d for d in deck[k])}
             if cards:
-                self.settings["cards"] = cards
+                new["cards"] = cards
             if added:
-                self.settings["added"] = added
-            self.revision = (self.revision[0] + 1, self.revision[1])
-            self.edited = self._edited()
-            self.incomplete = self.model.incomplete(self.settings)
-            self._list_cards()
+                new["added"] = added
+            if new == self.settings:
+                self._set(new)
+            else:
+                self._apply(new, difference(self.settings, new))
+
+    def _check(self, revision: tuple[int, ...] | None) -> None:
+        if revision and revision[0] != self.revision[0]:
+            raise Outdated(
+                "The model was changed meanwhile, for instance in another page, so this change was not made. "
+                "The present values are shown now."
+            )
+
+    def _apply(self, settings: dict[str, Any], what: str) -> None:
+        """Set `settings` as a change that can be undone."""
+        self._past = [*self._past[1 - UNDO_STEPS :], (what, self.settings)]
+        self._future = []
+        self._set(settings)
+
+    def _set(self, settings: dict[str, Any]) -> None:
+        """`settings` must be valid, and without values that are the same in the file."""
+        self.settings = settings
+        self.revision = (self.revision[0] + 1, self.revision[1])
+        self.edited = self._edited()
+        self.incomplete = self.model.incomplete(settings)
+        added = settings.get("added", {})
+        original = self.model.values_of([t for t in settings.get("cards", {}) if t not in added])
+        self.changes = list_changes(settings, original, self.model.settings)
+        self._list_cards()
 
     def reload(self) -> None:
         """Read the file again, and drop the results and changed settings."""
@@ -246,11 +379,12 @@ class Solver:
             self.model = _nastran_rs.read_bdf_file(path)
             self._server.subcases = [Subcase(1, "", self.model, path.name)]
             self.settings, self.edited, self.incomplete, self.solved_with = {}, [], {}, None
+            self.changes, self._past, self._future, self.runs = [], [], [], []
             self.status = {"state": "idle"}
             self.revision = (self.revision[0] + 1, self.revision[1] + 1)
             self._list_cards()
 
-    def _run(self, model: Any, settings: dict[str, Any], token: Any) -> None:
+    def _run(self, model: Any, settings: dict[str, Any], changes: list[dict[str, Any]], token: Any) -> None:
         import _nastran_rs
 
         def progress(step: int, phase: str, detail: str, fraction: float) -> None:
@@ -268,6 +402,7 @@ class Solver:
             if subcases is not None:
                 self._server.subcases, self.solved_with = subcases, settings
                 self.revision = (self.revision[0], self.revision[1] + 1)
+                self._add_run(settings, changes, subcases)
             self._token = None
             self.status = status
 
@@ -406,17 +541,34 @@ def _revision(query: str) -> tuple[int, ...] | None:
     return settings, results
 
 
+def _title(r: Any) -> str:
+    """Without the name that the solver gives to the only subcase of a deck without SUBCASE."""
+    return re.sub(r"( - |^)DEFAULT$", "", r.title)
+
+
+def _labels(subcases: list[Subcase]) -> list[str]:
+    """What the menu lists for each subcase. Equal ones, as from different runs, get a number."""
+    names = [f"{sc.id}: {sc.label}" if sc.label and sc.label != "DEFAULT" else str(sc.id) for sc in subcases]
+    count: dict[str, int] = {}
+    out = []
+    for name in names:
+        count[name] = count.get(name, 0) + 1
+        out.append(f"{name} ({count[name]})" if names.count(name) > 1 else name)
+    return out
+
+
 def _info(subcases: list[Subcase], solver: Solver) -> dict[str, Any]:
     """Subcases, their modes, and which of them share a mesh (`mesh` is a subcase index)."""
     first: dict[int, int] = {}
     out = []
+    names = _labels(subcases)
     for i, sc in enumerate(subcases):
         r = sc.result
         out.append(
             {
                 "id": sc.id,
-                "label": sc.label,
-                "title": r.title if _is_solved(r) else solver.settings.get("title", r.title) or sc.file,
+                "name": names[i],
+                "title": _title(r) if _is_solved(r) else solver.settings.get("title", r.title) or sc.file,
                 "mesh": first.setdefault(r.viewer_info()["model_key"], i),
                 "solved": _is_solved(r),
                 "frequencies": r.frequencies_hz.tolist() if _is_solved(r) else [],
@@ -474,6 +626,10 @@ class _Handler(BaseHTTPRequestHandler):
                 solver.change(self._read_settings(), _revision(url.query))
             elif url.path == "/api/reload":
                 solver.reload()
+            elif url.path in ("/api/undo", "/api/redo"):
+                solver.step(url.path == "/api/undo", _revision(url.query))
+            elif m := re.fullmatch(r"/api/runs/(\d+)", url.path, re.ASCII):
+                solver.go_to_run(int(m[1]), _revision(url.query))
             else:
                 return self._send_json({"error": f"no such page: {self.path}"}, 404)
         except Outdated as e:
@@ -521,6 +677,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json({**self._info(), "sweep": self.server.sweep})
         if url.path == "/api/solve":
             return self._send_json(self.server.solver.status)
+        if url.path == "/api/changes":
+            solver = self.server.solver
+            return self._send(200, as_python(solver.settings, solver.file).encode(), "text/plain; charset=utf-8")
+        if m := re.fullmatch(r"/api/runs/(\d+)/(\d+)", url.path, re.ASCII):
+            return self._send_json(self.server.solver.comparison(int(m[1]), int(m[2])))
         if m := re.fullmatch(r"/api/card/([A-Z]+\d?)/(\d+)", url.path, re.ASCII):
             return self._send_json(self.server.solver.card(f"{m[1]} {int(m[2])}"))
         m = re.fullmatch(r"/api/(\d+)/(tables|checks|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)
@@ -546,6 +707,8 @@ class _Handler(BaseHTTPRequestHandler):
             info = model.element_info(arg, settings) if model else res.element_info(arg)
             if model and _is_solved(res) and solved_with != settings:
                 info["solved"] = res.element_info(arg)
+            if model:
+                info["users"] = {c["title"]: self.server.solver.users(c["title"], settings) for c in info["materials"]}
             return self._send_json(info)
         if what == "mesh":
             return self._send(200, source.viewer_mesh_bytes(*args))

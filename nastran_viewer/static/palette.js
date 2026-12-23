@@ -59,12 +59,15 @@ function filter(commands, typed) {
 /**
  * Runs `dialog` as the palette. `search(typed)` returns further commands made for that text, listed
  * first. Returns `toggle`, which opens and closes it, for a command with the shortcut `openKeys`, and
- * `show`, which opens the list that a path of commands leads to.
+ * `open`, which opens the list that a path of commands leads to, after loading it if needed.
  */
 export function createPalette(dialog, commands, search, openKeys) {
   const input = dialog.querySelector("input"), list = dialog.querySelector('[role="listbox"]');
   const none = dialog.querySelector("p"), nothing = none.textContent;
   const placeholder = input.placeholder;
+  const trail = document.createElement("nav");
+  trail.setAttribute("aria-label", "Where this is");
+  dialog.prepend(trail);
   let shown = [], active = 0;
   let path = []; // the commands that led to this list
   let parent = null; // the last of them, whose options are listed
@@ -83,6 +86,15 @@ export function createPalette(dialog, commands, search, openKeys) {
     none.className = error ? "error" : "";
     none.hidden = false;
   };
+  /** The commands that led here, to go back to any of them. */
+  const showTrail = () => {
+    const names = [...path, ...(asking ? [asking] : [])].map((c) => text(c.title));
+    trail.hidden = names.length === 0;
+    trail.replaceChildren(...["Commands", ...names].map((name, i) => {
+      if (i === names.length) return Object.assign(document.createElement("span"), { textContent: name });
+      return Object.assign(document.createElement("button"), { type: "button", textContent: name, onclick: () => { show(path.slice(0, i), names[i]); input.focus(); } });
+    }));
+  };
   /** Lists the options of the last command in `to`, or all commands. Selects the one called `selected`. */
   const show = (to, selected) => {
     path = to;
@@ -90,6 +102,7 @@ export function createPalette(dialog, commands, search, openKeys) {
     asking = null;
     input.value = "";
     input.placeholder = parent ? parent.prompt ?? text(parent.title) : placeholder;
+    showTrail();
     if (!dialog.open) dialog.showModal();
     update();
     activate(Math.max(0, shown.findIndex((c) => text(c.title) === selected)));
@@ -102,7 +115,8 @@ export function createPalette(dialog, commands, search, openKeys) {
     input.placeholder = text(command.title);
     input.value = command.input.value();
     input.select();
-    say(`${text(command.title)}. ${command.input.hint} Enter saves, Esc closes.`);
+    say(`${command.input.hint} Enter saves, Esc closes.`);
+    showTrail();
     if (!dialog.open) dialog.showModal();
   };
   /** Does `step`, then shows a list: this one, with the same command selected, or another. */
@@ -188,5 +202,9 @@ export function createPalette(dialog, commands, search, openKeys) {
     if (open) toggle();
     else if (usable(command)) run(command);
   }, true);
-  return { toggle, show };
+  const open = async (to) => {
+    await to.at(-1).load?.();
+    show(to);
+  };
+  return { toggle, open };
 }

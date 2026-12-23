@@ -22,12 +22,10 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # Rust std needs >= 10.12; arm64 needs >= 11.0. Use 11.0 for both macOS targets.
-  MACOSX_DEPLOYMENT_TARGET: "11.0"
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Core wheel: manylinux x86_64, win_amd64 (MSVC), macosx arm64 + x86_64
+  # Core wheel: manylinux x86_64 and win_amd64 (MSVC). macOS users build from the sdist.
   # ---------------------------------------------------------------------------
   core-wheels:
     name: core ${{ matrix.platform }}
@@ -42,14 +40,6 @@ jobs:
           - platform: win_amd64
             os: windows-latest
             target: x86_64-pc-windows-msvc
-            manylinux: ""
-          - platform: macosx_arm64
-            os: macos-15
-            target: aarch64-apple-darwin
-            manylinux: ""
-          - platform: macosx_x86_64
-            os: macos-15-intel
-            target: x86_64-apple-darwin
             manylinux: ""
     runs-on: ${{ matrix.os }}
     steps:
@@ -145,8 +135,8 @@ jobs:
           ls -l dist
           version="${GITHUB_REF_NAME#v}"
           test -f "dist/coleus-$version.tar.gz"
-          test "$(ls dist/coleus-"$version"-*.whl | wc -l)" -eq 4
-          test "$(ls dist | wc -l)" -eq 5
+          test "$(ls dist/coleus-"$version"-*.whl | wc -l)" -eq 2
+          test "$(ls dist | wc -l)" -eq 3
 
       - name: Create the release with the wheels and sdist
         env:
@@ -181,7 +171,7 @@ jobs:
           ls -l dist
           version="${GITHUB_REF_NAME#v}"
           test -f "dist/coleus-$version.tar.gz"
-          test "$(ls dist/coleus-"$version"-*.whl | wc -l)" -eq 4
-          test "$(ls dist | wc -l)" -eq 5
+          test "$(ls dist/coleus-"$version"-*.whl | wc -l)" -eq 2
+          test "$(ls dist | wc -l)" -eq 3
 
       - uses: pypa/gh-action-pypi-publish@release/v1

@@ -26,7 +26,8 @@ CONTENT_TYPES = {
 class Subcase(NamedTuple):
     id: int
     label: str
-    result: Any
+    result: Any  # a RustSol103Result, or a RustModel, which has no modes
+    file: str = ""
 
 
 class ViewerServer(ThreadingHTTPServer):
@@ -94,6 +95,30 @@ def _checks(r: Any) -> dict[str, Any]:
     }
 
 
+def _is_solved(r: Any) -> bool:
+    return hasattr(r, "n_modes")
+
+
+# Elements, among the cards that the solver does not support.
+_ELEMENT = re.compile(
+    r"C(QUAD|TRIA|BAR|BEAM|BEND|ROD|TUBE|SHEAR|ELAS|MASS|DAMP|VISC|GAP|BUSH|FAST|WELD|SEAM|HEX|TET|PEN|PYR|ONM|ONROD)"
+    r"|R(BAR|BE|ROD|TRPLT|SPLINE|JOINT)|PLOTEL|GENEL"
+)
+
+
+def _model_checks(r: Any) -> dict[str, Any]:
+    """What `_checks` reports, as far as it needs no solution, and the grids that are not connected."""
+    checks = r.checks()
+    missing = [f"{name}: {n} not shown, as this type is not supported." for name, n in r.skipped_cards if _ELEMENT.match(name)]
+    return {
+        **checks,
+        "warnings": missing + [re.sub(r"^USER FATAL MESSAGE \d+ \(\w+\): ", "", w) for w in checks["warnings"]],
+        "skipped": [(name, n) for name, n in r.skipped_cards if not _ELEMENT.match(name)],
+        "autospc": [],
+        "wtmass": r.wtmass,
+    }
+
+
 def _info(subcases: list[Subcase]) -> dict[str, Any]:
     """Subcases, their modes, and which of them share a mesh (`mesh` is a subcase index)."""
     first: dict[int, int] = {}
@@ -104,11 +129,12 @@ def _info(subcases: list[Subcase]) -> dict[str, Any]:
             {
                 "id": sc.id,
                 "label": sc.label,
-                "title": r.title,
+                "title": r.title or sc.file,
                 "mesh": first.setdefault(r.viewer_info()["model_key"], i),
-                "frequencies": r.frequencies_hz.tolist(),
-                "rigid": r.is_rigid_body.tolist(),
-                "mass_percent": _mass_percent(r),
+                "solved": _is_solved(r),
+                "frequencies": r.frequencies_hz.tolist() if _is_solved(r) else [],
+                "rigid": r.is_rigid_body.tolist() if _is_solved(r) else [],
+                "mass_percent": _mass_percent(r) if _is_solved(r) else [],
             }
         )
     return {"subcases": out}
@@ -163,13 +189,15 @@ class _Handler(BaseHTTPRequestHandler):
             info = res.viewer_info()
             return self._send_json({k: info[k] for k in ("types", "sections", "properties")})
         if what == "checks":
-            return self._send_json(_checks(res))
+            return self._send_json(_checks(res) if _is_solved(res) else _model_checks(res))
         if what == "element":
             if arg >= 2**32:
                 raise KeyError(f"no element with ID {arg}")
             return self._send_json(res.element_info(arg))
         if what == "mesh":
             return self._send(200, res.viewer_mesh_bytes())
+        if not _is_solved(res):
+            raise KeyError("this model was not solved")
         if arg >= res.n_modes:
             raise IndexError(f"mode {arg} out of range (n_modes = {res.n_modes})")
         if what == "mode":

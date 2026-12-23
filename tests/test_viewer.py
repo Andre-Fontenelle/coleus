@@ -328,6 +328,86 @@ def test_checks_group_autospc_and_keep_other_warnings() -> None:
     assert not checks["modes_verified"]
 
 
+def test_model_only_matches_the_solved_model(solved) -> None:
+    for name, subcases in solved.items():
+        res, model = subcases[0].result, _nastran_rs.read_bdf_file(DECKS / f"viewer_{name}.bdf")
+        assert model.viewer_mesh_bytes() == res.viewer_mesh_bytes()
+        eid = int(res.element_ids[0])
+        assert model.element_info(eid) == res.element_info(eid)
+        checks = model.checks()
+        assert checks["mass"] == pytest.approx(res.total_mass_input_units, rel=1e-12)
+        assert np.allclose(checks["cg"], res.gpwg_cg)
+        assert np.allclose(np.linalg.eigvalsh(checks["inertia"]), res.gpwg_principal_inertias, rtol=1e-6, atol=1e-6)
+
+
+# A static deck that could not be solved: no such SPC set, material 9, GRID 99 or PSHELL 8.
+UNFINISHED = """SOL 101
+CEND
+TITLE = Unfinished
+SPC = 77
+LOAD = 5
+TEMPERATURE(LOAD) = 4
+SUBCASE 1
+  TITLE = Not this one
+BEGIN BULK
+PARAM,POST,-1
+PARAM,WTMASS,.5
+EIGRL,1,,,4
+EIGRL,2,,,4
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,1.
+MAT1,1,7.+10,,.33,2700.
+PSHELL,1,1,.01,1
+PSHELL,2,9,.01,9
+CQUAD4,1,1,1,2,3,4
+CQUAD4,2,2,1,2,3,4
+CTRIA3,3,1,1,2,99
+CTRIA3,4,8,1,2,3
+CQUAD8,5,1,1,2,3,4
+CONM2,6,5,,3.
+FORCE,5,3,,1.,0.,0.,1.
+FORCE,5,4,,1.,0.,0.,1.
+ENDDATA
+"""
+
+
+def test_model_only_of_an_unfinished_deck() -> None:
+    model = _nastran_rs.read_bdf_str(UNFINISHED)
+    assert (model.title, model.wtmass) == ("Unfinished", 0.5)
+    assert model.skipped_cards == [("CQUAD8", 1), ("FORCE", 2)]
+    mesh = mesh_of(model)
+    assert mesh["elem_ids"].tolist() == [1, 2, 3, 4, 6]
+    assert set(mesh["elem_ids"][mesh["tri_elem"]]) == {1, 2, 4}  # not the one without its grid
+    with nastran_viewer.show(model, block=False, open_browser=False) as viewer:
+        info = json.loads(get(viewer.url + "api/info")[2])["subcases"]
+        assert [(s["title"], s["solved"], s["frequencies"]) for s in info] == [("Unfinished", False, [])]
+        checks = json.loads(get(viewer.url + "api/0/checks")[2])
+        for missing in ("api/0/mode/0", "api/0/energy/0?compute"):
+            with pytest.raises(urllib.error.HTTPError) as e:
+                get(viewer.url + missing)
+            assert e.value.code == 404
+    assert checks["mass"] == pytest.approx(30.0)  # of the elements that are complete
+    assert checks["unconnected"] == [5] and checks["skipped"] == [["FORCE", 2]]
+    for part, warning in zip(("CQUAD8: 1 not shown", "CTRIA3 3 references undefined GRID 99", "undefined material 9", "PSHELL/PCOMP 8"), checks["warnings"], strict=True):
+        assert part in warning and "FATAL" not in warning
+
+
+def test_show_takes_a_path(tmp_path) -> None:
+    path = tmp_path / "plate.bdf"
+    path.write_text("GRID,1,,0.,0.,0.\nGRID,2,,1.,0.,0.\nCONM2,1,1,,2.\n")
+    for given in (path, str(path)):
+        with nastran_viewer.show(given, block=False, open_browser=False) as viewer:
+            assert json.loads(get(viewer.url + "api/info")[2])["subcases"][0]["title"] == "plate.bdf"
+    path.write_text("not a deck\n")
+    with pytest.raises(ValueError, match="no GRID cards"):
+        nastran_viewer.show(path, block=False, open_browser=False)
+    with pytest.raises(Exception, match="nowhere"):
+        nastran_viewer.show(tmp_path / "nowhere.bdf", block=False, open_browser=False)
+
+
 def get(url: str):
     with urllib.request.urlopen(url, timeout=30) as r:
         return r.status, r.headers, r.read()
@@ -374,7 +454,7 @@ def test_server_routes() -> None:
 def test_show_accepts_results_and_rejects_the_rest(solved) -> None:
     with nastran_viewer.show(solved["lines"][0].result, block=False, open_browser=False) as viewer:
         assert len(json.loads(get(viewer.url + "api/info")[2])["subcases"]) == 1
-    for bad in (None, "wing.bdf", [1], [solved["lines"][0].result]):
+    for bad in (None, 1, [1], [solved["lines"][0].result]):
         with pytest.raises(TypeError, match="show\\(\\) takes"):
             nastran_viewer.show(bad, block=False, open_browser=False)
     with pytest.raises(ValueError, match="no subcases"):

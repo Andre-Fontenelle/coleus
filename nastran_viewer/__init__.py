@@ -1,12 +1,15 @@
-"""Browser viewer for SOL 103 results of the Rust solver.
+"""Browser viewer for .bdf models and SOL 103 results of the Rust solver.
 
     import _nastran_rs, nastran_viewer
-    nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))
+    nastran_viewer.show("wing.bdf")                             # the model only, not solved
+    nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))   # with its modes
 """
 from __future__ import annotations
 
+import os
 import threading
 import webbrowser
+from pathlib import Path
 
 from ._server import Subcase, ViewerServer
 
@@ -56,7 +59,10 @@ class Viewer:
 def _subcases(results: object) -> list[Subcase]:
     import _nastran_rs
 
-    if isinstance(results, _nastran_rs.RustSol103Result):
+    if isinstance(results, (str, os.PathLike)):
+        path = Path(results)
+        return [Subcase(1, "", _nastran_rs.read_bdf_file(path), path.name)]
+    if isinstance(results, (_nastran_rs.RustSol103Result, _nastran_rs.RustModel)):
         return [Subcase(1, "", results)]
     if isinstance(results, _nastran_rs.RustSubcaseResult):
         results = [results]
@@ -64,7 +70,8 @@ def _subcases(results: object) -> list[Subcase]:
         isinstance(r, _nastran_rs.RustSubcaseResult) for r in results
     ):
         raise TypeError(
-            "show() takes a RustSol103Result, or the list returned by run_bdf_file / run_bdf_str; "
+            "show() takes the path of a .bdf file, a RustSol103Result, or the list returned by "
+            "run_bdf_file / run_bdf_str; "
             f"got {type(results).__name__}"
         )
     if not results:
@@ -73,9 +80,11 @@ def _subcases(results: object) -> list[Subcase]:
 
 
 def show(results: object, *, block: bool = True, open_browser: bool = True) -> Viewer | None:
-    """Show SOL 103 results in the browser, served from a free port on 127.0.0.1.
+    """Show a model or SOL 103 results in the browser, served from a free port on 127.0.0.1.
 
-    `results` is one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`.
+    `results` is one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. Given the
+    path of a .bdf file, or a `RustModel` from `read_bdf_file` / `read_bdf_str`, it shows the model
+    without solving it.
     By default this blocks until Ctrl-C. With `block=False` it returns a `Viewer` with `.url`
     and `.close()`; the viewer also stops when the Python process ends.
     """

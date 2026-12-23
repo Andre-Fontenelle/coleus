@@ -212,6 +212,36 @@ def run_bdf_str(
 ) -> list[RustSubcaseResult]:
     """Parse and solve an in-memory `.bdf` string (`base_dir` resolves relative `INCLUDE`)."""
 
+@final
+class RustModel:
+    """Model of a `.bdf` file that was read but not solved, for `nastran_viewer.show`."""
+
+    @property
+    def title(self) -> str:
+        """`TITLE` of the deck, or empty."""
+    @property
+    def grid_ids(self) -> NDArray[np.uint32]: ...
+    @property
+    def wtmass(self) -> float:
+        """`PARAM,WTMASS`, the factor from input units to mass units."""
+    @property
+    def skipped_cards(self) -> list[tuple[str, int]]:
+        """Bulk Data cards that are not supported, as `(name, number of cards)`."""
+    def viewer_info(self) -> dict[str, Any]:
+        """Element type names, properties, mesh section names and `model_key`."""
+    def viewer_mesh_bytes(self) -> bytes:
+        """Packed element table, grids and display topology."""
+    def element_info(self, eid: int) -> dict[str, Any]:
+        """Element, property and material values of element `eid`; `KeyError` if there is none."""
+    def checks(self) -> dict[str, Any]:
+        """Warnings, mass properties in input units (`None` if unknown) and unconnected grids."""
+
+def read_bdf_file(path: _StrPath) -> RustModel:
+    """Read the model of a `.bdf` file for any solution, without its constraints and loads."""
+
+def read_bdf_str(content: str, *, base_dir: _StrPath | None = None) -> RustModel:
+    """Read the model of an in-memory `.bdf` string (`base_dir` resolves relative `INCLUDE`)."""
+
 def write_op2_subcases(path: _StrPath, subcases: Sequence[RustSubcaseResult]) -> None:
     """Write several solved subcases into one `.op2` file."""
 

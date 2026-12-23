@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SOL 103 viewer</title>
+  <title>NASTRAN viewer</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/style.css">
   <script type="importmap">
@@ -13,8 +13,8 @@
 </head>
 <body>
   <aside id="controls">
-    <h1 id="title">SOL 103 viewer</h1>
-    <section>
+    <h1 id="title">NASTRAN viewer</h1>
+    <section class="results">
       <label class="menu-row" id="subcase-row" hidden><select id="subcase"></select><span>Subcase</span><output id="subcase-text"></output></label>
       <div class="stepper">
         <button type="button" id="previous-mode" title="Previous mode" aria-label="Previous mode" disabled><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M6.5 1.5 3 5l3.5 3.5"/></svg></button>
@@ -22,7 +22,7 @@
         <button type="button" id="next-mode" title="Next mode" aria-label="Next mode" disabled><svg viewBox="0 0 10 10" aria-hidden="true"><path d="M3.5 1.5 7 5 3.5 8.5"/></svg></button>
       </div>
     </section>
-    <section>
+    <section class="results">
       <h2>Shape</h2>
       <div class="segmented icons" role="radiogroup" aria-label="Shape">
         <label title="Show the undeformed shape"><input type="radio" name="shape" value="undeformed"><span>
@@ -52,7 +52,7 @@
         <span>Position</span><output id="cut-text"></output>
       </label>
     </section>
-    <section>
+    <section class="results">
       <h2><label for="color">Color by</label></h2>
       <select id="color">
         <option value="group">Group</option>

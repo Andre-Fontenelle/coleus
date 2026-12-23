@@ -15,7 +15,7 @@ use nastran_core::{
     SolveConfig, SolveMode,
 };
 use nastran_sol103::output::{flatbin, npy, op2};
-use nastran_sol103::viewer::{Card, SECTION_NAMES, TYPE_NAMES, Value};
+use nastran_sol103::viewer::{Card, RetainedModel, SECTION_NAMES, TYPE_NAMES, Value, ViewerData, ViewerHandle, ViewerSource};
 use nastran_sol103::{Sol103Result, SubcaseResult, viz};
 use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::create_exception;
@@ -372,13 +372,7 @@ impl PySol103Result {
     /// names of the `viewer_mesh_bytes` sections, and `model_key`, equal for results that share
     /// one model. Built on first use.
     fn viewer_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let data = py.detach(|| self.inner.viewer_data()).map_err(map_nastran_err)?;
-        let d = PyDict::new(py);
-        d.set_item("types", TYPE_NAMES)?;
-        d.set_item("sections", SECTION_NAMES)?;
-        d.set_item("properties", data.props.iter().map(|p| (p.card, p.pid)).collect::<Vec<_>>())?;
-        d.set_item("model_key", Arc::as_ptr(&data) as usize)?;
-        Ok(d)
+        viewer_info_to_py(py, py.detach(|| self.inner.viewer_data()).map_err(map_nastran_err)?)
     }
 
     /// Packed element table, grids and display topology (`ViewerData::pack` layout).
@@ -389,22 +383,8 @@ impl PySol103Result {
 
     /// Element, property and material values of element `eid`.
     fn element_info<'py>(&self, py: Python<'py>, eid: u32) -> PyResult<Bound<'py, PyDict>> {
-        let e = py
-            .detach(|| {
-                let Some(index) = self.inner.viewer_data()?.elem_index(eid) else { return Ok(None) };
-                self.inner.viewer.as_ref().map(|h| h.element_details(index)).transpose()
-            })
-            .map_err(map_nastran_err)?
-            .ok_or_else(|| PyKeyError::new_err(format!("no element with ID {eid}")))?;
-        let d = PyDict::new(py);
-        d.set_item("id", e.eid)?;
-        d.set_item("type", e.type_name)?;
-        d.set_item("pid", e.pid)?;
-        d.set_item("grids", e.grids)?;
-        d.set_item("values", rows_to_py(py, &e.element)?)?;
-        d.set_item("property", e.property.as_ref().map(|c| card_to_py(py, c)).transpose()?)?;
-        d.set_item("materials", e.materials.iter().map(|c| card_to_py(py, c)).collect::<PyResult<Vec<_>>>()?)?;
-        Ok(d)
+        let handle = self.inner.viewer.as_ref();
+        element_info_to_py(py, handle.ok_or_else(|| PyRuntimeError::new_err("the result does not keep its model"))?, eid)
     }
 
     /// IDs of all elements (ascending, rigid elements included): the rows of
@@ -480,6 +460,121 @@ impl PySol103Result {
         })
         .map_err(|e| PyIOError::new_err(e.to_string()))
     }
+}
+
+fn viewer_info_to_py(py: Python<'_>, data: Arc<ViewerData>) -> PyResult<Bound<'_, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("types", TYPE_NAMES)?;
+    d.set_item("sections", SECTION_NAMES)?;
+    d.set_item("properties", data.props.iter().map(|p| (p.card, p.pid)).collect::<Vec<_>>())?;
+    d.set_item("model_key", Arc::as_ptr(&data) as usize)?;
+    Ok(d)
+}
+
+fn element_info_to_py<'py>(py: Python<'py>, handle: &ViewerHandle, eid: u32) -> PyResult<Bound<'py, PyDict>> {
+    let e = py
+        .detach(|| handle.data()?.elem_index(eid).map(|index| handle.element_details(index)).transpose())
+        .map_err(map_nastran_err)?
+        .ok_or_else(|| PyKeyError::new_err(format!("no element with ID {eid}")))?;
+    let d = PyDict::new(py);
+    d.set_item("id", e.eid)?;
+    d.set_item("type", e.type_name)?;
+    d.set_item("pid", e.pid)?;
+    d.set_item("grids", e.grids)?;
+    d.set_item("values", rows_to_py(py, &e.element)?)?;
+    d.set_item("property", e.property.as_ref().map(|c| card_to_py(py, c)).transpose()?)?;
+    d.set_item("materials", e.materials.iter().map(|c| card_to_py(py, c)).collect::<PyResult<Vec<_>>>()?)?;
+    Ok(d)
+}
+
+/// Model of a `.bdf` file that was read but not solved, for `nastran_viewer.show`.
+#[pyclass(name = "RustModel", module = "_nastran_rs", frozen)]
+pub struct PyModel {
+    title: String,
+    warnings: Vec<String>,
+    skipped: Vec<(String, usize)>,
+    handle: ViewerHandle,
+}
+
+impl PyModel {
+    fn new(read: nastran_bdf::ModelOnly) -> Result<Self, NastranError> {
+        if read.model.grids.is_empty() {
+            return Err(NastranError::fatal_2101("IFP", "The file has no GRID cards."));
+        }
+        let params = read.model.params;
+        let source = ViewerSource::new(RetainedModel::Model(Arc::new(read.model)), &SolveConfig::default());
+        let handle = ViewerHandle::new(source, params);
+        handle.data()?; // so that a model that cannot be shown is rejected here
+        Ok(Self { title: read.title, warnings: read.warnings, skipped: read.skipped, handle })
+    }
+}
+
+#[pymethods]
+impl PyModel {
+    /// `TITLE` of the deck, or empty.
+    #[getter]
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    #[getter]
+    fn grid_ids<'py>(&self, py: Python<'py>) -> Bound<'py, PyArray1<u32>> {
+        self.handle.source().model().grids.ids.clone().into_pyarray(py)
+    }
+
+    /// `PARAM,WTMASS`.
+    #[getter]
+    fn wtmass(&self) -> f64 {
+        self.handle.params().wtmass
+    }
+
+    /// Bulk Data cards that are not supported, as `(name, number of cards)`.
+    #[getter]
+    fn skipped_cards(&self) -> Vec<(String, usize)> {
+        self.skipped.clone()
+    }
+
+    /// See `RustSol103Result.viewer_info`.
+    fn viewer_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        viewer_info_to_py(py, py.detach(|| self.handle.data()).map_err(map_nastran_err)?)
+    }
+
+    /// See `RustSol103Result.viewer_mesh_bytes`.
+    fn viewer_mesh_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let buf = py.detach(|| self.handle.data().map(|d| d.pack())).map_err(map_nastran_err)?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// Element, property and material values of element `eid`.
+    fn element_info<'py>(&self, py: Python<'py>, eid: u32) -> PyResult<Bound<'py, PyDict>> {
+        element_info_to_py(py, &self.handle, eid)
+    }
+
+    /// Warnings, mass properties (in input units, `None` if unknown) and unconnected grids.
+    fn checks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let c = py.detach(|| self.handle.model_checks()).map_err(map_nastran_err)?;
+        let d = PyDict::new(py);
+        d.set_item("warnings", self.warnings.iter().chain(&c.warnings).collect::<Vec<_>>())?;
+        d.set_item("mass", c.mass.as_ref().map(|g| g.total_mass))?;
+        d.set_item("cg", c.mass.as_ref().map(|g| g.cg))?;
+        d.set_item("inertia", c.mass.as_ref().map(|g| g.i_cg))?;
+        d.set_item("unconnected", c.unconnected)?;
+        Ok(d)
+    }
+}
+
+/// Read the model of a `.bdf` file without solving it. Constraints, loads and solution settings are
+/// not read, so it can be a deck for any solution.
+#[pyfunction]
+fn read_bdf_file(py: Python<'_>, path: std::path::PathBuf) -> PyResult<PyModel> {
+    py.detach(|| PyModel::new(nastran_bdf::parse_bdf_file_model(&path)?)).map_err(map_nastran_err)
+}
+
+/// `read_bdf_file` for a string (`base_dir` resolves relative `INCLUDE`).
+#[pyfunction]
+#[pyo3(signature = (content, *, base_dir = None))]
+fn read_bdf_str(py: Python<'_>, content: String, base_dir: Option<std::path::PathBuf>) -> PyResult<PyModel> {
+    py.detach(|| PyModel::new(nastran_bdf::parse_bdf_str_model(&content, base_dir.as_deref())?)).map_err(map_nastran_err)
 }
 
 /// Python handle on a Rust [`CancellationToken`]. Cancelling is cooperative: the solve stops
@@ -1058,11 +1153,14 @@ fn _nastran_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySol103Result>()?;
     m.add_class::<PySubcaseResult>()?;
     m.add_class::<PyCancellationToken>()?;
+    m.add_class::<PyModel>()?;
     m.add("SolveCancelled", m.py().get_type::<SolveCancelled>())?;
     m.add_function(wrap_pyfunction!(write_op2_subcases, m)?)?;
     m.add_function(wrap_pyfunction!(run_sol103, m)?)?;
     m.add_function(wrap_pyfunction!(run_bdf_file, m)?)?;
     m.add_function(wrap_pyfunction!(run_bdf_str, m)?)?;
+    m.add_function(wrap_pyfunction!(read_bdf_file, m)?)?;
+    m.add_function(wrap_pyfunction!(read_bdf_str, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(verify_numpy_abi3, m)?)?;
     m.add_function(wrap_pyfunction!(solve_spd_smoke, m)?)?;

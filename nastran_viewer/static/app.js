@@ -43,6 +43,8 @@ let latest = 0;
 const redraw = () => { dirty = true; };
 const relabel = () => { dirty = labelsStale = true; };
 const current = () => state.info.subcases[state.subcase];
+/** False for a model that was only read: it has no modes. */
+const isSolved = () => state.info !== null && current().solved;
 const isRigid = () => current().rigid[state.mode];
 
 // ---- loading ------------------------------------------------------------------------------
@@ -109,8 +111,10 @@ function showModes() {
   $("mode").replaceChildren(...frequencies.map((f, i) =>
     el("option", { value: i, textContent: `${i + 1}: ${short(f)} Hz${rigid[i] ? " (rigid body)" : ""}` })));
   state.mode = Math.min(state.mode, Math.max(0, frequencies.length - 1));
-  $("title").textContent = current().title || "SOL 103 viewer";
+  $("title").textContent = current().title || "NASTRAN viewer";
   $("subcase-text").textContent = $("subcase").selectedOptions[0].textContent;
+  for (const part of document.querySelectorAll(".results")) part.hidden = !isSolved();
+  $("save-gif").hidden = !isSolved();
   showOverview();
   showMode();
   loadChecks();
@@ -184,6 +188,8 @@ const togglePanel = (name) => openPanel($(name).hidden ? name : null);
 
 // ---- model checks ----------------------------------------------------------------------------
 
+/** In place of directions, for the grids of a model that was not solved. */
+const UNCONNECTED = "unconnected";
 /** AUTOSPC groups in which a translation has no stiffness, or a scalar point. */
 const isLoose = ([directions]) => directions === "" || /[123]/.test(directions);
 const MAX_LINKS = 24;
@@ -195,7 +201,7 @@ async function loadChecks() {
       const checks = await getJson(`/api/${subcase}/checks`);
       state.checks.set(subcase, checks);
       // Mark what probably is a mistake. Rotations can be missing at every grid of a solid model.
-      state.marked.set(subcase, new Set(checks.autospc.filter(isLoose).map(([directions]) => directions)));
+      state.marked.set(subcase, new Set([UNCONNECTED, ...checks.autospc.filter(isLoose).map(([directions]) => directions)]));
     } catch (e) {
       if (subcase === state.subcase) $("checks-list").replaceChildren(el("p", { textContent: `Not available: ${e.message}` }));
       return;
@@ -220,11 +226,11 @@ function showChecks() {
   const group = ([directions, ids]) => {
     const input = el("input", { type: "checkbox", checked: marked.has(directions), title: "Mark these grids on the model" });
     input.onchange = () => { marked[input.checked ? "add" : "delete"](directions); showMarks(); };
-    const name = directions === "" ? "Scalar points" : [...directions].map((d) => (d < 4 ? `T${d}` : `R${d - 3}`)).join(" ");
+    const name = directions === "" ? "Scalar points" : directions === UNCONNECTED ? "Mark on the model" : [...directions].map((d) => (d < 4 ? `T${d}` : `R${d - 3}`)).join(" ");
     const count = `${ids.length} ${directions === "" ? "point" : "grid"}${ids.length === 1 ? "" : "s"}`;
     const row = directions === "" ? el("label", {}, el("span", { textContent: name }), count)
       : el("label", {}, input, el("span", { textContent: name }), count);
-    const loose = isLoose([directions]);
+    const loose = isLoose([directions]) || directions === UNCONNECTED;
     const links = !loose ? [] : ids.slice(0, MAX_LINKS).map((id) => (directions === "" ? el("span", { textContent: ` ${id} ` })
       : el("button", { type: "button", textContent: id, title: `Select grid ${id} and zoom in on it`, onclick: () => goTo({ grid: state.mesh.gridIndex.get(id) }) })));
     if (loose && ids.length > MAX_LINKS) links.push(` and ${ids.length - MAX_LINKS} more`);
@@ -232,8 +238,6 @@ function showChecks() {
   };
   const loose = c.autospc.filter(isLoose), usual = c.autospc.filter((g) => !isLoose(g));
   const what = c.autospc_fixed ? "fixed by AUTOSPC" : "left free (AUTOSPC is off)";
-  const showCg = el("input", { type: "checkbox", checked: state.showCg });
-  showCg.onchange = () => { state.showCg = showCg.checked; redraw(); };
   const rigid = current().rigid.filter(Boolean).length;
 
   $("checks-list").replaceChildren(
@@ -249,6 +253,29 @@ function showChecks() {
       text(`Usual for grids of solids, rods and flat shells; ${what}.`, "note"),
       el("ul", {}, ...usual.map(group)),
     ] : []),
+    ...(c.unconnected?.length ? [
+      heading("Unconnected grids"),
+      text("No element uses these, apart from masses. Usual for orientation points.", "note"),
+      el("ul", {}, group([UNCONNECTED, c.unconnected])),
+    ] : []),
+    ...(c.skipped?.length ? [
+      heading("Cards not shown"),
+      list(c.skipped.map(([name, count]) => [name, String(count)])),
+    ] : []),
+    ...(c.mass === null ? [] : massRows(c)),
+    ...(isSolved() ? [
+      heading("Modes"),
+      list([["Rigid-body modes", String(rigid)], ["All modes found", c.modes_verified ? "yes, verified" : "not verified"]]),
+    ] : []),
+  );
+}
+
+/** Mass, center of gravity and inertia, for the checks panel. */
+function massRows(c) {
+  const heading = (textContent) => el("h2", { textContent });
+  const showCg = el("input", { type: "checkbox", checked: state.showCg });
+  showCg.onchange = () => { state.showCg = showCg.checked; redraw(); };
+  return [
     heading("Mass"),
     list([
       [c.wtmass === 1 ? "Total" : "Total, before WTMASS", c.mass],
@@ -261,9 +288,7 @@ function showChecks() {
       el("thead", {}, el("tr", {}, ...["", "X", "Y", "Z"].map((textContent) => el("th", { textContent })))),
       el("tbody", {}, ...c.inertia.map((row, k) => el("tr", {}, el("th", { textContent: "XYZ"[k] }),
         ...row.map((v) => el("td", { textContent: inertia(v), title: num(v) })))))),
-    heading("Modes"),
-    list([["Rigid-body modes", String(rigid)], ["All modes found", c.modes_verified ? "yes, verified" : "not verified"]]),
-  );
+  ];
 }
 
 /** Marks the chosen groups on the model while the panel is open. */
@@ -272,14 +297,15 @@ function showMarks() {
   const checks = state.checks.get(state.subcase);
   if (!state.mesh || !checks) return;
   const marked = state.marked.get(state.subcase);
-  const groups = $("checks").hidden ? [] : checks.autospc.filter(([directions]) => directions !== "" && marked.has(directions));
+  const all = [...checks.autospc, [UNCONNECTED, checks.unconnected ?? []]];
+  const groups = $("checks").hidden ? [] : all.filter(([directions]) => directions !== "" && marked.has(directions));
   view.setMarks(groups.flatMap(([, ids]) => ids.map((id) => state.mesh.gridIndex.get(id))));
 }
 
 /** The usual symbol, at the undeformed position, also through the model. */
 function drawCg(ctx) {
   const checks = state.checks.get(state.subcase);
-  if ($("checks").hidden || !state.showCg || !checks) return;
+  if ($("checks").hidden || !state.showCg || !checks?.cg) return;
   if (!inWindow(point.fromArray(checks.cg.map((v, k) => v - state.mesh.center[k])))) return;
   const ratio = window.devicePixelRatio, r = 8 * ratio;
   const x = ((point.x + 1) / 2) * ctx.canvas.width, y = ((1 - point.y) / 2) * ctx.canvas.height;
@@ -524,7 +550,7 @@ async function select(hit) {
     hit.details = details;
     showInfo();
     // Energies may have been computed since this mode was loaded, for instance from Python.
-    if (!state.energy) {
+    if (!state.energy && isSolved()) {
       const { subcase, mode } = state;
       const energy = await loadEnergy(subcase, mode, false);
       if (energy && !state.energy && subcase === state.subcase && mode === state.mode) {
@@ -610,7 +636,7 @@ function showInfo() {
     head(`${m.types[m.elem_type[e]]} #${m.elem_ids[e]}`),
     list([
       ["Grids", grids], ["Property ID", prop === NONE ? "none" : String(m.properties[prop][1])],
-      [`Strain energy, mode ${state.mode + 1}`, energyRow(e)],
+      ...(isSolved() ? [[`Strain energy, mode ${state.mode + 1}`, energyRow(e)]] : []),
       ...(isDrawn(e) ? [] : [["Not drawn", "inside the model"]]),
     ]),
     ...cards,
@@ -964,7 +990,7 @@ function resize() {
 const GIF_FRAMES = 40; // per cycle; a multiple of 4
 const GIF_SIZE = 1200; // pixels, of the longer side at most
 
-const fileName = (extension) => `subcase-${current().id}-mode-${state.mode + 1}.${extension}`;
+const fileName = (extension) => !isSolved() ? `model.${extension}` : `subcase-${current().id}-mode-${state.mode + 1}.${extension}`;
 
 /** Shows `text` on a button, and its own text again after a while if `done`. */
 function tell(button, text, done = false) {
@@ -1097,7 +1123,7 @@ const lookFrom = (direction) => { flight = null; view.view(direction); relabel()
 
 /** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
 const COMMANDS = [
-  { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: hasMesh, run: () => togglePanel("overview") },
+  { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved(), run: () => togglePanel("overview") },
   { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: hasMesh, run: () => togglePanel("checks") },
   { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && !isRigid(), run: findHighestEnergy },
   { title: "Next mode", keys: "Mod+ArrowRight", available: () => state.info !== null && state.mode < current().frequencies.length - 1, run: () => setMode(state.mode + 1) },

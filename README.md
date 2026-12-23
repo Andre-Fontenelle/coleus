@@ -479,19 +479,24 @@ deformed_positions = positions + 0.1 * mode0_disp
 
 ## Interactive Viewer (`nastran_viewer`)
 
-The wheel includes a browser-based viewer for the Rust solver's results. It needs no extra packages and works offline.
+The wheel includes a browser-based viewer for `.bdf` models and for the Rust solver's results. It needs no extra packages and works offline.
 
 ```python
 import _nastran_rs, nastran_viewer
 
-nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))   # blocks until Ctrl-C
+nastran_viewer.show("wing.bdf")                             # the model only, without solving it
+nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))   # with its modes; both block until Ctrl-C
 
 viewer = nastran_viewer.show(results, block=False)          # returns at once
 print(viewer.url)
 viewer.close()
 ```
 
-`show` takes one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
+`show` takes the path of a `.bdf` file, one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
+
+Given a `.bdf` file, the viewer shows the model without anything that needs modes. The deck can be for any solution and does not have to be ready to run: constraints, loads and solution settings are not read. The model checks list undefined grids, properties and materials, unconnected grids, and the cards that are not shown, along with the mass properties. For a model in memory, pass `_nastran_rs.read_bdf_str(text)`.
+
+With results it has all of these:
 
 - **Mode**: pick it from the list, or step with the arrow buttons or Ctrl+Left / Ctrl+Right (Cmd on a Mac).
 - **Commands**: press Cmd+K (Ctrl+K on Windows and Linux) for a list of commands, and type to filter it. Type an ID to select that grid or element and zoom in on it (`12`, `grid 12`, `CQUAD4 12`), or `mode 7` to go to a mode. The mode overview and model checks open from here.

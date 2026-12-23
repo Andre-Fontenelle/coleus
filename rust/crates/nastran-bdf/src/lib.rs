@@ -35,7 +35,7 @@ use nastran_core::{
 
 use crate::case_control::{CaseControlBlock, apply_param, parse_case_control};
 use crate::lexer::{
-    RawCard, lex_deck, parse_dof_comps, parse_nastran_f64, parse_nastran_i32, parse_nastran_u32,
+    LexedDeck, RawCard, lex_deck, parse_dof_comps, parse_nastran_f64, parse_nastran_i32, parse_nastran_u32,
     parse_opt_f64, parse_some_f64, read_file_lines_with_includes, read_str_lines_with_includes,
 };
 
@@ -50,6 +50,76 @@ pub fn parse_bdf_str(content: &str, base_dir: Option<&Path>) -> Result<DeckReque
     let lines = read_str_lines_with_includes(content, base_dir)?;
     parse_lines_to_deck(&lines)
 }
+
+/// The model of a deck that is only looked at, not solved.
+#[derive(Clone, Debug)]
+pub struct ModelOnly {
+    /// `TITLE` of the deck, or empty.
+    pub title: String,
+    pub model: Model,
+    pub warnings: Vec<String>,
+    /// Bulk Data cards that are not supported, with the number of each, by name.
+    pub skipped: Vec<(String, usize)>,
+}
+
+/// Read only what describes the model. Constraints, loads and solution settings are left out, so
+/// decks for other solutions, or with an incomplete setup, can be read as well.
+pub fn parse_bdf_file_model(path: &Path) -> Result<ModelOnly, NastranError> {
+    parse_lines_to_model(&read_file_lines_with_includes(path)?)
+}
+
+/// [`parse_bdf_file_model`] for a string, with `INCLUDE` relative to `base_dir`.
+pub fn parse_bdf_str_model(content: &str, base_dir: Option<&Path>) -> Result<ModelOnly, NastranError> {
+    parse_lines_to_model(&read_str_lines_with_includes(content, base_dir)?)
+}
+
+fn parse_lines_to_model(lines: &[(usize, String)]) -> Result<ModelOnly, NastranError> {
+    const SOLUTION_ONLY: [&str; 10] = [
+        "EIGRL", "SPC", "SPC1", "SPCADD", "MPC", "MPCADD", "SUPORT", "SUPORT1", "OMIT", "OMIT1",
+    ];
+    // The only parameters that change the mass properties or are shown with them.
+    const PARAMS: [&str; 3] = ["WTMASS", "COUPMASS", "GRDPNT"];
+    let is_param = |name: &str| PARAMS.contains(&name.trim().to_ascii_uppercase().as_str());
+
+    let mut lexed = lex_deck(lines)?;
+    lexed.warnings.clear(); // about the choice of solution
+    lexed.bulk_cards.retain(|c| match c.name.as_str() {
+        "PARAM" => c.fields.first().is_some_and(|n| is_param(n)),
+        name => !SOLUTION_ONLY.contains(&name),
+    });
+    let command = |l: &str| l.split(['=', ' ', ',', '\t']).next().unwrap_or("").to_ascii_uppercase();
+    let above_subcases = lexed.case_control_lines.iter().take_while(|(_, l)| command(l) != "SUBCASE");
+    lexed.case_control_lines = above_subcases
+        .filter(|(_, l)| match command(l).as_str() {
+            "TITLE" => l.contains('='),
+            "PARAM" => l.split([',', ' ']).filter(|t| !t.is_empty()).nth(1).is_some_and(is_param),
+            _ => false,
+        })
+        .cloned()
+        .collect();
+    let has_title = lexed.case_control_lines.iter().any(|(_, l)| command(l) == "TITLE");
+
+    let mut deck = lexed_to_deck(lexed)?;
+    let mut skipped: std::collections::BTreeMap<String, usize> = Default::default();
+    deck.parse_warnings.retain(|w| {
+        let name = w.strip_prefix(UNSUPPORTED_CARD).and_then(|rest| rest.split('\'').next());
+        if let Some(name) = name {
+            *skipped.entry(name.to_string()).or_default() += 1;
+        }
+        name.is_none()
+    });
+    let mut model = deck.base_model;
+    model.params = deck.subcases[0].params;
+    Ok(ModelOnly {
+        title: if has_title { deck.title } else { String::new() },
+        model,
+        warnings: deck.parse_warnings,
+        skipped: skipped.into_iter().collect(),
+    })
+}
+
+/// Start of the warning about a Bulk Data card that is not supported; its name in quotes follows.
+const UNSUPPORTED_CARD: &str = "Skipping unsupported Bulk Data card '";
 
 /// Convenience helper: parse a single-subcase `.bdf` file directly into a [`Model`].
 pub fn parse_bdf_file_single(path: &Path) -> Result<Model, NastranError> {
@@ -189,7 +259,10 @@ fn expand_spc1_ranges(
 }
 
 fn parse_lines_to_deck(lines: &[(usize, String)]) -> Result<DeckRequest, NastranError> {
-    let lexed = lex_deck(lines)?;
+    lexed_to_deck(lex_deck(lines)?)
+}
+
+fn lexed_to_deck(lexed: LexedDeck) -> Result<DeckRequest, NastranError> {
     let cc = parse_case_control(&lexed.case_control_lines)?;
 
     let mut warnings = lexed.warnings;
@@ -1169,7 +1242,7 @@ fn parse_bulk_card(
         }
         other => {
             warnings.push(format!(
-                "Skipping unsupported Bulk Data card '{other}' at line {}.",
+                "{UNSUPPORTED_CARD}{other}' at line {}.",
                 card.line_no
             ));
         }

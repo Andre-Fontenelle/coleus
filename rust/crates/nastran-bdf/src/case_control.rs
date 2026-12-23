@@ -270,6 +270,8 @@ pub fn parse_case_control(lines: &[(usize, String)]) -> Result<ParsedCaseControl
         if matches!(cmd, "TITLE" | "SUBTITLE" | "LABEL") {
             continued = false;
         }
+        // `AUTOSPC` alone means YES.
+        let rhs = rhs.or((cmd == "AUTOSPC").then_some("YES"));
         let Some(rhs_raw) = rhs else {
             if action == Action::Select {
                 return fatal(&format!("{cmd} needs '=' and a value."));
@@ -342,8 +344,15 @@ pub fn parse_case_control(lines: &[(usize, String)]) -> Result<ParsedCaseControl
                 }
             }
             "AUTOSPC" => {
-                if lhs_up.contains('(') || !matches!(rhs_up.as_str(), "YES" | "NO") {
-                    return fatal("only AUTOSPC = YES or NO is supported here. Use PARAM,EPZERO for the tolerance.");
+                // The print and punch options do not change the solution; all others do.
+                let options = lhs_up[lhs_cmd.len()..].trim();
+                let options = match options.strip_prefix('(') {
+                    Some(o) => o.strip_suffix(')'),
+                    None => options.is_empty().then_some(""),
+                };
+                let harmless = |o: &str| matches!(o.trim(), "" | "PRINT" | "NOPRINT" | "PUNCH" | "NOPUNCH");
+                if !options.is_some_and(|o| o.split(',').all(harmless)) || !matches!(rhs_up.as_str(), "YES" | "NO") {
+                    return fatal("only AUTOSPC = YES or NO is supported here, with no options but (NO)PRINT and (NO)PUNCH. Use PARAM,EPZERO for the tolerance.");
                 }
                 target.param_overrides.insert("AUTOSPC".into(), rhs_up);
             }

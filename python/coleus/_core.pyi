@@ -145,8 +145,11 @@ class Sol103Result:
         """Element type names, properties, mesh section names and `model_key`."""
     def viewer_mesh_bytes(self) -> bytes:
         """Packed element table, grids and display topology."""
-    def element_info(self, eid: int) -> dict[str, Any]:
-        """Element, property and material values of element `eid`; `KeyError` if there is none."""
+    def element_info(self, eid: int, *, card: str | None = None) -> dict[str, Any]:
+        """Element, property and material values of element `eid`; `KeyError` if there is none.
+
+        `card`, such as "CONM2", tells apart elements with the same ID.
+        """
     def write_f06(self, path: _StrPath) -> None:
         """Write the full `.f06` report (summary + all eigenvectors) to `path`."""
     def write_npy(self, path: _StrPath) -> list[Path]:
@@ -236,8 +239,11 @@ class Model:
         """Element type names, properties, mesh section names and `model_key`."""
     def viewer_mesh_bytes(self, settings: dict[str, Any] | None = None) -> bytes:
         """Packed element table, grids and display topology."""
-    def element_info(self, eid: int, settings: dict[str, Any] | None = None) -> dict[str, Any]:
-        """Element, property and material values of element `eid`; `KeyError` if there is none."""
+    def element_info(self, eid: int, settings: dict[str, Any] | None = None, *, card: str | None = None) -> dict[str, Any]:
+        """Element, property and material values of element `eid`; `KeyError` if there is none.
+
+        `card`, such as "CONM2", tells apart elements with the same ID.
+        """
     def materials(self, settings: dict[str, Any] | None = None) -> list[str]:
         """Titles of all materials, such as `"MAT1 3"`."""
     def properties(self, settings: dict[str, Any] | None = None) -> list[str]:
@@ -368,7 +374,7 @@ class SweepResult:
         """Element type names, properties, mesh section names and `model_key`."""
     def viewer_mesh_bytes(self) -> bytes:
         """Packed element table, grids and display topology."""
-    def element_info(self, eid: int, *index: int) -> dict[str, Any]:
+    def element_info(self, eid: int, *index: int, card: str | None = None) -> dict[str, Any]:
         """Element, property and material values of element `eid` at a point."""
     def viewer_basis(self) -> NDArray[np.float32]:
         """`(n_basis, 3 * n_grids)` Basic translations of the shapes that all modes are made of."""

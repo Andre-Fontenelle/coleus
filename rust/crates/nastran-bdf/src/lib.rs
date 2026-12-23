@@ -23,7 +23,7 @@
 pub mod case_control;
 pub mod lexer;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -131,6 +131,44 @@ fn parse_lines_to_model(lines: &[(usize, String)]) -> Result<ModelOnly, NastranE
 
 /// Start of the warning about a Bulk Data card that is not supported; its name in quotes follows.
 const UNSUPPORTED_CARD: &str = "Skipping unsupported Bulk Data card '";
+
+/// Names the IDs that a `CONM2` or a rigid element shares with an element of another kind. MSC
+/// Nastran runs such decks, but the clash is often a mistake from merging files.
+fn shared_ids_warning(m: &Model) -> Option<String> {
+    const MAX: usize = 10;
+    let mut by_id: BTreeMap<u32, Vec<&str>> = BTreeMap::new();
+    let special = (m.conm2s.iter().map(|e| (e.eid, "CONM2")))
+        .chain(m.rbe2s.iter().map(|e| (e.eid, "RBE2")))
+        .chain(m.rbars.iter().map(|e| (e.eid, "RBAR")))
+        .chain(m.rbe3s.iter().map(|e| (e.eid, "RBE3")));
+    for (id, card) in special {
+        by_id.entry(id).or_default().push(card);
+    }
+    let structural = (m.cbars.iter().map(|e| (e.eid, "CBAR")))
+        .chain(m.cbeams.iter().map(|e| (e.eid, "CBEAM")))
+        .chain(m.crods.iter().map(|e| (e.eid, if e.pid.is_some() { "CROD" } else { "CONROD" })))
+        .chain(m.celas.iter().map(|e| (e.eid, if e.pid.is_some() { "CELAS1" } else { "CELAS2" })))
+        .chain(m.cbushes.iter().map(|e| (e.eid, "CBUSH")))
+        .chain(m.cquad4s.iter().map(|e| (e.eid, "CQUAD4")))
+        .chain(m.ctria3s.iter().map(|e| (e.eid, "CTRIA3")))
+        .chain(m.csolids.iter().map(|e| (e.eid, e.kind.card_name())));
+    for (id, card) in structural {
+        if let Some(cards) = by_id.get_mut(&id) {
+            cards.insert(0, card);
+        }
+    }
+    let shared: Vec<String> =
+        by_id.iter().filter(|(_, c)| c.len() > 1).map(|(id, c)| format!("{id} ({})", c.join(", "))).collect();
+    let more = match shared.len() {
+        0 => return None,
+        n if n > MAX => format!(" and {} more", n - MAX),
+        _ => String::new(),
+    };
+    Some(format!(
+        "Elements of different types share an ID: {}{more}. All of them are used, but check that this is not a numbering mistake.",
+        shared[..shared.len().min(MAX)].join(", ")
+    ))
+}
 
 /// Convenience helper: parse a single-subcase `.bdf` file directly into a [`Model`].
 pub fn parse_bdf_file_single(path: &Path) -> Result<Model, NastranError> {
@@ -390,6 +428,8 @@ fn lexed_to_deck(lexed: LexedDeck) -> Result<DeckRequest, NastranError> {
             }
         }
     }
+
+    warnings.extend(shared_ids_warning(&base));
 
     if let Some(r) = cc.rigid.as_deref() {
         match r {
@@ -1490,6 +1530,48 @@ mod tests {
         assert!((parse_nastran_f64("-2.5+3").unwrap() - (-2500.0)).abs() < 1e-12);
         assert!((parse_nastran_f64("1.5D-4").unwrap() - 1.5e-4).abs() < 1e-18);
         assert!((parse_nastran_f64("2.1+11").unwrap() - 2.1e11).abs() < 1.0);
+    }
+
+    #[test]
+    fn star_of_a_large_field_card_may_stand_apart_from_its_name() {
+        let line = |f0: &str, a: &str, b: &str, c: &str, d: &str| format!("{f0:<8}{a:<16}{b:<16}{c:<16}{d:<16}*\n");
+        for name in ["GRID*", "GRID   *", "GRID  *"] {
+            let bulk = format!("{}*       .5\n", line(name, "7", "", "1.25", "-3."));
+            let m = parse_bdf_str(&format!("SOL 103\nCEND\nBEGIN BULK\n{bulk}ENDDATA\n"), None).unwrap().base_model;
+            assert_eq!((&m.grids.ids[..], m.grids.x[0], m.grids.y[0], m.grids.z[0]), (&[7][..], 1.25, -3.0, 0.5), "{name}");
+        }
+    }
+
+    #[test]
+    fn shared_element_ids_are_named_in_one_warning() {
+        let shared = |bulk: &str| {
+            let d = parse_bdf_str(&format!("SOL 103\nCEND\nMETHOD = 1\nBEGIN BULK\nEIGRL,1,,,1\n{bulk}ENDDATA\n"), None).unwrap();
+            let found: Vec<String> = d.parse_warnings.iter().filter(|w| w.contains("share an ID")).cloned().collect();
+            found
+        };
+        let base = "CONROD,7,1,2,1,1.-4\nCONM2,8,1,,2.\nRBE2,9,1,123,2\n";
+        assert!(shared(base).is_empty());
+        let w = shared(&format!("{base}RBE2,7,1,123,3\nCONM2,9,2,,1.\nCONM2,7,2,,1.\n"));
+        assert!(w.len() == 1 && w[0].contains("ID: 7 (CONROD, CONM2, RBE2), 9 (CONM2, RBE2)."), "{w:?}");
+        let many: String = (1..=12).map(|i| format!("CONROD,{i},1,2,1,1.-4\nCONM2,{i},1,,2.\n")).collect();
+        let w = shared(&many);
+        assert!(w.len() == 1 && w[0].contains("10 (CONROD, CONM2) and 2 more.") && !w[0].contains("11 ("), "{w:?}");
+    }
+
+    #[test]
+    fn autospc_in_case_control() {
+        let parse = |case: &str| {
+            let bulk = "PARAM,AUTOSPC,NO\nEIGRL,1,,,1\nGRID,1,,0.,0.,0.\n";
+            let d = parse_bdf_str(&format!("SOL 103\nCEND\n{case}\nMETHOD = 1\nBEGIN BULK\n{bulk}ENDDATA\n"), None)?;
+            Ok::<_, NastranError>(d.subcases[0].params.autospc)
+        };
+        for on in ["AUTOSPC", "Autospc(noprint)", "AUTOSPC (NOPRINT, PUNCH) = YES", "AUTOSPC(PRINT)=YES", "AUTOSPC = YES"] {
+            assert!(parse(on).unwrap(), "{on}");
+        }
+        assert!(!parse("AUTOSPC(NOPRINT) = NO").unwrap() && !parse("TITLE = x").unwrap());
+        for bad in ["AUTOSPC(EPS=1.-6) = YES", "AUTOSPC(MPC) = YES", "AUTOSPC(NOPRINT, ZERO)", "AUTOSPC NO", "AUTOSPC = MAYBE", "AUTOSPC(NOPRINT"] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

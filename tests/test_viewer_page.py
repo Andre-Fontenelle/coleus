@@ -425,6 +425,17 @@ def test_going_to_an_id_works_after_a_reload_of_an_animated_model(show, tmp_path
     assert page.evaluate(camera) != before
 
 
+def test_elements_that_share_an_id_are_told_apart(show) -> None:
+    deck = SHELLS.replace("ENDDATA", "CONM2,101,13,,5.\nENDDATA")
+    page = show(coleus.read_bdf_str(deck))
+    for card in ("CONM2", "CQUAD4"):
+        select(page, f"{card} #101")
+        settled(page)
+        assert page.evaluate("nastranViewer.state.selection.details.type") == card
+        assert ("Element M" in panel(page)) == (card == "CONM2")
+    assert page.errors == []
+
+
 # V7, medium; reviewers' A9. After assigning a property to solids, the faces between the groups were still those of
 # the old property. Trigger: assign a property to an element inside a block, and hide the rest: nothing was drawn,
 # though the list said that the group has 1 element. Cause: the faces were only worked out again by the next solve.

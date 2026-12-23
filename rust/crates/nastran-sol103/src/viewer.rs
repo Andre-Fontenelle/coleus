@@ -585,8 +585,13 @@ impl ViewerData {
         }
     }
 
-    pub fn elem_index(&self, eid: u32) -> Option<usize> {
-        self.elem_ids.binary_search(&eid).ok()
+    /// Index of the element `eid`. A `CONM2` or a rigid element can have the ID of another
+    /// element: `card`, such as "CONM2", tells which one is meant. Without it, it is the first.
+    pub fn elem_index(&self, eid: u32, card: Option<&str>) -> Option<usize> {
+        let first = self.elem_ids.partition_point(|&id| id < eid);
+        (first..self.elem_ids.len())
+            .take_while(|&e| self.elem_ids[e] == eid)
+            .find(|&e| card.is_none_or(|c| TYPE_NAMES[self.elem_type[e] as usize] == c))
     }
 
     /// All arrays in one little-endian buffer: `u32` header `[magic, version, n_sections, 0]`,

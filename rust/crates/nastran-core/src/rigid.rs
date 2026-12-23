@@ -172,27 +172,17 @@ fn expand_rbar(rb: &Rbar, frames: &GridFrames) -> Result<Vec<MpcEquation>, Nastr
     Ok(dofs(cma, cmb).into_iter().map(equation).collect())
 }
 
-/// Rejects a rigid element that shares its ID with another element. This has to come before
-/// the expansion, after which the IDs are gone.
-fn check_rigid_ids(model: &Model) -> Result<(), NastranError> {
-    let duplicate = |id: u32| NastranError::fatal_2101("IFP", format!("Duplicate element ID {id} (rigid element)."));
+/// Rejects two rigid elements with the same ID. Sharing one with an element of another kind is
+/// allowed, as in MSC Nastran.
+pub fn check_rigid_ids(model: &Model) -> Result<(), NastranError> {
     let rigid = model.rbe2s.iter().map(|e| e.eid).chain(model.rbars.iter().map(|e| e.eid));
     let mut ids = HashSet::new();
     for id in rigid.chain(model.rbe3s.iter().map(|e| e.eid)) {
         if !ids.insert(id) {
-            return Err(duplicate(id));
+            return Err(NastranError::fatal_2101("IFP", format!("Duplicate element ID {id} (rigid element).")));
         }
     }
-    let mut others = (model.cbars.iter().map(|e| e.eid))
-        .chain(model.cbeams.iter().map(|e| e.eid))
-        .chain(model.crods.iter().map(|e| e.eid))
-        .chain(model.celas.iter().map(|e| e.eid))
-        .chain(model.cbushes.iter().map(|e| e.eid))
-        .chain(model.cquad4s.iter().map(|e| e.eid))
-        .chain(model.ctria3s.iter().map(|e| e.eid))
-        .chain(model.csolids.iter().map(|e| e.eid))
-        .chain(model.conm2s.iter().map(|e| e.eid));
-    others.find(|id| ids.contains(id)).map_or(Ok(()), |id| Err(duplicate(id)))
+    Ok(())
 }
 
 /// Expand every `RBE2` / `RBAR` / `RBE3` of `model` into MPC equations (dependent term first).

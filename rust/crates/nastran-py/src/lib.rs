@@ -383,10 +383,12 @@ impl PySol103Result {
         Ok(PyBytes::new(py, &buf))
     }
 
-    /// Element, property and material values of element `eid`.
-    fn element_info<'py>(&self, py: Python<'py>, eid: u32) -> PyResult<Bound<'py, PyDict>> {
+    /// Element, property and material values of element `eid`. `card`, such as "CONM2", tells
+    /// apart elements with the same ID.
+    #[pyo3(signature = (eid, *, card = None))]
+    fn element_info<'py>(&self, py: Python<'py>, eid: u32, card: Option<&str>) -> PyResult<Bound<'py, PyDict>> {
         let handle = self.inner.viewer.as_ref();
-        element_info_to_py(py, handle.ok_or_else(|| PyRuntimeError::new_err("the result does not keep its model"))?, eid)
+        element_info_to_py(py, handle.ok_or_else(|| PyRuntimeError::new_err("the result does not keep its model"))?, eid, card)
     }
 
     /// IDs of all elements (ascending, rigid elements included): the rows of
@@ -473,11 +475,11 @@ fn viewer_info_to_py(py: Python<'_>, data: Arc<ViewerData>) -> PyResult<Bound<'_
     Ok(d)
 }
 
-fn element_info_to_py<'py>(py: Python<'py>, handle: &ViewerHandle, eid: u32) -> PyResult<Bound<'py, PyDict>> {
+fn element_info_to_py<'py>(py: Python<'py>, handle: &ViewerHandle, eid: u32, card: Option<&str>) -> PyResult<Bound<'py, PyDict>> {
     let e = py
-        .detach(|| handle.data()?.elem_index(eid).map(|index| handle.element_details(index)).transpose())
+        .detach(|| handle.data()?.elem_index(eid, card).map(|index| handle.element_details(index)).transpose())
         .map_err(map_nastran_err)?
-        .ok_or_else(|| PyKeyError::new_err(format!("no element with ID {eid}")))?;
+        .ok_or_else(|| PyKeyError::new_err(format!("no {} with ID {eid}", card.unwrap_or("element"))))?;
     let d = PyDict::new(py);
     d.set_item("id", e.eid)?;
     d.set_item("type", e.type_name)?;
@@ -716,14 +718,15 @@ impl PyModel {
     }
 
     /// Element, property and material values of element `eid`, with `settings` as for `solve`.
-    #[pyo3(signature = (eid, settings = None))]
+    #[pyo3(signature = (eid, settings = None, *, card = None))]
     fn element_info<'py>(
         &self,
         py: Python<'py>,
         eid: u32,
         settings: Option<&Bound<'py, PyDict>>,
+        card: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        element_info_to_py(py, &self.handle_with(settings)?, eid)
+        element_info_to_py(py, &self.handle_with(settings)?, eid, card)
     }
 
     /// Titles of all materials, such as "MAT1 3", with `settings` as for `solve`.
@@ -1181,11 +1184,17 @@ impl PySweepResult {
     }
 
     /// Element, property and material values of element `eid` at a point.
-    #[pyo3(signature = (eid, *index))]
-    fn element_info<'py>(&self, py: Python<'py>, eid: u32, index: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyDict>> {
+    #[pyo3(signature = (eid, *index, card = None))]
+    fn element_info<'py>(
+        &self,
+        py: Python<'py>,
+        eid: u32,
+        index: &Bound<'py, PyTuple>,
+        card: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
         let edits = self.inner.edits(self.point(index)?);
         let source = self.inner.source().with_values(&edits).map_err(PyValueError::new_err)?;
-        element_info_to_py(py, &ViewerHandle::new(source, ModelParams::default()), eid)
+        element_info_to_py(py, &ViewerHandle::new(source, ModelParams::default()), eid, card)
     }
 
     /// `(n_basis, 3 n_grids)` Basic translations of the shapes that all modes are made of.

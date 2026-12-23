@@ -17,7 +17,7 @@ async function request(url, options) {
 }
 
 /** With the `revision` of the state in `/api/info` that a request counts on. Its error is `outdated` if there is a newer one. */
-const at = (url, revision) => (revision ? `${url}?revision=${revision}` : url);
+const at = (url, revision) => (revision ? `${url}${url.includes("?") ? "&" : "?"}revision=${revision}` : url);
 
 export const getJson = async (url, revision) => connected((await request(at(url, revision))).json());
 export const postJson = async (url, body, revision) => connected((await request(at(url, revision), { method: "POST", body: body && JSON.stringify(body) })).json());

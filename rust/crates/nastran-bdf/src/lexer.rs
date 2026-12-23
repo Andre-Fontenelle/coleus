@@ -384,7 +384,8 @@ fn assemble_bulk_cards(bulk_slice: &[(usize, String)]) -> Result<Vec<RawCard>, N
             }
         } else {
             // New parent card
-            let name = f0.trim_end_matches('*').to_ascii_uppercase();
+            // The `*` may stand anywhere after the name in field 1, as in `GRID   *`.
+            let name = f0.trim_end_matches('*').trim_end().to_ascii_uppercase();
             let card_idx = cards.len();
             cards.push(RawCard {
                 name,

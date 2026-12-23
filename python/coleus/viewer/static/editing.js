@@ -129,7 +129,7 @@ export function elementOptions(typed) {
   const listed = (e) => cardCommand(`${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`);
   if (typed.trim()) return (app.matches(typed) ?? []).filter((m) => m.hit.element !== undefined).map((m) => listed(m.hit.element));
   const selected = state.selection?.element;
-  const changed = state.info.model.edited.filter((t) => /^(C|RB)/.test(t)).slice(0, MAX_LISTED).map((t) => mesh.elem_ids.indexOf(Number(t.split(" ")[1])));
+  const changed = state.info.model.edited.filter((t) => /^(C|RB)/.test(t)).slice(0, MAX_LISTED).flatMap((t) => app.matches(t) ?? []).map((m) => m.hit.element);
   return [...new Set([...(selected === undefined ? [] : [selected]), ...changed])].filter((e) => e >= 0).map(listed).concat(resetCards);
 }
 

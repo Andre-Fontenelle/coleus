@@ -331,13 +331,18 @@ Mode 3 of `bscw` is in-plane rotation held only by drilling stiffness: it scales
 
 These are the first MSC effective mass references. MSC divides by the mass left after constrained DOFs are removed (`A-SET RIGID BODY MASS MATRIX`). Dividing the solver's effective mass by total mass gives lower fractions: for `blade000` the ratio is 0.9241, which equals 0.879091 / 0.951292. After that scaling the four-digit fractions agree on `blade000` and `blade050`, and within 0.004 on `boom`. On the satellite the totals over 100 modes agree within 0.001, but single modes differ because close modes change order.
 
-### 11. Input that MSC accepts and the parser does not
+### 11. Input that MSC accepts and the parser did not (fixed)
 
-| Input | Decks | Effect here |
+| Input | Decks | Effect before |
 |---|---|---|
 | `CONM2` or rigid element sharing an ID with another element | `bscw`, `ha144ds`, `pazy_delft_rigid` | Fatal 2101, duplicate element ID |
 | `AUTOSPC(NOPRINT)` with no `=` | `bscw` | Fatal 2101 |
 | Large-field `GRID` with the `*` in column 8 | `esp_wing` | Card skipped with a warning |
+
+All three are now read, and these four decks run without the edits they needed, with the same frequencies.
+
+- A `CONM2` or a rigid element may share its ID with an element of another kind. The solver gives a warning that names the shared IDs, as they are often a mistake from merging files. Two masses, two rigid elements or two structural elements with the same ID are still fatal, since no deck here shows MSC accepting that.
+- `AUTOSPC` alone means `YES`. `PRINT`, `NOPRINT`, `PUNCH` and `NOPUNCH` are accepted and have no effect: the solver still reports what it constrains. Options that change the solution, such as `EPS` or `MPC`, are still fatal.
 
 ### Not explained
 
@@ -416,8 +421,7 @@ The guard `audit2_c18_rigid_shear_keeps_plate_accuracy` allowed 0.5% on the 16 x
 
 ## Next steps
 
-1. Accept the inputs in finding 11.
-2. Find why mode 8 stays about 5% low on the rigid rod and both rigid-tip Pazy wings.
-3. Compare drilling stiffness on a second mesh before changing it (finding 9).
-4. Find why the two mirrors are 0.1% to 0.6% low.
-5. Add `GRDSET`, `ASET`, `PBARL`, `PBEAML` and `CONM1` support.
+1. Find why mode 8 stays about 5% low on the rigid rod and both rigid-tip Pazy wings.
+2. Compare drilling stiffness on a second mesh before changing it (finding 9).
+3. Find why the two mirrors are 0.1% to 0.6% low.
+4. Add `GRDSET`, `ASET`, `PBARL`, `PBEAML` and `CONM1` support.

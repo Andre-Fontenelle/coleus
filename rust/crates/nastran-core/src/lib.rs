@@ -24,7 +24,7 @@ pub use model::{
     Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbar, Rbe2, Rbe3, Rbe3Group,
     ShellOrient, SolidKind, SubcaseSpec,
 };
-pub use rigid::{expand_rigid_elements, model_with_rigid_mpcs};
+pub use rigid::{check_rigid_ids, expand_rigid_elements, model_with_rigid_mpcs};
 pub use uset::{ResolvedGeometry, USetTable, build_geometry_and_uset};
 
 macro_rules! define_set_index {

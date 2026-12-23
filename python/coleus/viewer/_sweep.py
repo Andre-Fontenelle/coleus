@@ -75,10 +75,10 @@ class SweepPoint:
         s = self._sweep
         return (s.coefficients[self._index, mode] @ s.basis).astype("<f4").tobytes()
 
-    def element_info(self, eid: int) -> dict[str, Any]:
+    def element_info(self, eid: int, *, card: str | None = None) -> dict[str, Any]:
         if self._sweep.live is None:
             return {"id": eid, "type": "", "values": [], "property": None, "materials": []}
-        return self._sweep.live.element_info(eid, *self._sweep.position(self._index))
+        return self._sweep.live.element_info(eid, *self._sweep.position(self._index), card=card)
 
     @property
     def strain_energy_ready(self) -> bool:

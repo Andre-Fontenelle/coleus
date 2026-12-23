@@ -219,6 +219,20 @@ def test_element_info(solved) -> None:
             json.dumps(res.element_info(eid), allow_nan=False)
 
 
+def test_elements_that_share_an_id() -> None:
+    deck = (DECKS / "viewer_shells.bdf").read_text().replace("ENDDATA", "CONM2,101,13,,5.\nRBE2,101,13,123,12\nENDDATA")
+    model = coleus.read_bdf_str(deck)
+    assert [model.element_info(101, card=c)["type"] for c in (None, "CONM2", "RBE2")] == ["CQUAD4", "CONM2", "RBE2"]
+    with pytest.raises(KeyError, match="CBAR"):
+        model.element_info(101, card="CBAR")
+    heavier = {"cards": {"CONM2 101": {"M": 7.0}}}
+    assert dict(model.element_info(101, heavier, card="CONM2")["values"])["M"] == 7.0
+    with coleus.viewer.show(model, block=False, open_browser=False) as viewer:
+        api = viewer.url + "api/0/element/101"
+        assert json.loads(get(api)[2])["type"] == "CQUAD4"
+        assert json.loads(get(api + "?card=CONM2&revision=0,0")[2])["type"] == "CONM2"
+
+
 # --- grids -------------------------------------------------------------------------------------
 
 def test_grid_coordinates_in_cp_and_basic(solved) -> None:

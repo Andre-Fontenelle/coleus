@@ -16,7 +16,7 @@
 
 Whereas the educational Python solver only handled `CBAR` + `CONM2` and stored every dense element matrix in a Python list, the production Rust `nastran-elements` crate supports a full structural element library **and** is strictly **matrix-free / streaming**:
 
-1. **Deterministic Element Registry (`collect_elements`)**: Collects all elements across every type (`CBAR`, `CONM2`, `CBEAM`, `CROD`, `CELAS`, `CBUSH`, `CQUAD4`, `CTRIA3`, `CSolid`), sorts them by ascending external element ID (`eid`), and rejects duplicate element IDs across *all* elements (including `RBE2`/`RBE3`, which share NASTRAN's element-ID namespace).
+1. **Deterministic Element Registry (`collect_elements`)**: Collects all elements across every type (`CBAR`, `CONM2`, `CBEAM`, `CROD`, `CELAS`, `CBUSH`, `CQUAD4`, `CTRIA3`, `CSolid`), sorts them by ascending external element ID (`eid`), and rejects duplicate IDs among the structural elements, among the `CONM2`, and among the rigid elements. IDs may be shared between these three kinds, as in MSC Nastran.
 2. **Coordinate-Frame Block Transformation**: Every element builds its local stiffness $k_{\text{loc}}$ and mass $m_{\text{loc}}$ in its natural/element frame, then transforms them into its attached grids' displacement (`CD`) frames via a single congruence:
    $$k_{cd} = T^T k_{\text{loc}} T, \qquad m_{cd} = T^T m_{\text{loc}} T, \qquad T = \operatorname{blkdiag}(R_e) \, L(\text{offset}) \, \operatorname{blkdiag}(T_{cd})$$
    Grouping offsets (`WA`/`WB`, shell warping rigid links, `CBUSH` spring offsets) into $T$ guarantees **exact rigid-body invariance**: a rigid displacement field produces zero strain energy to machine precision.
@@ -125,7 +125,7 @@ if coupmass > 0 {
 | **Anisotropic solid (`MAT9`) with a blank `CORDM`** | Codes disagree on the default axes: Altair OptiStruct documents the basic system, Autodesk Nastran the element system. | Uses the basic system and warns (`element_quality_warnings`). `CORDM = -1` (element system) is rejected as not implemented. The MSC default was not checked in its guide. |
 | **`MAT9` that is not positive definite** | Negative or singular stiffness. | Rejected with `FATAL 2101 (EMG)`. |
 | **Shells with variable corner thicknesses** | Silently dropping corner thicknesses or failing on `PCOMP` where corner thickness doesn't apply. | `PSHELL` averages corner thicknesses and emits a warning (`element_quality_warnings`); `PCOMP` ignores corner thicknesses with an explicit warning. |
-| **Duplicate element IDs across element types (including `RBE2`/`RBE3`)** | Corrupts element force/stress maps and nondeterministic assembly order. | `collect_elements` builds a unified `HashSet<u32>` across all structural elements and `RBE2`/`RBE3` and rejects any collision as `FATAL 2101 (IFP)`. |
+| **Duplicate element IDs** (a `CONM2` or rigid element may share one with an element of another kind, as in MSC) | Corrupts element force/stress maps and nondeterministic assembly order. | `collect_elements` rejects a collision within each of the three kinds as `FATAL 2101 (IFP)`. Only structural elements have forces and stresses, so the maps stay unambiguous. |
 
 ---
 

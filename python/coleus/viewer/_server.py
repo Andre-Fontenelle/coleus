@@ -741,10 +741,12 @@ class _Handler(BaseHTTPRequestHandler):
         if what == "element":
             if arg >= 2**32:
                 raise KeyError(f"no element with ID {arg}")
+            # A mass or a rigid element can have the ID of another element.
+            card = parse_qs(url.query).get("card", [None])[0]
             # The values as they are now and, if they may have changed since, those of the results.
-            info = model.element_info(arg, settings) if model else res.element_info(arg)
+            info = model.element_info(arg, settings, card=card) if model else res.element_info(arg, card=card)
             if model and _is_solved(res) and solved_with != settings:
-                info["solved"] = res.element_info(arg)
+                info["solved"] = res.element_info(arg, card=card)
             if model:
                 info["users"] = {c["title"]: self.server.solver.users(c["title"], settings) for c in info["materials"]}
             return self._send_json(info)

@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use nastran_core::{GIdx, Mat1, Model, ModelParams, NastranError, PRod, PSolid, ResolvedGeometry, USetTable};
+use nastran_core::{GIdx, Mat1, Model, ModelParams, NastranError, PRod, PSolid, ResolvedGeometry, USetTable, check_rigid_ids};
 
 use crate::line::{
     ElemMatrices, cbeam_forces, cbeam_matrices, cbush_forces, cbush_matrices, celas_force,
@@ -41,12 +41,13 @@ pub enum OutputKind {
     None,
 }
 
-/// All elements of `model` sorted by element ID; rejects duplicate element IDs
-/// (including `RBE2`/`RBAR`/`RBE3`, which share the element-ID space).
+/// All elements of `model` sorted by element ID; rejects duplicate element IDs.
+///
+/// As in MSC Nastran, a `CONM2` or a rigid element may have the ID of an element of another of
+/// these three kinds. Of elements with the same ID, the `CONM2` comes last.
 pub fn collect_elements(model: &Model) -> Result<Vec<(u32, ElemRef)>, NastranError> {
     let mut v: Vec<(u32, ElemRef)> = Vec::new();
     v.extend(model.cbars.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::CBar(i))));
-    v.extend(model.conm2s.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::Conm2(i))));
     v.extend(model.cbeams.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::CBeam(i))));
     v.extend(model.crods.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::CRod(i))));
     v.extend(model.celas.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::CElas(i))));
@@ -54,19 +55,15 @@ pub fn collect_elements(model: &Model) -> Result<Vec<(u32, ElemRef)>, NastranErr
     v.extend(model.cquad4s.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::CQuad4(i))));
     v.extend(model.ctria3s.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::CTria3(i))));
     v.extend(model.csolids.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::CSolid(i))));
+    v.extend(model.conm2s.iter().enumerate().map(|(i, e)| (e.eid, ElemRef::Conm2(i))));
     v.sort_by_key(|(eid, _)| *eid);
-    let mut seen: HashSet<u32> = HashSet::with_capacity(v.len());
-    for (eid, _) in &v {
-        if !seen.insert(*eid) {
+    let mut seen: HashSet<(bool, u32)> = HashSet::with_capacity(v.len());
+    for (eid, er) in &v {
+        if !seen.insert((matches!(er, ElemRef::Conm2(_)), *eid)) {
             return Err(NastranError::fatal_2101("IFP", format!("Duplicate element ID {eid}.")));
         }
     }
-    let rigid = model.rbe2s.iter().map(|r| r.eid).chain(model.rbars.iter().map(|r| r.eid));
-    for eid in rigid.chain(model.rbe3s.iter().map(|r| r.eid)) {
-        if !seen.insert(eid) {
-            return Err(NastranError::fatal_2101("IFP", format!("Duplicate element ID {eid} (rigid element).")));
-        }
-    }
+    check_rigid_ids(model)?;
     Ok(v)
 }
 

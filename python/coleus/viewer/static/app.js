@@ -440,9 +440,9 @@ async function select(given) {
   redraw();
   showInfo();
   if (hit?.element === undefined) return;
-  const eid = state.mesh.elem_ids[hit.element];
+  const { elem_ids: ids, elem_type: type, types } = state.mesh;
   try {
-    const details = await getJson(`/api/${subcase}/element/${eid}`, state.info.revision);
+    const details = await getJson(`/api/${subcase}/element/${ids[hit.element]}?card=${types[type[hit.element]]}`, state.info.revision);
     if (state.selection !== hit) return;
     Object.assign(hit, { details, subcase });
     showInfo();
@@ -558,9 +558,11 @@ function matches(typed) {
   const out = [];
   const grid = mesh.gridIndex.get(id);
   if (grid !== undefined && ["", "G", "GRID"].includes(kind)) out.push({ name: `Grid #${id}`, hit: { grid } });
-  const element = mesh.elem_ids.indexOf(id);
-  const type = element < 0 ? null : mesh.types[mesh.elem_type[element]];
-  if (type && ["", "E", "ELEMENT", type].includes(kind)) out.push({ name: `${type} #${id}`, hit: { element } });
+  // The IDs ascend. A mass or a rigid element can have the ID of another element.
+  for (let element = mesh.elem_ids.indexOf(id); element >= 0 && mesh.elem_ids[element] === id; element++) {
+    const type = mesh.types[mesh.elem_type[element]];
+    if (["", "E", "ELEMENT", type].includes(kind)) out.push({ name: `${type} #${id}`, hit: { element } });
+  }
   return out;
 }
 

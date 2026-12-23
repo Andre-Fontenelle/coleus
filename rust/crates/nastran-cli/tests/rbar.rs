@@ -71,27 +71,26 @@ fn rbar_that_is_not_valid_stops_the_run() {
     }
 }
 
-/// Rigid elements are expanded before the elements are collected, so a solve used to accept
-/// an ID that one of them shares with another element.
+/// MSC Nastran runs decks in which a rigid element or a `CONM2` has the ID of another element
+/// (NASA's BSCW, the Pazy wing with a rigid tip, HA144DS). Two of the same kind are an error.
 #[test]
-fn rigid_elements_cannot_share_an_id_with_another_element() {
-    let rigid = |id: u32| {
-        [
-            format!("RBE2,{id},6,123456,11\n"),
-            format!("RBAR,{id},6,11,123456\n"),
-            format!("RBE3,{id},,11,123456,1.,123456,6\n"),
-        ]
-    };
-    for card in rigid(901) {
-        assert!(try_solve(&card, DENSE).is_ok(), "{card}");
-    }
+fn rigid_elements_and_masses_can_share_an_id_with_another_element() {
     // 1 is a CBAR and 90 a CONM2.
     for id in [1, 90] {
-        for card in rigid(id) {
-            let e = try_solve(&card, DENSE).err().expect(&card).to_string();
-            assert!(e.contains(&format!("Duplicate element ID {id} ")), "{card} {e}");
-        }
+        assert_same(&format!("RBE2,{id},6,123456,11\n"), "RBE2,901,6,123456,11\n");
+        assert_same(&format!("RBAR,{id},6,11,123456\n"), "RBAR,901,6,11,123456\n");
+        assert_same(&format!("RBE3,{id},,11,123456,1.,123456,6\n"), "RBE3,901,,11,123456,1.,123456,6\n");
     }
-    let two = "RBE2,901,6,123456,11\nGRID,60,,2.,0.,0.\nRBAR,901,16,60,123456\n";
-    assert!(try_solve(two, DENSE).err().unwrap().to_string().contains("Duplicate element ID 901 "));
+    let link = "RBE2,901,6,123456,11\n";
+    assert_same(&format!("{link}CONM2,1,16,,3.\n"), &format!("{link}CONM2,91,16,,3.\n"));
+
+    let third = "GRID,60,,2.,0.,0.\n";
+    for (cards, id) in [
+        (format!("{link}{third}RBAR,901,16,60,123456\n"), 901),
+        (format!("{link}CONM2,90,16,,3.\n"), 90),
+        (format!("{link}CROD,1,1,1,2\nPROD,2,1,1.-4\n"), 1),
+    ] {
+        let e = try_solve(&cards, DENSE).err().expect(&cards).to_string();
+        assert!(e.contains(&format!("Duplicate element ID {id}")), "{cards} {e}");
+    }
 }

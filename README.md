@@ -15,65 +15,35 @@ The repository contains:
 
 ---
 
-## Requirements
+## Installation
 
-| Component | Requirement |
+```bash
+python -m pip install coleus
+```
+
+This needs CPython 3.10 or newer, and also installs NumPy. Free-threaded builds (`3.13t`, `3.14t`) are not supported yet.
+
+| Platform | What `pip` installs |
 | :--- | :--- |
-| **Python** | Standard CPython `>= 3.10` (3.10–3.13+; free-threaded builds `3.13t`/`3.14t` are not yet supported) |
-| **Rust** | `rustc` / `cargo` `>= 1.85` (Rust 2024 edition) |
-| **C toolchain** | Required to build vendored METIS (`metis-sys`): Xcode Command Line Tools on macOS, `gcc` / `build-essential` on Linux, or MSVC Build Tools on Windows |
-| **Python build tool** | `maturin>=1.8,<2.0` |
-| **Python runtime deps** | `numpy>=1.26` |
-| **Optional deps** | `scipy>=1.12` (for the reference solver, `sol103_beam.py`), `h5py>=3.10` (for HDF5 output via `coleus.io`), `pyNastran` (for reading `.op2` files in Python) |
+| **Linux x86-64**, glibc 2.28 or newer (Ubuntu 20.04, Debian 10, RHEL 8, ...) | Prebuilt wheel |
+| **Windows x86-64** | Prebuilt wheel |
+| **macOS**, Linux ARM, Alpine and others | Builds from source, which needs [Rust and a C compiler](#building-from-source) and takes a few minutes |
 
----
-
-## Building and Installing
-
-Create and activate a virtual environment first:
+To also read and write HDF5 files with `coleus.io`, which needs `h5py`:
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate        # macOS / Linux
-# .venv\Scripts\Activate.ps1     # Windows (PowerShell)
-python -m pip install --upgrade pip
+python -m pip install "coleus[io]"
 ```
 
-### Option 1: Development install with `maturin` (recommended for local work)
+### Quick Start
 
-Install `maturin` and runtime dependencies, then compile and install `coleus` directly into the active virtual environment:
+```python
+import coleus
 
-```bash
-python -m pip install "maturin>=1.8,<2.0" "numpy>=1.26"
-# Optional: add h5py for HDF5 export via coleus.io
-python -m pip install "h5py>=3.10"
+subcases = coleus.run_bdf_file("model.bdf")   # one entry per SUBCASE
+print(subcases[0].result.frequencies_hz)
 
-maturin develop --release
-```
-
-> Use `--release` for normal usage and benchmarks; debug builds are significantly slower for sparse factorization and Lanczos iterations.
-
-### Option 2: Build a portable `abi3` wheel and install it
-
-This matches the CI release workflow and builds a single `cp310-abi3` wheel compatible with CPython 3.10+:
-
-```bash
-python -m pip install "maturin>=1.8,<2.0"
-maturin build --release --out dist
-python -m pip install --force-reinstall dist/*.whl
-```
-
-### Option 3: Install via `pip`
-
-```bash
-# Core extension + numpy
-python -m pip install .
-
-# With HDF5 I/O extra (h5py)
-python -m pip install ".[io]"
-
-# With all development, server, and test dependencies
-python -m pip install ".[dev]"
+coleus.viewer.show(subcases)                  # the mode shapes in the browser, until Ctrl-C
 ```
 
 ### Verify the Installation
@@ -401,7 +371,7 @@ for k, eid in enumerate(data["oes_eids"]):
 
 ### 6. HDF5 (`.h5`, Multi-Subcase, Compressed, Double Precision)
 
-HDF5 output is implemented on the Python side in `coleus.io` using `h5py` (so the core Rust wheel never links `libhdf5`). Install `h5py` via `pip install ".[io]"` or `pip install h5py`.
+HDF5 output is implemented on the Python side in `coleus.io` using `h5py` (so the core Rust wheel never links `libhdf5`). Install `h5py` with `pip install "coleus[io]"` or `pip install h5py`.
 
 `coleus.io.write_hdf5` accepts:
 - a `list[SubcaseResult]` directly from `run_bdf_file` / `run_bdf_str`,
@@ -642,6 +612,42 @@ coleus.io.write_hdf5(subcases, out_dir / "beam.h5", compression="gzip")
   - Rigid elements: `RBE2`, `RBAR` (independent DOFs at one end or split between both), `RBE3`
 - **Constraints, reduction & eigensolver**: `SPC`, `SPC1` (`THRU`), `SPCADD`, `MPC`, `MPCADD`, `OMIT`, `OMIT1` (`THRU`), `SUPORT`, `SUPORT1`, `EIGRL`.
 - **Parameters (`PARAM`)**: `AUTOSPC`, `EPZERO`, `GRDPNT`, `WTMASS`, `COUPMASS`, `K6ROT`.
+
+---
+
+## Building from Source
+
+| Component | Requirement |
+| :--- | :--- |
+| **Rust** | `rustc` / `cargo` `>= 1.85` (Rust 2024 edition) |
+| **C compiler** | For the vendored METIS (`metis-sys`): Xcode Command Line Tools on macOS, `gcc` / `build-essential` on Linux, or MSVC Build Tools on Windows |
+
+`pip` gets everything else, including `maturin`. Clone the repository, then create and activate a virtual environment:
+
+```bash
+git clone https://github.com/Andre-Fontenelle/coleus.git
+cd coleus
+python3 -m venv .venv
+source .venv/bin/activate        # macOS / Linux
+# .venv\Scripts\Activate.ps1     # Windows (PowerShell)
+```
+
+To only use the package, run `python -m pip install .`.
+
+To work on it, install the development, server and test dependencies too. After each change to the Rust code, compile it again with `maturin`:
+
+```bash
+python -m pip install -e ".[dev]"
+maturin develop --release
+```
+
+> Use `--release` for normal usage and benchmarks; debug builds are slower.
+
+To build a wheel for CPython 3.10 and newer, as the release workflow does:
+
+```bash
+maturin build --release --out dist
+```
 
 ---
 

@@ -2,17 +2,26 @@
 
 export const NONE = 0xffffffff;
 
+/** A failed connection gets a message of its own. The browser throws a TypeError for it, as for mistakes in the page. */
+const connected = (promise) => promise.catch((e) => {
+  throw e instanceof TypeError ? new Error("The viewer is no longer running.") : e;
+});
+
 async function request(url, options) {
-  const res = await fetch(url, options);
+  const res = await connected(fetch(url, options));
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
-    throw new Error(body.error ?? `${url}: HTTP ${res.status}`);
+    throw Object.assign(new Error(body.error ?? `${url}: HTTP ${res.status}`), { outdated: res.status === 409 });
   }
   return res;
 }
 
-export const getJson = async (url) => (await request(url)).json();
-export const postJson = async (url, body) => (await request(url, { method: "POST", body: body && JSON.stringify(body) })).json();
+/** With the `revision` of the state in `/api/info` that a request counts on. Its error is `outdated` if there is a newer one. */
+const at = (url, revision) => (revision ? `${url}?revision=${revision}` : url);
+
+export const getJson = async (url, revision) => connected((await request(at(url, revision))).json());
+export const postJson = async (url, body, revision) => connected((await request(at(url, revision), { method: "POST", body: body && JSON.stringify(body) })).json());
+const getBuffer = async (url, revision) => connected((await request(at(url, revision))).arrayBuffer());
 
 /** Whether two meshes from `loadMesh` are the same in every number. */
 export const sameMesh = (a, b) => JSON.stringify(a.properties) === JSON.stringify(b.properties) && Object.keys(a).every((key) =>
@@ -57,10 +66,10 @@ function addFaces(mesh) {
 }
 
 /** Mesh arrays, plus positions relative to the model center (small enough for `float32`). */
-export async function loadMesh(subcase) {
+export async function loadMesh(subcase, revision) {
   const [tables, buf] = await Promise.all([
-    getJson(`/api/${subcase}/tables`),
-    request(`/api/${subcase}/mesh`).then((r) => r.arrayBuffer()),
+    getJson(`/api/${subcase}/tables`, revision),
+    getBuffer(`/api/${subcase}/mesh`, revision),
   ]);
   const mesh = decodeMesh(buf, tables.sections);
   mesh.types = tables.types;
@@ -91,8 +100,8 @@ export async function loadMesh(subcase) {
 }
 
 /** Translations scaled to a peak magnitude of 1, as `[x, y, z, magnitude]` per grid. */
-export async function loadMode(subcase, mode) {
-  const raw = new Float32Array(await (await request(`/api/${subcase}/mode/${mode}`)).arrayBuffer());
+export async function loadMode(subcase, mode, revision) {
+  const raw = new Float32Array(await getBuffer(`/api/${subcase}/mode/${mode}`, revision));
   const n = raw.length / 3;
   let peak = 0;
   for (let i = 0; i < n; i++) peak = Math.max(peak, Math.hypot(raw[3 * i], raw[3 * i + 1], raw[3 * i + 2]));
@@ -110,10 +119,10 @@ export async function loadMode(subcase, mode) {
 }
 
 /** Percentage of the mode's strain energy per element, or null if not computed yet. */
-export async function loadEnergy(subcase, mode, compute) {
-  const res = await request(`/api/${subcase}/energy/${mode}${compute ? "?compute" : ""}`);
+export async function loadEnergy(subcase, mode, compute, revision) {
+  const res = await request(`${at(`/api/${subcase}/energy/${mode}`, revision)}${compute ? "&compute" : ""}`);
   if (res.status === 204) return null;
-  const buf = await res.arrayBuffer();
+  const buf = await connected(res.arrayBuffer());
   const percent = new Float32Array(buf, 8);
   let max = 0;
   for (const v of percent) if (v > max) max = v;

@@ -61,6 +61,7 @@ class SweepPoint:
         self.title = sweep.data["title"]
         self.frequencies_hz = np.array(point["frequencies"])
         self.is_rigid_body = np.array(point["rigid"], bool)
+        self.is_negative_eig = (self.frequencies_hz == 0) & ~self.is_rigid_body
         self.n_modes = len(self.frequencies_hz)
 
     def viewer_info(self) -> dict[str, Any]:
@@ -96,6 +97,7 @@ class Sweep:
         self._lock = threading.Lock()
         self._latest: tuple[int, Any] | None = None
         self._running: tuple[int, Any] | None = None
+        self._wanted: int | None = None
 
     @classmethod
     def of(cls, sweep: Any) -> Sweep:
@@ -134,12 +136,15 @@ class Sweep:
             raise ValueError("a saved sweep has no strain energies")
         import _nastran_rs
 
+        self._wanted = index
         running = self._running
         if running and running[0] != index:
             running[1].cancel()  # the page has moved on
         with self._lock:
             if (known := self.known_result(index)) is not None:
                 return known
+            if self._wanted != index:  # it moved on while this was waiting
+                raise _nastran_rs.SolveCancelled("another point is wanted")
             token = _nastran_rs.CancellationToken()
             self._running = (index, token)
             try:

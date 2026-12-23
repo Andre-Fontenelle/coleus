@@ -35,6 +35,7 @@ dev = [
     "uvicorn",
     "httpx",
     "h5py>=3.10",
+    "playwright>=1.66",
 ]
 # HDF5 output is written on the Python side (nastran_io.write_hdf5) via h5py.
 io = [

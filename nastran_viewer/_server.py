@@ -1,9 +1,12 @@
 """Local HTTP server behind `nastran_viewer.show`."""
 from __future__ import annotations
 
+import contextlib
 import json
 import re
+import socket
 import socketserver
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -48,6 +51,10 @@ _PROPERTY_OF = {
 _FAMILY = {"PCOMP": "PSHELL"}
 
 
+class Outdated(Exception):
+    """The page does not know the present settings or results."""
+
+
 class Solver:
     """Solves the model being shown, in the background, at the request of the page.
 
@@ -64,6 +71,9 @@ class Solver:
         self.edited: list[str] = []
         self.incomplete: dict[str, list[str]] = {}
         self.solved_with: dict[str, Any] | None = None
+        self._closed = False
+        # How often the settings and the results have changed, for pages to tell whether they are up to date.
+        self.revision = (0, 0)
         # None if the results being shown are from different runs or a sweep.
         self.model: Any = None if server.sweep else server.subcases[0].result
         if self.model is not None and _is_solved(self.model):
@@ -98,6 +108,13 @@ class Solver:
             "can_reload": self.model is not None and self.model.path is not None,
         }
 
+    def shown(self, revision: tuple[int, ...] | None, with_settings: bool) -> tuple[list[Subcase], Any, dict[str, Any], Any]:
+        """Subcases, model, settings and those of the results, for a page that knows `revision`."""
+        with self._lock:
+            if revision and (revision[1] != self.revision[1] or with_settings and revision != self.revision):
+                raise Outdated("The model was changed meanwhile.")
+            return self._server.subcases, self.model, self.settings, self.solved_with
+
     def _edited(self) -> list[str]:
         """Cards with changed values, their own or those of a material."""
         out: set[str] = set()
@@ -116,11 +133,16 @@ class Solver:
             return []
         deck = self.model.values_of(titles)
         properties = {(_FAMILY.get(card, card), int(pid)): f"{card} {pid}" for card, pid in map(str.split, self.properties)}
-        return [
-            (int(eid), properties[_PROPERTY_OF.get(card, "PSOLID"), int(now.get(title, deck[title]["PID"]))])
-            for title in titles
-            for card, eid in [title.split()]
-        ]
+        out = []
+        for title in titles:
+            card, eid = title.split()
+            family, pid = _PROPERTY_OF.get(card, "PSOLID"), int(now.get(title, deck[title]["PID"]))
+            # The one in the deck may not be defined.
+            out.append((int(eid), properties.get((family, pid), f"{family} {pid}")))
+        return out
+
+    def has_regrouped_solids(self) -> bool:
+        return any(title.startswith("PSOLID ") for _, title in self._regrouped())
 
     def card(self, title: str) -> list[dict[str, Any]]:
         """A card and the materials it refers to, with each value as it is now and in the deck."""
@@ -164,7 +186,7 @@ class Solver:
         import _nastran_rs
 
         with self._lock:
-            if self.model is None or self._token is not None or self.solved_with == self.settings:
+            if self._closed or self.model is None or self._token is not None or self.solved_with == self.settings:
                 return
             self._token = _nastran_rs.CancellationToken()
             self.status = {"state": "running", "fraction": 0.0}
@@ -177,9 +199,19 @@ class Solver:
             if self._token is not None:
                 self._token.cancel()
 
-    def change(self, settings: dict[str, Any]) -> None:
+    def close(self) -> None:
+        """Cancel, and do not solve again."""
+        self._closed = True
+        self.cancel()
+
+    def change(self, settings: dict[str, Any], revision: tuple[int, ...] | None = None) -> None:
         """Replace the settings that differ from the deck. They count from the next solve on."""
         with self._lock:
+            if revision and revision[0] != self.revision[0]:
+                raise Outdated(
+                    "The model was changed meanwhile, for instance in another page, so this change was not made. "
+                    "The present values are shown now."
+                )
             if self.model is None:
                 raise ValueError("the results are from different runs")
             self.model.validate(settings)
@@ -196,6 +228,7 @@ class Solver:
                 self.settings["cards"] = cards
             if added:
                 self.settings["added"] = added
+            self.revision = (self.revision[0] + 1, self.revision[1])
             self.edited = self._edited()
             self.incomplete = self.model.incomplete(self.settings)
             self._list_cards()
@@ -214,6 +247,7 @@ class Solver:
             self._server.subcases = [Subcase(1, "", self.model, path.name)]
             self.settings, self.edited, self.incomplete, self.solved_with = {}, [], {}, None
             self.status = {"state": "idle"}
+            self.revision = (self.revision[0] + 1, self.revision[1] + 1)
             self._list_cards()
 
     def _run(self, model: Any, settings: dict[str, Any], token: Any) -> None:
@@ -233,6 +267,7 @@ class Solver:
         with self._lock:
             if subcases is not None:
                 self._server.subcases, self.solved_with = subcases, settings
+                self.revision = (self.revision[0], self.revision[1] + 1)
             self._token = None
             self.status = status
 
@@ -248,12 +283,32 @@ class ViewerServer(ThreadingHTTPServer):
         self.files = {f"/{p.name}": p for p in STATIC.iterdir() if p.suffix in CONTENT_TYPES}
         self.files["/"] = self.files["/index.html"]
         self.files.update({f"/vendor/{p.name}": p for p in VENDOR.iterdir() if p.suffix == ".js"})
+        self._connections: set[socket.socket] = set()
         super().__init__(("127.0.0.1", 0), _Handler)
 
     def server_bind(self) -> None:
         # HTTPServer looks up the host name here, which can take seconds and is not needed.
         socketserver.TCPServer.server_bind(self)
         self.server_name, self.server_port = "127.0.0.1", self.server_address[1]
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        self._connections.add(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request: Any) -> None:
+        self._connections.discard(request)
+        super().shutdown_request(request)
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        if not isinstance(sys.exc_info()[1], ConnectionError):  # the page or the viewer was closed
+            super().handle_error(request, client_address)
+
+    def server_close(self) -> None:
+        super().server_close()
+        # Browsers keep their connections, which would still be answered.
+        for connection in list(self._connections):
+            with contextlib.suppress(OSError):
+                connection.shutdown(socket.SHUT_RDWR)
 
 
 def _mass_percent(r: Any) -> list[list[float | None]]:
@@ -279,10 +334,19 @@ def _inertia(r: Any) -> list[list[float]]:
     return tensor.tolist()
 
 
+def _unstable(r: Any) -> np.ndarray:
+    """Modes with a negative eigenvalue, apart from round-off of rigid-body modes. Their frequency is 0."""
+    negative = np.asarray(getattr(r, "is_negative_eig", []), bool)
+    return negative & ~np.asarray(r.is_rigid_body, bool) if negative.size else negative
+
+
 def _checks(r: Any) -> dict[str, Any]:
     """Warnings, mass properties and the directions AUTOSPC found without stiffness."""
     plain = re.compile(r"^USER WARNING \(GPSP/AUTOSPC\): Free .* was auto-constrained into s-set\.$")
     warnings = [w for w in r.warnings if not plain.match(w)]  # those are in `autospc`, with less repetition
+    if modes := (np.flatnonzero(_unstable(r)) + 1).tolist():
+        what = f"Mode {modes[0]} is" if len(modes) == 1 else f"{len(modes)} modes, from mode {modes[0]} on, are"
+        warnings.insert(0, f"{what} unstable (negative eigenvalue). Look for a negative stiffness.")
     directions: dict[int, str] = {}
     for gid, comp, _ in r.autospc_dofs:
         directions[gid] = directions.get(gid, "") + str(comp)
@@ -298,7 +362,7 @@ def _checks(r: Any) -> dict[str, Any]:
         "autospc": sorted(groups.items()),
         "mass": r.total_mass_input_units,
         "wtmass": r.wtmass,
-        "cg": np.asarray(r.gpwg_cg).tolist(),
+        "cg": np.asarray(r.gpwg_cg).tolist() if r.total_mass_input_units > 1e-15 else None,
         "inertia": _inertia(r),
         "modes_verified": r.sturm_status == "VERIFIED",
     }
@@ -323,12 +387,23 @@ def _model_checks(r: Any, settings: dict[str, Any]) -> dict[str, Any]:
     """What `_checks` reports, as far as it needs no solution, and the grids that are not connected."""
     checks = r.checks(settings)
     missing = [f"{name}: {n} not shown, as this type is not supported." for name, n in r.skipped_cards if _ELEMENT.match(name)]
+    if checks["mass"] is not None and checks["mass"] <= 1e-15:
+        checks["cg"] = None
     return {
         **checks,
         "warnings": missing + [_plain(w) for w in checks["warnings"]],
         "skipped": [(name, n) for name, n in r.skipped_cards if not _ELEMENT.match(name)],
         "autospc": [],
     }
+
+
+def _revision(query: str) -> tuple[int, ...] | None:
+    """The one that a page sends with a request, as in `?revision=2,1`."""
+    given = parse_qs(query).get("revision")
+    if given is None:
+        return None
+    settings, results = map(int, given[0].split(","))
+    return settings, results
 
 
 def _info(subcases: list[Subcase], solver: Solver) -> dict[str, Any]:
@@ -346,10 +421,11 @@ def _info(subcases: list[Subcase], solver: Solver) -> dict[str, Any]:
                 "solved": _is_solved(r),
                 "frequencies": r.frequencies_hz.tolist() if _is_solved(r) else [],
                 "rigid": r.is_rigid_body.tolist() if _is_solved(r) else [],
+                "unstable": _unstable(r).tolist() if _is_solved(r) else [],
                 "mass_percent": _mass_percent(r) if hasattr(r, "effective_mass") else [],
             }
         )
-    return {"subcases": out, "model": solver.info()}
+    return {"revision": solver.revision, "subcases": out, "model": solver.info()}
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -388,20 +464,31 @@ class _Handler(BaseHTTPRequestHandler):
         if self.headers.get("Origin") != f"http://{self.headers['Host']}":
             return self._send_json({"error": "unexpected Origin header"}, 403)
         solver = self.server.solver
+        url = urlsplit(self.path)
         try:
-            if self.path == "/api/solve":
+            if url.path == "/api/solve":
                 solver.start()
-            elif self.path == "/api/solve/cancel":
+            elif url.path == "/api/solve/cancel":
                 solver.cancel()
-            elif self.path == "/api/settings":
-                solver.change(self._read_settings())
-            elif self.path == "/api/reload":
+            elif url.path == "/api/settings":
+                solver.change(self._read_settings(), _revision(url.query))
+            elif url.path == "/api/reload":
                 solver.reload()
             else:
                 return self._send_json({"error": f"no such page: {self.path}"}, 404)
+        except Outdated as e:
+            return self._send_json({"error": str(e)}, 409)
         except Exception as e:  # shown in the page
             return self._send_json({"error": _plain(str(e))}, 400)
-        self._send_json(solver.status if self.path.startswith("/api/solve") else _info(self.server.subcases, solver))
+        try:
+            answer = solver.status if url.path.startswith("/api/solve") else self._info()
+        except Exception as e:  # not a mistake in the request
+            return self._send_json({"error": f"{type(e).__name__}: {e}"}, 500)
+        self._send_json(answer)
+
+    def _info(self) -> dict[str, Any]:
+        with self.server.solver._lock:  # not half of it from before the end of a solve
+            return _info(self.server.subcases, self.server.solver)
 
     def _read_settings(self) -> dict[str, Any]:
         size = int(self.headers.get("Content-Length", 0))
@@ -419,6 +506,8 @@ class _Handler(BaseHTTPRequestHandler):
             self._route()
         except (BrokenPipeError, ConnectionResetError):
             self.close_connection = True
+        except Outdated as e:
+            self._send_json({"error": str(e)}, 409)
         except (IndexError, KeyError) as e:
             self._send_json({"error": str(e)}, 404)
         except Exception as e:  # shown in the page
@@ -428,9 +517,8 @@ class _Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         if path := self.server.files.get(url.path):
             return self._send(200, path.read_bytes(), CONTENT_TYPES[path.suffix])
-        subcases = self.server.subcases
         if url.path == "/api/info":
-            return self._send_json({**_info(subcases, self.server.solver), "sweep": self.server.sweep})
+            return self._send_json({**self._info(), "sweep": self.server.sweep})
         if url.path == "/api/solve":
             return self._send_json(self.server.solver.status)
         if m := re.fullmatch(r"/api/card/([A-Z]+\d?)/(\d+)", url.path, re.ASCII):
@@ -438,23 +526,29 @@ class _Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/(\d+)/(tables|checks|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)
         if not m or (m[3] is None) != (m[2] in ("tables", "checks", "mesh")):
             raise KeyError(f"no such page: {url.path}")
-        res, what, arg = subcases[int(m[1])].result, m[2], int(m[3] or 0)
+        what, arg = m[2], int(m[3] or 0)
+        # Mode shapes and energies are of the results only; the others can depend on the settings too.
+        subcases, model, settings, solved_with = self.server.solver.shown(_revision(url.query), what not in ("mode", "energy"))
+        res = subcases[int(m[1])].result
+        if what in ("tables", "mesh"):
+            # Faces between solids are only in it if their properties differ.
+            args = (settings,) if self.server.solver.has_regrouped_solids() else ()
+            source = model if args else res
         if what == "tables":
-            info = res.viewer_info()
+            info = source.viewer_info(*args)
             return self._send_json({k: info[k] for k in ("types", "sections", "properties")})
         if what == "checks":
-            return self._send_json(_checks(res) if _is_solved(res) else _model_checks(res, self.server.solver.settings))
+            return self._send_json(_checks(res) if _is_solved(res) else _model_checks(res, settings))
         if what == "element":
             if arg >= 2**32:
                 raise KeyError(f"no element with ID {arg}")
             # The values as they are now and, if they may have changed since, those of the results.
-            solver = self.server.solver
-            info = solver.model.element_info(arg, solver.settings) if solver.model else res.element_info(arg)
-            if solver.model and _is_solved(res) and solver.solved_with != solver.settings:
+            info = model.element_info(arg, settings) if model else res.element_info(arg)
+            if model and _is_solved(res) and solved_with != settings:
                 info["solved"] = res.element_info(arg)
             return self._send_json(info)
         if what == "mesh":
-            return self._send(200, res.viewer_mesh_bytes())
+            return self._send(200, source.viewer_mesh_bytes(*args))
         if not _is_solved(res):
             raise KeyError("this model was not solved")
         if arg >= res.n_modes:

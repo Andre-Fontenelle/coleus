@@ -1082,3 +1082,313 @@ def test_only_sweeps_are_saved_and_opened_from_folders(solved, tmp_path: Path) -
 def test_a_normal_result_has_no_sweep(solved) -> None:
     with nastran_viewer.show(solved["lines"][0].result, block=False, open_browser=False) as viewer:
         assert json.loads(get(viewer.url + "api/info")[2])["sweep"] is None
+
+
+# --- findings of the review -----------------------------------------------------------------------
+# Each test has the finding in reviews/NASTRAN_VIEWER_ADVERSARIAL_REVIEW.md that it is for. More are in
+# test_viewer_page.py, for what only shows in a browser.
+
+# A clamped plate with a spring of negative stiffness: its first mode has a negative eigenvalue.
+UNSTABLE = """SOL 103
+CEND
+METHOD = 1
+SPC = 1
+BEGIN BULK
+EIGRL,1,,,3
+SPC1,1,123456,1,4
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,2.,0.,0.
+GRID,6,,2.,1.,0.
+MAT1,1,7.+10,,.33,2700.
+PSHELL,1,1,.01,1
+CQUAD4,1,1,1,2,3,4
+CQUAD4,2,1,2,5,6,3
+CELAS2,50,-2.+5,5,3
+ENDDATA
+"""
+
+
+def _cube() -> str:
+    """3 x 3 x 3 CHEXA with PSOLID 1, around element 14. PSOLID 2 is not used."""
+    def grid(i: int, j: int, k: int) -> int:
+        return 1 + i + 4 * j + 16 * k
+
+    cells = [(i, j, k) for k in range(3) for j in range(3) for i in range(3)]
+    solids = []
+    for eid, (i, j, k) in enumerate(cells, 1):
+        g = [grid(i + a, j + b, k + c) for c in (0, 1) for a, b in ((0, 0), (1, 0), (1, 1), (0, 1))]
+        solids.append(f"CHEXA,{eid},1,{','.join(map(str, g[:6]))}\n,{g[6]},{g[7]}")
+    return "\n".join([
+        "SOL 103", "CEND", "METHOD = 1", "SPC = 1", "BEGIN BULK", "EIGRL,1,,,3", "MAT1,1,7.+10,,.33,2700.",
+        "PSOLID,1,1", "PSOLID,2,1", "SPC1,1,123456,1,THRU,16",
+        *(f"GRID,{grid(i, j, k)},,{i}.,{j}.,{k}." for k in range(4) for j in range(4) for i in range(4)),
+        *solids, "ENDDATA\n",
+    ])
+
+
+CUBE = _cube()
+WITHOUT_MASS = UNSTABLE.replace(".33,2700.", ".33").replace("GRID,1,,0.,0.,0.", "GRID,1,,5.,5.,5.")
+
+
+# V1, high; reviewers' A1. Trigger: a deck with an element whose property does not exist; assign one, solve, and reset
+# the change. The answer of the server failed and so did every /api/info after it, so that the page was dead, also
+# when loaded again. Cause: the title of the property was looked up among those that are defined.
+def test_undefined_property_can_be_assigned_solved_and_reset() -> None:
+    deck = (DECKS / "viewer_shells.bdf").read_text().replace("CQUAD4,101,11,", "CQUAD4,101,99,")
+    with nastran_viewer.show(_nastran_rs.read_bdf_str(deck), block=False, open_browser=False) as viewer:
+        assert post(viewer.url + "api/settings", {"cards": {"CQUAD4 101": {"PID": 11}}})[0] == 200
+        post(viewer.url + "api/solve")
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        try:
+            status, answer = post(viewer.url + "api/settings", {})
+        except http.client.RemoteDisconnected:
+            status, answer = None, get_error(viewer.url + "api/info")
+        assert status == 200, answer
+        assert answer["model"]["regrouped"] == [[101, "PSHELL 99"]]
+        assert json.loads(get(viewer.url + "api/info")[2])["model"]["regrouped"] == [[101, "PSHELL 99"]]
+
+
+def get_error(url: str) -> tuple[int, dict] | None:
+    try:
+        get(url)
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read())
+    return None
+
+
+# V1, high; reviewers' A1. An error while the answer to a change is put together closed the connection without an
+# answer, which the page can only report as "Failed to fetch". Cause: that was done after the error handling.
+def test_internal_error_after_a_change_is_reported(monkeypatch) -> None:
+    def broken(*_: object) -> None:
+        raise RuntimeError("no such luck")
+
+    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+        monkeypatch.setattr("nastran_viewer._server._info", broken)
+        try:
+            status, answer = post(viewer.url + "api/settings", {"modes": 3})
+        except http.client.RemoteDisconnected:
+            status, answer = None, {"error": "the connection was closed without an answer"}
+        assert status == 500 and "no such luck" in answer["error"], answer
+
+
+# V4, for the fix, written after it. The tests in test_viewer_page.py that were red before it see it from the page.
+def test_requests_of_an_outdated_page_are_refused() -> None:
+    def refused(url: str, body: dict | None = None) -> bool:
+        if body is not None:
+            return post(url, body)[0] == 409
+        return (get_error(url) or (200,))[0] == 409
+
+    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+        api = viewer.url + "api/"
+        assert json.loads(get(api + "info")[2])["revision"] == [0, 0]
+        assert post(api + "settings?revision=0,0", {"modes": 3})[1]["revision"] == [1, 0]
+        assert refused(api + "settings?revision=0,0", {"modes": 4})
+        assert json.loads(get(api + "info")[2])["model"]["settings"] == {"modes": 3}
+        assert refused(api + "0/element/101?revision=0,0") and not refused(api + "0/element/101?revision=1,0")
+        post(api + "solve")
+        assert wait_for_solve(viewer.url) == {"state": "done"}
+        assert json.loads(get(api + "info")[2])["revision"] == [1, 1]
+        for path in ("mesh", "tables", "checks", "mode/0", "energy/0", "element/101"):
+            assert refused(f"{api}0/{path}?revision=1,0"), path
+            assert not refused(f"{api}0/{path}?revision=1,1") and not refused(f"{api}0/{path}"), path
+        # An edit does not change the modes, so that they can still be loaded meanwhile.
+        assert post(api + "settings?revision=1,0", {"modes": 5})[0] == 200
+        assert not refused(api + "0/mode/0?revision=1,1") and refused(api + "0/element/101?revision=1,1")
+
+
+# V7, medium; reviewers' A9. After a property was assigned to solids, the mesh still had the faces between the groups of
+# before, until the next solve: on their own the groups were open boxes, or nothing at all for an element inside.
+def test_assigning_a_solid_updates_the_faces_between_groups() -> None:
+    with nastran_viewer.show(_nastran_rs.read_bdf_str(CUBE), block=False, open_browser=False) as viewer:
+        def faces() -> dict[int, int]:
+            buf, tables = get(viewer.url + "api/0/mesh")[2], json.loads(get(viewer.url + "api/0/tables")[2])
+            mesh = mesh_of(type("Shown", (), {"viewer_mesh_bytes": lambda _: buf, "viewer_info": lambda _: tables})())
+            assert len(mesh["elem_ids"]) == 27
+            owners = mesh["elem_ids"][mesh["tri_elem"]]
+            return {eid: int((owners == eid).sum()) // 2 for eid in (13, 14)}
+
+        assert faces() == {13: 1, 14: 0}  # only the skin
+        post(viewer.url + "api/settings", {"cards": {"CHEXA 14": {"PID": 2}}})
+        assert faces() == {13: 2, 14: 6}
+        post(viewer.url + "api/settings", {})
+        assert faces() == {13: 1, 14: 0}
+
+
+# V8, medium; reviewers' A10. A MAT1 with E or NU blank was edited as if it had E and NU, and G blank. Trigger: change
+# a value of such a card. The other one on the card then moved, while the blank one stayed, so that the frequencies
+# differed by up to 8.6 % from those of the same edit in the file, or those of the sweep's own documentation.
+# Cause: the parser works out E and NU and did not keep which of them was blank.
+@pytest.mark.parametrize(
+    ("old", "new", "values"),
+    [
+        ("7.+10,2.7+10,", "7.8+10,2.7+10,", {"E": 7.8e10}),
+        ("7.+10,2.7+10,", "7.+10,2.6+10,", {"G": 2.6e10}),
+        ("7.+10,2.7+10,", "7.8+10,3.+10,", {"E": 7.8e10, "G": 3e10}),
+        ("7.+10,2.7+10,", "7.+10,2.7+10,.2", {"NU": 0.2}),
+        (",2.7+10,.3", ",3.5+10,.3", {"G": 3.5e10}),
+        (",2.7+10,.3", ",2.7+10,.1", {"NU": 0.1}),
+        (",2.7+10,.3", "9.+10,2.7+10,.3", {"E": 9e10}),
+    ],
+)
+def test_material_with_a_blank_constant_is_edited_like_the_file(old, new, values) -> None:
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    assert deck.count("7.+10,,.33") == 1
+    model, file = (_nastran_rs.read_bdf_str(deck.replace("7.+10,,.33", card)) for card in (old, new))
+    changed = {"cards": {"MAT1 1": values}}
+    after, expected = (m.solve(*s)[2].result.frequencies_hz for m, s in ((model, (changed,)), (file, ())))
+    np.testing.assert_allclose(after, expected, rtol=1e-9, atol=1e-3)
+    assert model.card_values("MAT1 1", changed) == file.card_values("MAT1 1")
+
+
+# V8, for the fix, written after it. What the other edits of such a card do.
+def test_edits_of_the_blank_constant_and_of_g() -> None:
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    model = _nastran_rs.read_bdf_str(deck.replace("7.+10,,.33", "7.+10,2.7+10,"))
+
+    def values(**edit: float | None) -> list[float | None]:
+        found = {v[0]: v[1:3] for v in model.card_values("MAT1 1", {"cards": {"MAT1 1": edit}} if edit else None)}
+        return [found["E"][0], found["G"][0], found["NU"][0], found["NU"][1]]
+
+    nu = 7e10 / 5.4e10 - 1
+    assert values() == [7e10, 2.7e10, None, pytest.approx(nu)]
+    assert values(NU=0.2)[:3] == [7e10, 2.7e10, 0.2]  # all three on the card
+    assert values(G=None)[:3] == [7e10, None, pytest.approx(nu)]  # now G is the one that follows
+    with pytest.raises(ValueError, match="NU is blank"):
+        values(E=2e11)
+    # One at a time this would be out of range, but only the result counts.
+    assert values(E=2e11, G=8e10)[3] == pytest.approx(0.25)
+
+
+# V8, medium; reviewers' A10. In a sweep of E or NU, a G that is on the card moved with them if the other constant was
+# blank, against docs/reduced_basis_sweep.md: "If it is on the card or varied, it is independent". Those that vary G were
+# right before.
+@pytest.mark.parametrize(
+    ("card", "vary"),
+    [("7.+10,2.7+10,", {"E": (3.5e10, 1.4e11)}), (",2.7+10,.3", {"E": (3.5e10, 1.4e11)}), (",2.7+10,.3", {"NU": (0.1, 0.4)}),
+     ("7.+10,2.7+10,", {"NU": (0.1, 0.4)}), ("7.+10,2.7+10,", {"G": (2e10, 4e10)}), (",2.7+10,.3", {"G": (2e10, 4e10)}),
+     ("7.+10,2.7+10,", {"E": (3.5e10, 1.4e11), "G": (2e10, 4e10)})],
+)
+def test_sweep_keeps_the_constants_that_are_not_varied(card, vary) -> None:
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    model = _nastran_rs.read_bdf_str(deck.replace("7.+10,,.33", card))
+    start = dict(model.element_info(101)["materials"][0]["values"])
+    sweep = model.sweep({"MAT1 1": vary}, points=3, spacing="linear", subcase=3, settings={"modes": 9})
+    last = (2,) * len(vary)
+    want = start | {name: high for name, (_, high) in vary.items()}
+    got = dict(sweep.element_info(101, *last)["materials"][0]["values"])
+    assert got == pytest.approx(want)
+    # The same as a deck with all three on the card, and as solving the point again.
+    full = _nastran_rs.read_bdf_str(deck.replace("7.+10,,.33", f"{want['E']:.9e},{want['G']:.9e},{want['NU']:.9f}"))
+    expected = full.solve({"modes": 9})[2].result.frequencies_hz[6:]
+    for f in (sweep.frequencies_hz[last], sweep.result(*last).frequencies_hz, model.solve(sweep.settings(*last))[2].result.frequencies_hz):
+        np.testing.assert_allclose(f[6:], expected, rtol=1e-3 if f is sweep.frequencies_hz[last] else 1e-6)
+
+
+# V9, medium; reviewers' A11. A mode with a negative eigenvalue came to the page as one at 0 Hz, and the model checks
+# said "No problems found.", though the flag of the solver is the one sign that the model is wrong.
+def test_unstable_modes_are_reported() -> None:
+    results = _nastran_rs.run_bdf_str(UNSTABLE)
+    assert results[0].result.is_negative_eig.tolist() == [True, False, False]
+    with nastran_viewer.show(results, block=False, open_browser=False) as viewer:
+        checks = json.loads(get(viewer.url + "api/0/checks")[2])
+        assert [w for w in checks["warnings"] if "unstable" in w], checks["warnings"]
+        assert json.loads(get(viewer.url + "api/info")[2])["subcases"][0].get("unstable") == [True, False, False]
+
+
+# V14, low; reviewers' A12. After `Viewer.close()`, a page that was connected before still got answers and could even
+# start a solve, against its documentation. Trigger: any open page, as browsers keep their connections. Cause: only
+# the socket for new connections was closed.
+def test_closed_viewer_does_not_answer_on_open_connections() -> None:
+    viewer = nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False)
+    host = viewer.url.split("/")[2]
+    connections = [http.client.HTTPConnection(host, timeout=30) for _ in range(2)]
+    for c in connections:
+        c.request("GET", "/api/info")
+        assert c.getresponse().read()
+    solver = viewer._server.solver
+    viewer.close()
+    answers = []
+    for c, method, path in zip(connections, ("GET", "POST"), ("/api/info", "/api/solve"), strict=True):
+        try:
+            c.request(method, path, headers={"Origin": f"http://{host}"})
+            answers.append(c.getresponse().status)
+        except (http.client.HTTPException, OSError):
+            answers.append(None)
+        c.close()
+    solver.cancel()
+    assert answers == [None, None] and solver.status == {"state": "idle"}
+
+
+# V16, low; reviewers' A14. In a sweep, the strain energies of points that the page has left were all computed before
+# those of the one it shows. Trigger: move the slider while coloring by strain energy. The energies wanted came
+# seconds late. Cause: only the running computation was cancelled, not those waiting for it.
+def test_only_the_last_point_wanted_is_computed() -> None:
+    import threading
+
+    from nastran_viewer._sweep import Sweep
+
+    class Lock:
+        """Tells how many threads have come to it."""
+
+        def __init__(self) -> None:
+            self.lock, self.asked = threading.Lock(), threading.Semaphore(0)
+
+        def __enter__(self) -> None:
+            self.asked.release()
+            self.lock.acquire()
+
+        def __exit__(self, *_: object) -> None:
+            self.lock.release()
+
+    computed, go_on = [], threading.Event()
+
+    class Live:
+        def result(self, index: int, cancel_token: object) -> str:
+            computed.append(index)
+            assert go_on.wait(30)
+            return f"result {index}"
+
+    data = {"points": [{}] * 5, "axes": [{"values": [1, 2, 3, 4, 5]}]}
+    sweep = Sweep(data, np.zeros((1, 3)), np.zeros((5, 1, 1)), b"", Live())
+    sweep._lock = Lock()
+    got = {}
+
+    def want(index: int) -> None:
+        try:
+            got[index] = sweep.result(index)
+        except _nastran_rs.SolveCancelled:
+            got[index] = None
+
+    threads = [threading.Thread(target=want, args=(i,)) for i in range(5)]
+    for t in threads:
+        t.start()
+        assert sweep._lock.asked.acquire(timeout=30)
+    go_on.set()
+    for t in threads:
+        t.join(30)
+    assert computed == [0, 4]
+    assert got[4] == "result 4" and got[1] is got[2] is got[3] is None
+
+
+# V17, low; reviewers' A15. MID4 of a PSHELL could not be seen or changed in the editor, and copies made there lacked it.
+# The solver does not support MID4, so a user could not get rid of what it complained about either.
+def test_mid4_can_be_seen_and_made_blank() -> None:
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    model = _nastran_rs.read_bdf_str(deck.replace("PSHELL,11,1,.01,1,,1", "PSHELL,11,1,.01,1,,1,,\n,,,1"))
+    assert dict(model.element_info(101)["property"]["values"])["MID4"] == 1
+    assert {v[0]: v[1] for v in model.card_values("PSHELL 11")}.get("MID4") == 1
+    with pytest.raises(Exception, match="MID4"):
+        model.solve()
+    result = model.solve({"cards": {"PSHELL 11": {"MID4": None}}})[0].result
+    np.testing.assert_allclose(result.frequencies_hz, _nastran_rs.read_bdf_str(deck).solve()[0].result.frequencies_hz)
+
+
+# V18, low; reviewers' F3 + A19. The checks gave a model without mass a center of gravity at 0, 0, 0. Trigger: a deck
+# without densities. Cause: that is what the solver has for "none", and the viewer passed it on.
+def test_model_without_mass_has_no_center_of_gravity() -> None:
+    with nastran_viewer.show(_nastran_rs.read_bdf_str(WITHOUT_MASS), block=False, open_browser=False) as viewer:
+        checks = json.loads(get(viewer.url + "api/0/checks")[2])
+    assert (checks["mass"], checks["cg"]) == (0, None)

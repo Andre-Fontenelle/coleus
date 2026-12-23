@@ -190,7 +190,7 @@ fn check_results(text: &str, axes: &[(Property, &[f64])]) {
     for (i, p) in s.points.iter().enumerate() {
         let ours = s.result(i, &CancellationToken::new(), &NoProgress).unwrap();
         let mut there = deck.clone();
-        there.base_model = Arc::new(edited(&deck.base_model, &edits(&properties, &s.values(i))).unwrap());
+        there.base_model = Arc::new(edited(&deck.base_model, &edits(&deck.base_model, &properties, &s.values(i))).unwrap());
         let theirs = nastran_sol103::run_sol103_deck_shared(Arc::new(there), &sparse(), &CancellationToken::new(), &NoProgress);
         compare(&ours, &theirs.unwrap().remove(0).result, p.full, &format!("{properties:?} = {:?}", s.values(i)));
         assert_eq!(ours.solver_used.starts_with("Reduced basis"), !p.full, "{}", ours.solver_used);

@@ -583,6 +583,13 @@ impl PyModel {
         Ok(ViewerHandle::new(source, params))
     }
 
+    /// Edited models share the display data of the deck. Here it is that of the elements as they are with `settings`.
+    fn display_data(&self, py: Python<'_>, settings: Option<&Bound<'_, PyDict>>) -> PyResult<Arc<ViewerData>> {
+        let handle = self.handle_with(settings)?;
+        let new = settings.is_some();
+        py.detach(|| if new { ViewerData::build(handle.source().model()).map(Arc::new) } else { handle.data() }).map_err(map_nastran_err)
+    }
+
     fn settings_from(&self, given: Option<&Bound<'_, PyDict>>) -> PyResult<Settings> {
         let mut s = Settings::default();
         let Some(given) = given else { return Ok(s) };
@@ -695,15 +702,17 @@ impl PyModel {
         self.skipped.clone()
     }
 
-    /// See `RustSol103Result.viewer_info`.
-    fn viewer_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        viewer_info_to_py(py, py.detach(|| self.handle.data()).map_err(map_nastran_err)?)
+    /// See `RustSol103Result.viewer_info`. With `settings` as for `solve`, it is worked out anew.
+    #[pyo3(signature = (settings = None))]
+    fn viewer_info<'py>(&self, py: Python<'py>, settings: Option<&Bound<'py, PyDict>>) -> PyResult<Bound<'py, PyDict>> {
+        viewer_info_to_py(py, self.display_data(py, settings)?)
     }
 
-    /// See `RustSol103Result.viewer_mesh_bytes`.
-    fn viewer_mesh_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
-        let buf = py.detach(|| self.handle.data().map(|d| d.pack())).map_err(map_nastran_err)?;
-        Ok(PyBytes::new(py, &buf))
+    /// See `RustSol103Result.viewer_mesh_bytes`. With `settings` as for `solve`, it is worked out anew.
+    #[pyo3(signature = (settings = None))]
+    fn viewer_mesh_bytes<'py>(&self, py: Python<'py>, settings: Option<&Bound<'py, PyDict>>) -> PyResult<Bound<'py, PyBytes>> {
+        let data = self.display_data(py, settings)?;
+        Ok(PyBytes::new(py, &py.detach(|| data.pack())))
     }
 
     /// Element, property and material values of element `eid`, with `settings` as for `solve`.

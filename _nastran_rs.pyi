@@ -227,9 +227,9 @@ class RustModel:
     @property
     def skipped_cards(self) -> list[tuple[str, int]]:
         """Bulk Data cards that are not supported, as `(name, number of cards)`."""
-    def viewer_info(self) -> dict[str, Any]:
+    def viewer_info(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         """Element type names, properties, mesh section names and `model_key`."""
-    def viewer_mesh_bytes(self) -> bytes:
+    def viewer_mesh_bytes(self, settings: dict[str, Any] | None = None) -> bytes:
         """Packed element table, grids and display topology."""
     def element_info(self, eid: int, settings: dict[str, Any] | None = None) -> dict[str, Any]:
         """Element, property and material values of element `eid`; `KeyError` if there is none."""

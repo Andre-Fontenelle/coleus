@@ -1,0 +1,671 @@
+"""The viewer's page in a real browser, for what only shows there.
+
+Needs Playwright (`pip install playwright`) and an installed Google Chrome; without them these tests are skipped.
+"""
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+
+pytestmark = pytest.mark.rust_only
+
+_nastran_rs = pytest.importorskip("_nastran_rs")
+playwright = pytest.importorskip("playwright.sync_api", reason="the tests of the viewer's page need Playwright")
+
+import nastran_viewer  # noqa: E402
+from tests.test_viewer import CUBE, DECKS, UNSTABLE, WITHOUT_MASS, get, post, wait_for_solve  # noqa: E402
+
+NONE = 0xFFFFFFFF
+SHELLS = (DECKS / "viewer_shells.bdf").read_text()
+Page = Any
+
+# Counts the requests whose answers the page has not read yet, for `settled`.
+COUNT_REQUESTS = """
+window.pending = 0;
+const counted = (f) => function (...args) {
+  window.pending++;
+  return f.apply(this, args).finally(() => { window.pending--; });
+};
+window.fetch = counted(window.fetch);
+for (const name of ["json", "arrayBuffer"]) Response.prototype[name] = counted(Response.prototype[name]);
+"""
+
+
+@pytest.fixture(scope="module")
+def browser() -> Iterator[Any]:
+    with playwright.sync_playwright() as p:
+        try:
+            # Drawing in software gives the same pixels on every computer, also without a GPU.
+            b = p.chromium.launch(channel="chrome", args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"])
+        except playwright.Error as e:
+            pytest.skip(f"the tests of the viewer's page need Google Chrome: {e.message.splitlines()[0]}")
+        yield b
+        b.close()
+
+
+@pytest.fixture
+def show(browser) -> Iterator[Callable[..., Page]]:
+    """Opens the page of a model, results or sweep, or another page of the viewer of `page`."""
+    viewers, contexts = [], []
+
+    def open_page(results: object = None, *, beside: Page = None) -> Page:
+        if beside is None:
+            viewers.append(nastran_viewer.show(results, block=False, open_browser=False))
+        url = viewers[-1].url
+        contexts.append(browser.new_context(viewport={"width": 1100, "height": 700}, reduced_motion="reduce"))
+        page = contexts[-1].new_page()
+        page.set_default_timeout(15_000)
+        page.add_init_script(COUNT_REQUESTS)
+        page.errors = []
+        page.on("pageerror", lambda e: page.errors.append(e.message))
+        page.goto(url)
+        settled(page)
+        return page
+
+    yield open_page
+    for c in contexts:
+        c.close()
+    for v in viewers:
+        v.close()
+
+
+def settled(page: Page) -> None:
+    """Waits until the page has loaded all it wants, and has drawn it."""
+    page.evaluate("window.quiet = 0")
+    page.wait_for_function("""() => {
+        const hidden = (id) => document.getElementById(id).hidden;
+        const done = globalThis.nastranViewer?.state.mesh && window.pending === 0 && hidden("busy") && hidden("cancel-solve");
+        window.quiet = done ? window.quiet + 1 : 0;
+        return window.quiet > 4;
+    }""", polling="raf")
+
+
+def choose(page: Page, *titles: str, typed: str | None = None) -> None:
+    """Goes through the lists of the palette. `typed` is the text for the last one, if not its title."""
+    if not page.locator("#palette").is_visible():
+        page.click("#open-palette")
+    for i, title in enumerate(titles):
+        page.fill("#palette input", typed if typed is not None and i == len(titles) - 1 else title)
+        name = page.locator(".title", has_text=re.compile(f"^{re.escape(title)}$"))
+        page.locator("#commands [role=option]").filter(has=name).first.click()
+
+
+def enter(page: Page, value: str) -> None:
+    """Answers the palette's question for a value."""
+    page.locator("#palette p", has_text="Enter saves").wait_for()
+    page.fill("#palette input", value)
+    page.press("#palette input", "Enter")
+    settled(page)
+
+
+def close_palette(page: Page) -> None:
+    page.keyboard.press("Escape")
+    page.locator("#palette").wait_for(state="hidden")
+
+
+def select(page: Page, title: str) -> None:
+    """Selects "CQUAD4 #101" or "Grid #3"."""
+    choose(page, title, typed=title.split("#")[1])
+    settled(page)
+
+
+def solve(page: Page) -> None:
+    choose(page, "Solve for modes (SOL 103)")
+    settled(page)
+
+
+def panel(page: Page) -> dict[str, str]:
+    """The rows in the panel of the selected element, as `{"MAT1 #1 E": "7e+10"}`."""
+    return page.evaluate("""() => {
+        const out = {};
+        let heading = "";
+        for (const e of document.querySelectorAll("#info h2, #info dt")) {
+            if (e.tagName === "H2") heading = `${e.textContent} `;
+            else out[heading + e.textContent] = e.nextSibling.textContent;
+        }
+        return out;
+    }""")
+
+
+def state(page: Page, what: str) -> Any:
+    return page.evaluate(f"nastranViewer.state.{what}")
+
+
+def selected(page: Page) -> int:
+    return page.evaluate("nastranViewer.view.uniforms.uSelected.value")
+
+
+def error(page: Page) -> str | None:
+    return page.evaluate("document.getElementById('error').hidden ? null : document.querySelector('#error span').textContent")
+
+
+def info(page: Page) -> dict[str, Any]:
+    return json.loads(get(page.url + "api/info")[2])
+
+
+# Each test below has the finding of the review in reviews/NASTRAN_VIEWER_ADVERSARIAL_REVIEW.md that it is for.
+
+# --- what the panel shows -----------------------------------------------------------------------
+
+def shells_sweep(**options: Any) -> object:
+    model = _nastran_rs.read_bdf_str(SHELLS)
+    return model.sweep({"MAT1 1": {"E": (2e10, 2e11)}}, **{"points": 3, "subcase": 1, **options})
+
+
+# V2, high; reviewers' A2. In a sweep, the element panel kept the values of the point in which the element was
+# selected. Trigger: select an element, then move the slider. E and G in the panel were then those of another point
+# than the shape and frequency beside them, without any sign. Cause: only `select` fetched the values.
+def test_element_panel_follows_the_point_of_a_sweep(show) -> None:
+    page = show(shells_sweep())
+    page.locator("#sweep input[type=range]").fill("0")
+    select(page, "CQUAD4 #101")
+    assert float(panel(page)["MAT1 #1 E"]) == 2e10
+    page.locator("#sweep input[type=range]").fill("2")
+    settled(page)
+    assert float(panel(page)["MAT1 #1 E"]) == 2e11
+    assert float(panel(page)["MAT1 #1 G"]) == pytest.approx(2e11 / 2.66, rel=1e-6)
+
+
+# V2, high; reviewers' A3. The same with results of different runs: after a change of subcase the panel kept the
+# property of the other run, and nothing else on the page shows that value.
+def test_element_panel_follows_the_subcase(show) -> None:
+    thick = SHELLS.replace("PSHELL,11,1,.01", "PSHELL,11,1,.05")
+    runs = [_nastran_rs.run_bdf_str(deck)[0] for deck in (SHELLS, thick)]
+    page = show(runs)
+    select(page, "CQUAD4 #101")
+    assert panel(page)["PSHELL #11 T"] == "0.01"
+    page.select_option("#subcase", "1")
+    settled(page)
+    assert panel(page)["PSHELL #11 T"] == "0.05"
+
+
+# V2, high; reviewers' A2 + A3. While the values of the new point are on their way, those of the old one must not
+# stand there as if they were current, and answers that come late must not replace newer ones.
+def test_element_panel_shows_no_values_of_another_point_meanwhile(show) -> None:
+    page = show(shells_sweep())
+    slider = page.locator("#sweep input[type=range]")
+    slider.fill("0")
+    select(page, "CQUAD4 #101")
+    page.evaluate("""() => {
+        const { fetch } = window;
+        window.held = [];
+        window.fetch = (url, ...rest) => fetch(url, ...rest).then((answer) => (
+            url.includes("/element/") ? new Promise((resolve) => { window.held.push(() => resolve(answer)); }) : answer));
+    }""")
+    shown = "() => nastranViewer.state.shape && document.getElementById('mode-text').textContent"
+    before = page.evaluate(shown)
+    for k in ("1", "2"):
+        slider.fill(k)
+        page.wait_for_function(f"(before) => ({shown})() !== before && document.getElementById('busy').hidden", arg=before)
+        before = page.evaluate(shown)
+        for _ in range(5):  # as many frames for the shape to arrive
+            page.evaluate("new Promise(requestAnimationFrame)")
+        assert panel(page).get("MAT1 #1 E") is None, f"point {k} is shown with an old value"
+    page.wait_for_function("window.held.length === 2")
+    page.evaluate("window.held.reverse().forEach((resolve) => resolve())")
+    settled(page)
+    assert float(panel(page)["MAT1 #1 E"]) == 2e11
+
+
+# V3, high; reviewers' A4. Numbers in the panel were rounded to 7 digits, IDs included. Trigger: any ID of 8 digits.
+# "REFGRID 12345678" read 12345680, which can be another grid of the model, and nothing else says which one is meant.
+# Cause: IDs come as plain numbers and went through the format for real values.
+def test_long_ids_are_shown_in_full(show) -> None:
+    deck = (DECKS / "viewer_lines.bdf").read_text()
+    for old, new in [
+        ("MAT1,1,", "MAT1,12345678,"), ("PBAR,1,1,", "PBAR,1,12345678,"), ("CONROD,6,4,7,1,", "CONROD,6,4,7,12345678,"),
+        ("GRID,13,", "GRID,12345680,,9.,9.,0.\nGRID,12345678,"), ("RBE3,21,,13,", "RBE3,21,,12345678,"),
+        ("CONM2,30,13,", "CONM2,30,12345678,"),
+    ]:
+        assert deck.count(old) == 1
+        deck = deck.replace(old, new)
+    page = show(_nastran_rs.read_bdf_str(deck))
+    select(page, "RBE3 #21")
+    assert panel(page)["Element REFGRID"] == "12345678"
+    select(page, "CBAR #1")
+    assert panel(page)["PBAR #1 MID"] == "12345678"
+    assert panel(page)["MAT1 #12345678 E"] == "7e+10"  # moduli keep their exponent
+
+
+# V15, low; reviewers' A13. With results that have no modes, every click on an element gave the error "mode 0 out of
+# range". Trigger: an EIGRL range in which there is no mode. Cause: the energy of mode 0 was asked for if the model
+# was solved, not if there is a mode.
+def test_elements_can_be_selected_without_modes(show) -> None:
+    deck = SHELLS.replace("EIGRL,1,,,4", "EIGRL,1,.001,.002")
+    results = _nastran_rs.run_bdf_str(deck)[:1]
+    assert results[0].result.n_modes == 0
+    page = show(results)
+    select(page, "CQUAD4 #101")
+    assert error(page) is None
+    assert not [row for row in panel(page) if row.startswith("Strain energy")]
+    assert panel(page)["PSHELL #11 T"] == "0.01"
+
+
+# --- two pages, and edits while something else goes on ---------------------------------------------
+
+def set_value(page: Page, command: str, card: str, name: str, value: str) -> None:
+    choose(page, command, card, name)
+    enter(page, value)
+
+
+# V4, medium; reviewers' A6 + F1. With two pages on one viewer, after one of them solved, the other showed its old
+# frequencies with the new mode shapes, and said nothing. Cause: modes are asked for by number, whatever results the
+# server has by then.
+def test_page_notices_that_another_one_solved(show) -> None:
+    first = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    second = show(beside=first)
+    choose(second, "Solution settings", "Mass factor (WTMASS)")
+    enter(second, "4")
+    close_palette(second)
+    old = info(first)["subcases"][0]["frequencies"]
+    solve(second)
+    new = info(first)["subcases"][0]["frequencies"]
+    assert new[1] == pytest.approx(old[1] / 2, rel=1e-3)
+    first.click("#next-mode")
+    settled(first)
+    assert state(first, "info.subcases[0].frequencies[1]") == new[1]
+    assert float(first.locator("#mode-text").text_content().split()[0]) == pytest.approx(new[1], rel=1e-3)
+    assert error(first) is None
+
+
+# V4, medium; reviewers' A5 + F1. An edit in one page silently threw away those made in another. Trigger: two pages
+# on one viewer, or one that was opened again while the old one is still there. The next solve was then of another
+# model than intended. Cause: a page sends all settings it knows of, and these replace those on the server.
+def test_edit_does_not_discard_that_of_another_page(show) -> None:
+    first = show(_nastran_rs.read_bdf_str(SHELLS))
+    second = show(beside=first)
+    set_value(second, "Edit property", "PSHELL #11", "T", ".07")
+    set_value(first, "Edit material", "MAT1 #1", "RHO", "2800")
+    cards = info(first)["model"]["settings"]["cards"]
+    assert cards.get("PSHELL 11") == {"T": 0.07}
+    assert cards.get("MAT1 1") is None
+    assert "meanwhile" in first.locator("#palette p.error").text_content()
+    # The page has the present settings now, so the same once more is right.
+    first.press("#palette input", "Enter")
+    settled(first)
+    assert info(first)["model"]["settings"]["cards"] == {"PSHELL 11": {"T": 0.07}, "MAT1 1": {"RHO": 2800}}
+
+
+# V4, for the fix: this passed before it too. The server has new results up to 300 ms before the page that solved
+# hears of it. What the page asks for in that time is out of date, which is not worth an error.
+def test_own_solve_never_gives_an_error(show) -> None:
+    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    set_value(page, "Edit material", "MAT1 #1", "E", "28e10")
+    close_palette(page)
+    # Tell the page that the solve is still running, until it is let go.
+    page.evaluate("""() => {
+        const { fetch } = window;
+        window.running = true;
+        window.fetch = (url, options) => (window.running && url === "/api/solve" && !options
+            ? Promise.resolve(new Response('{"state": "running", "fraction": 0.5}')) : fetch(url, options));
+    }""")
+    choose(page, "Solve for modes (SOL 103)")
+    page.locator("#cancel-solve").wait_for()
+    assert wait_for_solve(page.url)["state"] == "done"
+    page.click("#next-mode")
+    page.wait_for_function("window.pending === 0 && nastranViewer.state.shape")
+    set_value_while_solving(page)
+    assert error(page) is None and not page.locator("#palette p.error").count()
+    close_palette(page)
+    page.evaluate("window.running = false")
+    settled(page)
+    assert error(page) is None
+    new = info(page)["subcases"][0]["frequencies"]
+    assert state(page, "info.subcases[0].frequencies") == new and state(page, "mode") == 1
+    assert info(page)["model"]["settings"]["cards"] == {"MAT1 1": {"E": 28e10}, "PSHELL 11": {"T": 0.02}}
+
+
+def set_value_while_solving(page: Page) -> None:
+    choose(page, "Edit property", "PSHELL #11", "T")
+    page.locator("#palette p", has_text="Enter saves").wait_for()
+    page.fill("#palette input", ".02")
+    page.press("#palette input", "Enter")
+    page.locator("#commands [role=option].changed").first.wait_for()
+
+
+# V13, low; reviewers' A5. An edit made while the page loads the results of a solve was lost from the page, and with
+# the next edit also from the server. The window is short; here the mesh is kept back to be in it. Cause: `showModel`
+# put the state from before the wait over the one from the edit.
+def test_edit_while_results_are_loaded_is_kept(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page.evaluate("""() => {
+        const { fetch } = window;
+        window.held = [];
+        window.fetch = (url, ...rest) => fetch(url, ...rest).then((answer) => (
+            window.held && url.includes("/mesh") ? new Promise((resolve) => { window.held.push(() => resolve(answer)); }) : answer));
+    }""")
+    choose(page, "Solve for modes (SOL 103)")
+    page.wait_for_function("window.held.length === 1")
+    choose(page, "Edit property", "PSHELL #11", "T")
+    page.locator("#palette p", has_text="Enter saves").wait_for()
+    page.fill("#palette input", ".07")
+    page.press("#palette input", "Enter")
+    page.locator("#commands [role=option].changed").first.wait_for()
+    close_palette(page)
+    page.evaluate("() => { const { held } = window; window.held = null; held.forEach((resolve) => resolve()); }")
+    settled(page)
+    assert state(page, "info.subcases[0].solved")
+    assert state(page, "info.model.settings") == {"cards": {"PSHELL 11": {"T": 0.07}}}
+    assert page.locator("#stale").is_visible()  # the results do not have it
+    set_value(page, "Edit material", "MAT1 #1", "RHO", "2800")
+    assert info(page)["model"]["settings"]["cards"] == {"PSHELL 11": {"T": 0.07}, "MAT1 1": {"RHO": 2800}}
+
+
+# --- reading the file again, and other meshes -----------------------------------------------------
+
+# V5, medium; reviewers' A7. After "Reload file", or a change to a subcase with another mesh, an element that nobody
+# had selected was drawn as selected, without a panel to close. Trigger: select an element and remove another one
+# from the file. Cause: the selection was dropped, but not the index that the shaders highlight.
+def test_nothing_is_highlighted_after_the_mesh_changed(show, tmp_path: Path) -> None:
+    path = tmp_path / "solids.bdf"
+    deck = (DECKS / "viewer_solids.bdf").read_text()
+    path.write_text(deck)
+    page = show(path)
+    select(page, "CPENTA #3")
+    assert selected(page) == 2
+    assert deck.count("CHEXA,1,1,1,2,3,4,5,6\n,7,8\n") == 1
+    path.write_text(deck.replace("CHEXA,1,1,1,2,3,4,5,6\n,7,8\n", ""))
+    choose(page, "Reload file")
+    settled(page)
+    assert state(page, "selection") is None and page.locator("#info").is_hidden()
+    assert selected(page) == NONE
+
+
+# V6, medium; reviewers' A8. After "Reload file" with the shape animated, going to an ID threw a TypeError and the
+# camera did not move, for every ID until the next solve. Cause: `flyTo` looked at the control for the shape, which
+# is hidden then but keeps its value, and not at whether there is a shape.
+def test_going_to_an_id_works_after_a_reload_of_an_animated_model(show, tmp_path: Path) -> None:
+    path = tmp_path / "solids.bdf"
+    path.write_text((DECKS / "viewer_solids.bdf").read_text())
+    page = show(path)
+    solve(page)
+    page.locator("input[name=shape][value=animated]").check(force=True)
+    choose(page, "Reload file")
+    settled(page)
+    camera = "nastranViewer.view.camera.position.toArray()"
+    before = page.evaluate(camera)
+    select(page, "Grid #15")
+    assert page.errors == []
+    assert page.evaluate(camera) != before
+
+
+# V7, medium; reviewers' A9. After assigning a property to solids, the faces between the groups were still those of
+# the old property. Trigger: assign a property to an element inside a block, and hide the rest: nothing was drawn,
+# though the list said that the group has 1 element. Cause: the faces were only worked out again by the next solve.
+def test_reassigned_solid_is_drawn_when_the_others_are_hidden(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(CUBE))
+    page.locator("input[name=grouping][value=property]").check(force=True)
+    select(page, "CHEXA #14")
+    assert panel(page)["Not drawn"] == "inside the model"
+    camera = "nastranViewer.view.camera.position.toArray()"
+    place, first = page.evaluate(camera), "nastranViewer.state.groups.property.groups.find((g) => g.name === 'PSOLID #1')"
+    page.evaluate(f"{first}.opacity = 0.5")
+    choose(page, "Assign property", "PSOLID #2")
+    choose(page, "1 element with this ID", typed="14")
+    settled(page)
+    close_palette(page)
+    faces = page.evaluate("Array.from(nastranViewer.state.mesh.tri_elem).filter((e) => e === 13).length")
+    assert faces == 12
+    assert "Not drawn" not in panel(page) and panel(page)["Property ID"] == "2"
+    # The rest stays as it was.
+    assert selected(page) == 13 and page.evaluate(camera) == place and page.evaluate(f"{first}.opacity") == 0.5
+    page.locator("#groups li", has_text="PSOLID #1").locator(".slider").press("Enter")
+    drawn = page.evaluate("""() => {
+        const { view, state } = nastranViewer;
+        view.fit(); // close enough that the grids are far from the middle
+        const p = view.camera.position.clone().set(0, 0, 0).project(view.camera); // the middle of the block
+        const { clientWidth: w, clientHeight: h } = view.canvas;
+        const hit = view.pick(((p.x + 1) / 2) * w, ((1 - p.y) / 2) * h);
+        return hit && state.mesh.elem_ids[hit.element];
+    }""")
+    assert drawn == 14
+
+
+# --- materials -----------------------------------------------------------------------------------
+
+# V8, medium; reviewers' A10. The list of values of a MAT1 with a blank NU showed NU as if it were on the card, and G,
+# which is on it, as "auto", which is the opposite of the file.
+def test_the_blank_constant_of_a_material_is_the_one_marked_auto(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS.replace("MAT1,1,7.+10,,.33", "MAT1,1,7.+10,2.7+10,")))
+    choose(page, "Edit material", "MAT1 #1")
+    page.locator("#commands .title", has_text=re.compile("^NU$")).wait_for()
+    rows = dict(page.evaluate("[...document.querySelectorAll('#commands [role=option]')].filter((r) => r.children.length > 1).map((r) => [...r.children].slice(0, 2).map((c) => c.textContent))"))
+    assert (rows["E"], rows["G"], rows["NU"]) == ("7e+10", "2.7e+10", "0.2962963 auto")
+
+
+# V8, for the fix: this passed before it too. A copy has all three constants, whichever of them was blank.
+@pytest.mark.parametrize("card", ["7.+10,2.7+10,", ",2.7+10,.3"])
+def test_copy_of_a_material_keeps_the_blank_constant(show, card) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS.replace("MAT1,1,7.+10,,.33", f"MAT1,1,{card}")))
+    choose(page, "Add material", "Copy MAT1 #1")
+    enter(page, "7")
+    copy = info(page)["model"]["settings"]["cards"]["MAT1 7"]
+    e, g, nu = (copy.get(name) for name in ("E", "G", "NU"))
+    assert None not in (e, nu) and info(page)["model"]["incomplete"] == {}
+    assert (g or e / 2 / (1 + nu)) == pytest.approx(2.7e10) and e / 2 / (1 + nu) == pytest.approx(2.7e10)
+
+
+# V17, low; reviewers' A15. MID4 of a PSHELL was dropped without notice when the property was copied. The original is
+# refused by the solver, as it does not support MID4, while the copy was solved as if there were no coupling.
+def test_copy_of_a_shell_property_keeps_mid4(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS.replace("PSHELL,11,1,.01,1,,1", "PSHELL,11,1,.01,1,,1,,\n,,,1")))
+    choose(page, "Add property", "Copy PSHELL #11")
+    enter(page, "20")
+    assert info(page)["model"]["settings"]["cards"]["PSHELL 20"].get("MID4") == 1
+
+
+# V18, low; reviewers' F3 + A19. For a model without mass, the checks gave a center of gravity at 0, 0, 0, and it was
+# drawn there on the model.
+def test_no_center_of_gravity_without_mass(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(WITHOUT_MASS))
+    choose(page, "Model checks")
+    settled(page)
+    text = page.locator("#checks-list").inner_text()
+    assert page.errors == [] and "Inertia matrix" in text
+    assert "Center of gravity X" not in text and "Show the center of gravity" not in text
+    assert state(page, "checks.get(0).cg") is None
+
+
+# --- unstable modes ------------------------------------------------------------------------------
+
+# V9, medium; reviewers' A11. A mode with a negative eigenvalue was shown as a plain "0 Hz" and its strain energy as
+# "No strain energy" for all elements, so that nothing told that the model is unstable. Trigger: a negative
+# stiffness. Cause: the page did not get the flag that the solver sets.
+def test_unstable_modes_are_marked(show) -> None:
+    page = show(_nastran_rs.run_bdf_str(UNSTABLE))
+    texts = {
+        "sidebar": page.locator("#mode-text").text_content(),
+        "list": page.locator("#mode option").first.text_content(),
+    }
+    choose(page, "Mode overview")
+    texts["overview"] = page.locator("#overview-modes tr").first.inner_text()
+    page.select_option("#color", "energy")
+    settled(page)
+    legend = page.locator("#legend").inner_text()
+    select(page, "CQUAD4 #1")
+    texts["panel"] = panel(page)["Strain energy, mode 1"]
+    assert {k: "unstable" in v.lower() for k, v in texts.items()} == dict.fromkeys(texts, True), texts
+    assert "No strain energy" not in legend and "not defined" in legend.lower()
+    page.click("#next-mode")
+    settled(page)
+    assert "Hz" in page.locator("#mode-text").text_content() and "No strain energy" in page.locator("#legend").inner_text()
+
+
+# V9, medium; reviewers' A11. In a sweep, one unstable mode broke the bars of all modes in the Sensitivity tab: they
+# take the logarithm of the frequency, so that it had "NaN %" and the widths of all bars were NaN too.
+def test_sensitivities_with_an_unstable_mode(show) -> None:
+    model = _nastran_rs.read_bdf_str(UNSTABLE)
+    page = show(model.sweep({"MAT1 1": {"E": (6e10, 8e10)}}, points=3))
+    assert state(page, "info.subcases[1].frequencies[0]") == 0
+    page.locator("input[name=sweep-side][value=sensitivity]").check(force=True)
+    texts = page.locator("#sweep .charts > div").nth(1).locator("svg text").all_text_contents()
+    widths = page.evaluate("[...document.querySelectorAll('#sweep .bar')].map((b) => b.getAttribute('width'))")
+    assert not [t for t in texts if "NaN" in t or "Infinity" in t], texts
+    assert len(widths) == 3 and all(np.isfinite(float(w)) for w in widths), widths
+    shares = texts[1::2]  # after the number of each mode
+    assert shares[0] == "unknown"
+    # Slightly above 100 %, as the spring takes the same from the stiffness at any E.
+    assert all(100 <= float(share.split()[0]) < 110 for share in shares[1:]), shares
+    assert "unstable" in page.locator("#mode-text").text_content().lower()
+
+
+# V10, medium; reviewers' A16. With a narrow range of frequencies the ticks of the sweep's chart had 16 digits and were
+# cut off at the left: a mode at 0.73 Hz was on an axis from "65012" to "99404". Cause: with fewer than two round
+# values in the range, its ends were written out as they are.
+def test_ticks_of_a_narrow_frequency_range_fit(show) -> None:
+    page = show(_nastran_rs.read_bdf_str(SHELLS).sweep({"MAT1 1": {"E": (6e10, 8e10)}}, points=3, subcase=1, settings={"modes": 1}))
+    ticks = page.evaluate("""[...document.querySelectorAll("#sweep .plot")[0].querySelectorAll("text[text-anchor=end]")]
+        .map((t) => [t.textContent, t.getBBox().x])""")
+    f = [f for s in state(page, "info.subcases") for f in s["frequencies"]]
+    assert len(ticks) == 2 and all(x >= 0 for _, x in ticks), ticks
+    assert sorted(float(t) for t, _ in ticks) == pytest.approx([min(f) / 1.1, max(f) * 1.1], rel=0.01)
+
+
+# --- pictures ------------------------------------------------------------------------------------
+
+# Colors at the middle of an element in the copied picture, in the first frame of the GIF, or on the screen.
+PIXEL = """async ([what, eid]) => {
+    const { view, state } = nastranViewer;
+    const e = state.mesh.elem_ids.indexOf(eid), grids = [...state.mesh.conn.subarray(state.mesh.conn_offset[e], state.mesh.conn_offset[e + 1])];
+    const at = view.camera.position.clone().set(0, 0, 0), part = at.clone();
+    for (const g of grids) at.add(view.gridPosition(g, part));
+    at.divideScalar(grids.length).project(view.camera);
+    let blob = new Promise((resolve) => {
+        if (what === "copy") navigator.clipboard.write = async ([item]) => resolve(await item.getType("image/png"));
+        if (what === "gif") { const { createObjectURL } = URL; URL.createObjectURL = (b) => { URL.createObjectURL = createObjectURL; resolve(b); return createObjectURL(b); }; }
+        if (what === "screen") requestAnimationFrame(() => { view.canvas.toBlob(resolve); });
+    });
+    if (what === "copy") document.getElementById("copy-image").click();
+    if (what === "gif") document.getElementById("save-gif").click();
+    const image = await createImageBitmap(await blob);
+    const canvas = new OffscreenCanvas(image.width, image.height), ctx = canvas.getContext("2d");
+    ctx.drawImage(image, 0, 0);
+    return Array.from(ctx.getImageData(Math.round(((at.x + 1) / 2) * image.width), Math.round(((1 - at.y) / 2) * image.height), 1, 1).data);
+}"""
+
+
+# V11, medium; reviewers' A17 + B1. Copied pictures and GIFs colored by a result showed the selected element in yellow,
+# which is the color of a high value in the legend of the same picture. Trigger: select an element with a low value
+# and copy the image. Nobody who gets the picture can know that it is the selection.
+@pytest.mark.parametrize("what", ["copy", "gif"])
+@pytest.mark.parametrize("color", ["energy", "3"])
+def test_selection_does_not_change_the_colors_of_results_in_pictures(show, what, color) -> None:
+    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    page.select_option("#color", color)
+    settled(page)
+    select(page, "CQUAD4 #101")
+    marked = page.evaluate(PIXEL, [what, 101])
+    page.click("#info button[aria-label='Clear selection']")
+    settled(page)
+    assert marked == page.evaluate(PIXEL, [what, 101]) and marked[3] == 255
+
+
+# V11, for the fix: this passed before it too. Among group colors the selection cannot be taken for a value, so a
+# picture keeps it, and so does the screen in any case.
+def test_selection_stays_on_the_screen_and_in_pictures_of_groups(show) -> None:
+    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    select(page, "CQUAD4 #101")
+    marked = page.evaluate(PIXEL, ["copy", 101])
+    page.click("#info button[aria-label='Clear selection']")
+    settled(page)
+    assert marked != page.evaluate(PIXEL, ["copy", 101])
+    page.select_option("#color", "energy")
+    select(page, "CQUAD4 #101")
+    for what in ("copy", "gif"):
+        page.evaluate(PIXEL, [what, 101])
+        assert selected(page) == state(page, "selection.element")
+
+
+# --- failures -------------------------------------------------------------------------------------
+
+def refuse(route: Any) -> None:
+    route.fulfill(status=500, json={"error": "out of memory"})
+
+
+# V12, medium; reviewers' F2 + A18. If a mode could not be loaded, the sidebar named it while the one before was still
+# drawn. The panel then gave the energy of the old mode as that of the new one, and a GIF got the wrong name.
+# Cause: the mode was changed before it was loaded, and not changed back.
+def test_page_goes_back_to_the_mode_that_is_drawn(show) -> None:
+    page = show(_nastran_rs.run_bdf_str(SHELLS)[2:])
+    page.select_option("#mode", "7")
+    page.select_option("#color", "energy")
+    settled(page)
+    page.route(re.compile("/mode/"), refuse)
+    page.click("#previous-mode")
+    settled(page)
+    assert error(page) == "out of memory"
+    assert (page.locator("#mode-count").text_content(), state(page, "mode")) == ("Mode 8 of 10", 7)
+    assert page.locator("#mode").input_value() == "7"
+    page.unroute(re.compile("/mode/"))
+    select(page, "CQUAD4 #102")
+    percent = np.frombuffer(get(page.url + "api/0/energy/7?compute")[2], "<f4", offset=8)[1]
+    assert float(panel(page)["Strain energy, mode 8"].split()[0]) == pytest.approx(percent, rel=1e-3)
+
+
+# V12, medium; reviewers' F2 + A18. The same for a subcase, and for a point of a sweep.
+@pytest.mark.parametrize("kind", ["subcase", "point"])
+def test_page_goes_back_to_the_subcase_that_is_drawn(show, kind) -> None:
+    page = show(shells_sweep() if kind == "point" else _nastran_rs.run_bdf_str(SHELLS))
+    select(page, "CQUAD4 #101")
+    before = state(page, "subcase"), page.locator("#mode-text").text_content(), panel(page)
+    page.route(re.compile("/mode/"), refuse)
+    if kind == "point":
+        page.locator("#sweep input[type=range]").fill("2")
+    else:
+        page.select_option("#subcase", "2")
+    settled(page)
+    assert error(page) == "out of memory"
+    assert (state(page, "subcase"), page.locator("#mode-text").text_content(), panel(page)) == before
+    if kind == "point":
+        assert page.locator("#sweep input[type=range]").input_value() == str(before[0])
+    else:
+        assert page.locator("#subcase").input_value() == "0"
+
+
+# V19, low; reviewers' B21 + A20. Any TypeError while something was loaded was reported as "The viewer is no longer
+# running.", though it was, which sends the user looking in the wrong place. Trigger: an error in the page itself, here
+# from an answer without what the page expects. Cause: a failed connection was told by the type of the error alone.
+def test_errors_of_the_page_are_not_taken_for_a_lost_server(show) -> None:
+    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    logged = []
+    page.on("console", lambda m: logged.append(m.text) if m.type == "error" else None)
+    page.evaluate("nastranViewer.state.meshes.clear()")
+    page.route(re.compile("/tables"), lambda route: route.fulfill(json={}))
+    page.click("#next-mode")
+    settled(page)
+    assert "undefined" in error(page)
+    assert any("undefined" in text for text in logged)
+
+
+# V19, for the fix: this passed before it too. A server that is gone is still reported as such, also if it goes
+# while an answer is on its way.
+def test_a_lost_server_is_reported(show, monkeypatch) -> None:
+    from nastran_viewer._server import _Handler
+
+    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    page.route(re.compile("/mode/"), lambda route: route.abort())
+    page.click("#next-mode")
+    settled(page)
+    assert error(page) == "The viewer is no longer running."
+    page.unroute(re.compile("/mode/"))
+    page.click("#next-mode")
+    settled(page)
+    assert error(page) is None
+
+    def half(self, status, body=b"", content_type="application/octet-stream") -> None:
+        self.send_response(status)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body[: len(body) // 2])
+        self.close_connection = True
+
+    monkeypatch.setattr(_Handler, "_send", half)
+    page.click("#next-mode")
+    settled(page)
+    assert error(page) == "The viewer is no longer running."

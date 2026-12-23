@@ -39,7 +39,7 @@ function logTicks(lo, hi) {
   const all = [];
   for (let d = Math.floor(Math.log10(lo)); d <= Math.log10(hi); d++) for (const m of [1, 2, 5]) all.push(m * 10 ** d);
   const inside = all.filter((v) => v >= lo * 0.999 && v <= hi * 1.001).map((v) => Number(v.toPrecision(1)));
-  return inside.length > 1 ? inside : [lo, hi];
+  return inside.length > 1 ? inside : [lo, hi].map((v) => Number(v.toPrecision(3)));
 }
 
 export class SweepPanel {
@@ -342,7 +342,7 @@ export class SweepPanel {
     const at = [k - 1, k, k + 1].map((m) => {
       const p = this.points[slice[m]], i = p ? p.track.indexOf(track) : -1;
       const v = this.axes[this.axis].values[m];
-      return i < 0 || p.rigid[i] || !(v > 0) ? null : [Math.log(v), Math.log(p.frequencies[i])];
+      return i < 0 || p.rigid[i] || !(v > 0) || !(p.frequencies[i] > 0) ? null : [Math.log(v), Math.log(p.frequencies[i])];
     }).filter(Boolean);
     return at.length < 2 ? null : (2 * (at.at(-1)[1] - at[0][1])) / (at.at(-1)[0] - at[0][0]);
   }

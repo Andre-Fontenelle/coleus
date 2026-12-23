@@ -45,7 +45,7 @@ class Viewer:
         if self._closed.is_set():
             return
         self._closed.set()
-        self._server.solver.cancel()
+        self._server.solver.close()
         self._server.shutdown()
         self._server.server_close()
         self._thread.join()

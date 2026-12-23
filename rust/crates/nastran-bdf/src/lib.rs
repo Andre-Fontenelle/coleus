@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use nastran_core::{
     CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CoordCard, CoordKind,
-    CornerThickness, DeckRequest, EigrlCard, Mat1, Mat8, Model, ModelParams, MpcEquation, MpcTerm, NastranError,
+    CornerThickness, DeckRequest, Derived, EigrlCard, Mat1, Mat8, Model, ModelParams, MpcEquation, MpcTerm, NastranError,
     NormMethod, Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbe2, Rbe3,
     Rbe3Group, ShellOrient, SolidKind, SubcaseSpec,
 };
@@ -615,6 +615,7 @@ fn parse_bulk_card(
             let g_opt = parse_some_f64(f, 2)?;
             let nu_opt = parse_some_f64(f, 3)?;
             let rho = parse_opt_f64(f, 4, 0.0)?;
+            let mut derived = None;
             let (e, g, nu) = match (e_opt, g_opt, nu_opt) {
                 (Some(e), Some(g), Some(nu)) => {
                     let g_iso = e / (2.0 * (1.0 + nu));
@@ -626,8 +627,14 @@ fn parse_bulk_card(
                     (e, Some(g), nu)
                 }
                 (Some(e), None, Some(nu)) => (e, None, nu),
-                (Some(e), Some(g), None) => (e, None, e / (2.0 * g) - 1.0),
-                (None, Some(g), Some(nu)) => (2.0 * g * (1.0 + nu), None, nu),
+                (Some(e), Some(g), None) => {
+                    derived = Some(Derived::Nu { g });
+                    (e, None, e / (2.0 * g) - 1.0)
+                }
+                (None, Some(g), Some(nu)) => {
+                    derived = Some(Derived::E { g });
+                    (2.0 * g * (1.0 + nu), None, nu)
+                }
                 (Some(_), None, None) => {
                     return Err(NastranError::fatal_2101(
                         "IFP",
@@ -641,7 +648,7 @@ fn parse_bulk_card(
                     ));
                 }
             };
-            base.materials.insert(mid, Mat1 { mid, e, g, nu, rho });
+            base.materials.insert(mid, Mat1 { mid, e, g, nu, rho, derived });
         }
         "PBAR" => {
             let pid = parse_nastran_u32(get(0))?;

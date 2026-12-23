@@ -79,10 +79,23 @@ impl std::fmt::Display for Property {
     }
 }
 
-/// The changes to the cards that set `properties` to `at`.
-pub fn edits(properties: &[Property], at: &[f64]) -> Changes {
-    let edit = |(p, v): (&Property, &f64)| CardEdit { card: p.card.clone(), id: p.id, values: vec![(p.name.clone(), Some(*v))] };
-    Changes { cards: properties.iter().zip(at).map(edit).collect(), ..Changes::default() }
+/// The changes to the cards of `model` that set `properties` to `at`, and nothing else: on a `MAT1` with a blank `E` or
+/// `NU`, that one would follow the others, so these state all three constants.
+pub fn edits(model: &Model, properties: &[Property], at: &[f64]) -> Changes {
+    let mut cards: Vec<CardEdit> = Vec::new();
+    for (p, v) in properties.iter().zip(at) {
+        let i = cards.iter().position(|c| c.card == p.card && c.id == p.id).unwrap_or_else(|| {
+            let derived = p.card == "MAT1" && model.materials.get(&p.id).is_some_and(|m| m.derived.is_some());
+            let all = if derived { card_values(model, &p.card, p.id) } else { None }.into_iter().flatten();
+            let constants = all.filter(|v| v.name != "RHO").map(|v| (v.name, v.value.or(v.implied)));
+            cards.push(CardEdit { card: p.card.clone(), id: p.id, values: constants.collect() });
+            cards.len() - 1
+        });
+        let values = &mut cards[i].values;
+        values.retain(|(name, _)| *name != p.name);
+        values.push((p.name.clone(), Some(*v)));
+    }
+    Changes { cards, ..Changes::default() }
 }
 
 /// Modes at one point, on the a-set, `phi^T M phi = 1`.
@@ -412,7 +425,7 @@ impl MaterialSweep {
 
     /// Lower bound of the stiffness of any element at `at`, relative to the reference.
     fn weakest(&self, at: &[f64]) -> Result<f64, NastranError> {
-        let materials = |at: &[f64]| edited(&materials_only(&self.model), &edits(&self.properties, at)).map_err(fatal);
+        let materials = |at: &[f64]| edited(&materials_only(&self.model), &edits(&self.model, &self.properties, at)).map_err(fatal);
         let (here, there) = (materials(at)?, materials(&self.reference)?);
         // Elements of other materials do not change.
         let mut out = 1.0f64;
@@ -692,7 +705,7 @@ fn assemble(
     config: &SolveConfig,
     token: &CancellationToken,
 ) -> Result<Assembled, NastranError> {
-    let model = edited(model, &edits(properties, at)).map_err(fatal)?;
+    let model = edited(model, &edits(model, properties, at)).map_err(fatal)?;
     let prog = Prog { sink: &NoProgress, base: 0.0, span: 1.0 };
     let st = assemble_steps1_to_4(&model, config, token, &prog)?;
     let mut sce = gpsp_sce::step5_gpsp_and_sce1(&model, &st.uset, st.k_nn, st.m_nn)?;
@@ -905,7 +918,7 @@ pub fn run_sweep(
         }
         // Both ends are valid only if all values between them are.
         for v in [a.values[0], a.values[a.values.len() - 1]] {
-            edited(&materials_only(&model), &edits(std::slice::from_ref(&a.property), &[v]))
+            edited(&materials_only(&model), &edits(&model, std::slice::from_ref(&a.property), &[v]))
                 .map_err(|e| fatal(format!("{} = {v}: {e}", a.property)))?;
         }
     }
@@ -1050,7 +1063,7 @@ impl SweepResult {
     /// The changes to the deck at a point.
     pub fn edits(&self, point: usize) -> Changes {
         let properties: Vec<Property> = self.axes.iter().map(|a| a.property.clone()).collect();
-        edits(&properties, &self.values(point))
+        edits(self.source.model(), &properties, &self.values(point))
     }
 
     /// The normal result of a point: all steps are run with its values, except that Step 8 only

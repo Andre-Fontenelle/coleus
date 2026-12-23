@@ -79,7 +79,7 @@ jobs:
         shell: bash
         run: |
           python -m pip install --upgrade pip
-          python -m pip install pytest numpy scipy fastapi uvicorn httpx h5py
+          python -m pip install pytest numpy scipy fastapi uvicorn httpx h5py playwright
           python -m pip install --no-deps pyNastran==1.4.1
           python -m pip install cpylog colorama docopt-ng
 

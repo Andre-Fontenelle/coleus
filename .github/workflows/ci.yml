@@ -60,7 +60,7 @@ jobs:
           --workspace --exclude nastran-py --all-features
 
       - name: Install Python test dependencies & maturin
-        run: python -m pip install --upgrade pip pytest numpy scipy maturin fastapi uvicorn httpx h5py
+        run: python -m pip install --upgrade pip pytest numpy scipy maturin fastapi uvicorn httpx h5py playwright
 
       # Phase 4 `.op2` validation: pyNastran 1.4.1 declares numpy<2 but reads OP2 files fine on
       # NumPy 2.x with two shims applied in tests/test_phase4_outputs.py, so install it without

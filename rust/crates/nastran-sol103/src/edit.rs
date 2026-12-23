@@ -5,13 +5,60 @@
 use std::collections::HashMap;
 
 use nastran_core::{
-    CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CornerThickness, Mat1, Mat8, Model, Orient, PBar, PBeam,
+    CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CornerThickness, Derived, Mat1, Mat8, Model, Orient, PBar, PBeam,
     PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbe2, Rbe3, ShellOrient,
 };
 
+/// A `MAT1` with the constants as they are on the card, where one can be blank although `G` is given.
+struct Mat1Card {
+    mat: Mat1,
+    g: Option<f64>,
+    /// New value for the `E` or `NU` that was blank.
+    set: Option<f64>,
+}
+
+impl Mat1Card {
+    fn new(mat: Mat1) -> Self {
+        let g = match mat.derived {
+            Some(Derived::E { g } | Derived::Nu { g }) => Some(g),
+            None => mat.g,
+        };
+        Self { mat, g, set: None }
+    }
+
+    /// Works out what is blank from the new values, as reading the card from a file does.
+    fn settle(&mut self, model: &Model) -> Result<(), String> {
+        let m = &mut self.mat;
+        match (m.derived.take(), self.g, self.set) {
+            (Some(Derived::E { .. }), Some(g), None) => {
+                m.e = 2.0 * g * (1.0 + m.nu);
+                m.derived = Some(Derived::E { g });
+            }
+            (Some(Derived::Nu { .. }), Some(g), None) => {
+                let nu = m.e / (2.0 * g) - 1.0;
+                if nu != m.nu {
+                    Rule::Nu.check(nu, model).map_err(|e| format!("NU is blank, and E/2G - 1 = {nu:.4} {e}."))?;
+                }
+                m.nu = nu;
+                m.derived = Some(Derived::Nu { g });
+            }
+            // All are given now or, without G, that follows from the other two as they are.
+            (derived, g, set) => {
+                m.g = g;
+                match derived {
+                    Some(Derived::E { .. }) => m.e = set.unwrap_or(m.e),
+                    Some(Derived::Nu { .. }) => m.nu = set.unwrap_or(m.nu),
+                    None => {}
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// A card, copied out of the model. Elements come with their position in the model.
 enum AnyCard {
-    Mat1(Mat1),
+    Mat1(Mat1Card),
     Mat8(Mat8),
     PBar(PBar),
     PBeam(PBeam),
@@ -226,7 +273,7 @@ impl AnyCard {
         const NO: f64 = f64::NAN;
         let id = *id;
         Some(match card.as_str() {
-            "MAT1" => Self::Mat1(Mat1 { mid: id, e: NO, g: None, nu: NO, rho: 0.0 }),
+            "MAT1" => Self::Mat1(Mat1Card::new(Mat1 { mid: id, e: NO, nu: NO, ..Mat1::default() })),
             "MAT8" => {
                 Self::Mat8(Mat8 { mid: id, e1: NO, e2: NO, nu12: NO, g12: NO, g1z: None, g2z: None, rho: 0.0 })
             }
@@ -271,7 +318,7 @@ impl AnyCard {
     fn get_at(model: &Model, card: &str, id: u32, at: Option<usize>) -> Option<Self> {
         let find = Find(at);
         Some(match card {
-            "MAT1" => Self::Mat1(*model.materials.get(&id)?),
+            "MAT1" => Self::Mat1(Mat1Card::new(*model.materials.get(&id)?)),
             "MAT8" => Self::Mat8(*model.mat8s.get(&id)?),
             "PBAR" => Self::PBar(*model.pbars.get(&id)?),
             "PBEAM" => Self::PBeam(*model.pbeams.get(&id)?),
@@ -300,7 +347,7 @@ impl AnyCard {
 
     fn put(self, model: &mut Model) {
         match self {
-            Self::Mat1(c) => drop(model.materials.insert(c.mid, c)),
+            Self::Mat1(c) => drop(model.materials.insert(c.mat.mid, c.mat)),
             Self::Mat8(c) => drop(model.mat8s.insert(c.mid, c)),
             Self::PBar(c) => drop(model.pbars.insert(c.pid, c)),
             Self::PBeam(c) => drop(model.pbeams.insert(c.pid, c)),
@@ -382,14 +429,15 @@ impl AnyCard {
         }
         let is_bar = matches!(self, Self::CBar(..));
         match self {
-            Self::Mat1(c) => {
-                let g = Mat1 { g: None, ..*c }.shear_modulus().ok();
-                vec![
-                    real("E", &mut c.e, Positive),
-                    blank("G", &mut c.g, g, Positive),
-                    real("NU", &mut c.nu, Nu),
-                    real("RHO", &mut c.rho, NotNegative),
-                ]
+            Self::Mat1(Mat1Card { mat: c, g, set }) => {
+                let follows = Mat1 { g: None, ..*c }.shear_modulus().ok();
+                let (now_e, now_nu) = (c.e, c.nu);
+                let (e, nu) = match c.derived {
+                    Some(Derived::E { .. }) => (blank("E", set, Some(now_e), Positive), real("NU", &mut c.nu, Nu)),
+                    Some(Derived::Nu { .. }) => (real("E", &mut c.e, Positive), blank("NU", set, Some(now_nu), Nu)),
+                    None => (real("E", &mut c.e, Positive), real("NU", &mut c.nu, Nu)),
+                };
+                vec![e, blank("G", g, follows, Positive), nu, real("RHO", &mut c.rho, NotNegative)]
             }
             Self::Mat8(c) => vec![
                 real("E1", &mut c.e1, Positive),
@@ -445,6 +493,7 @@ impl AnyCard {
                 shell_mid("MID1", &mut c.mid1),
                 shell_mid("MID2", &mut c.mid2),
                 shell_mid("MID3", &mut c.mid3),
+                shell_mid("MID4", &mut c.mid4),
                 real("T", &mut c.t, Positive),
                 real("12I/T^3", &mut c.bend_ratio, NotNegative),
                 real("TS/T", &mut c.ts_t, NotNegative),
@@ -614,14 +663,19 @@ pub fn edited(model: &Model, changes: &Changes) -> Result<Model, String> {
             let mut fields = c.fields();
             let field = fields.iter_mut().find(|f| f.name == *name);
             let field = field.ok_or_else(|| format!("{card} {id} has no value {name} to change."))?;
-            if let Some(v) = value {
+            // What a blank stands for anyway can be stated, also if it would not be accepted as a new value.
+            let same = matches!(field.slot, Slot::Blank(_, Some(implied)) if *value == Some(implied));
+            if let Some(v) = value.filter(|_| !same) {
                 let of = if matches!(field.rule, Rule::Card(_)) { format!(" of {card} {id}") } else { String::new() };
-                field.rule.check(*v, &out).map_err(|e| format!("{name}{of} {e}."))?;
+                field.rule.check(v, &out).map_err(|e| format!("{name}{of} {e}."))?;
             }
             if value.is_none() && !field.slot.can_be_blank() {
                 return Err(format!("{name} cannot be blank."));
             }
             field.slot.set(*value);
+        }
+        if let AnyCard::Mat1(c) = &mut c {
+            c.settle(&out)?;
         }
         let is_new = || changes.added.iter().any(|n| n.card == *card && n.id == *id);
         if matches!(&c, AnyCard::PShell(p) if p.mid1.is_none() && p.mid2.is_none()) && !is_new() {

@@ -58,7 +58,8 @@ solves a point fully, with a Sturm count.
 ## What the values mean
 
 Everything else on the cards keeps its value. If `G` is blank, it follows `E` and `NU`. If it is on
-the card or varied, it is independent, as in NASTRAN when `E`, `G` and `NU` are all given:
+the card or varied, it is independent, as in NASTRAN when `E`, `G` and `NU` are all given. A blank
+`E` or `NU` keeps the value that it has in the deck, unless it is varied:
 
 - `E` and `NU` set the membrane and bending stiffness of shells (including in-plane shear), the
   axial and bending stiffness of beams, and solids.

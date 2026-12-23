@@ -428,7 +428,7 @@ fn describe(model: &Model, r: ViewerElem) -> (&'static str, Option<PropRef>, Vec
 }
 
 impl ViewerData {
-    fn build(model: &Model) -> Result<Self, NastranError> {
+    pub fn build(model: &Model) -> Result<Self, NastranError> {
         let (geom, _) = unconstrained_geometry(model)?;
         let g = &model.grids;
         let mut d = Self {

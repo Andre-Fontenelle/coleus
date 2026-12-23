@@ -59,6 +59,15 @@ pub struct Mat1 {
     pub g: Option<f64>,
     pub nu: f64,
     pub rho: f64,
+    /// Set if `E` or `NU` was blank on the card. Only for editing the card: the other fields say all a solve needs.
+    pub derived: Option<Derived>,
+}
+
+/// The constant of a `MAT1` that was blank and worked out from the others, with the `G` that is on the card.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Derived {
+    E { g: f64 },
+    Nu { g: f64 },
 }
 
 impl Mat1 {

@@ -199,7 +199,7 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #sweep { flex: 0 0 46%; min-height: 250px; margin: 0; padding: 10px 14px; display: flex; flex-direction: column; gap: 8px; background: var(--panel); border-bottom: 1px solid var(--line); }
 #sweep header { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
 #sweep header strong { margin-right: auto; }
-#sweep .slider-row { width: 170px; }
+#sweep .slider-row { width: 230px; }
 #sweep .segmented { margin: 0; flex: none; white-space: nowrap; }
 #sweep .charts { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr); gap: 16px; }
 #sweep .charts > div { min-width: 0; min-height: 0; display: flex; flex-direction: column; gap: 4px; }
@@ -220,5 +220,6 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #sweep .dot.now { stroke: var(--text); stroke-width: 2; }
 #sweep .cell.now { stroke: #fff; stroke-width: 2.5; }
 #sweep .bar { fill: #5f6c7a; }
+#sweep .bar.falls { fill: #b0705f; }
 #sweep .bar.on { fill: var(--accent); }
 #sweep-tip { position: fixed; z-index: 5; pointer-events: none; padding: 5px 8px; background: #0c1015f2; border: 1px solid var(--line); border-radius: 5px; font-size: 12px; white-space: pre-line; font-variant-numeric: tabular-nums; }

@@ -84,10 +84,25 @@ impl ViewerSource {
     /// The same source with other values on the cards of its model, sharing the display data.
     pub fn with_values(&self, edits: &[CardEdit]) -> Result<Arc<Self>, String> {
         let data = self.data().map_err(|e| e.to_string())?;
+        let changed = Arc::new(edited(&self.model, edits)?);
         Ok(Arc::new(Self {
-            model: RetainedModel::Model(Arc::new(edited(&self.model, edits)?)),
+            model: match &self.model {
+                // The subcases stay, so that results can be solved again.
+                RetainedModel::Deck(d) => RetainedModel::Deck(Arc::new(DeckRequest { base_model: changed, ..DeckRequest::clone(d) })),
+                RetainedModel::Model(_) => RetainedModel::Model(changed),
+            },
             config: self.config.clone(),
             data: OnceLock::from(data),
+            build: Mutex::new(()),
+        }))
+    }
+
+    /// The same source for `deck`, which has the same elements and grids, sharing the display data.
+    pub fn with_deck(&self, deck: Arc<DeckRequest>) -> Result<Arc<Self>, NastranError> {
+        Ok(Arc::new(Self {
+            model: RetainedModel::Deck(deck),
+            config: self.config.clone(),
+            data: OnceLock::from(self.data()?),
             build: Mutex::new(()),
         }))
     }

@@ -1,4 +1,4 @@
-// Panel for a sweep over E and G of one material: how every mode moves, and what is known about it.
+// Panel for a sweep over one or two material properties: how every mode moves, and what is known about it.
 // A mode is followed by its shape. What belongs together was decided by `track_modes` in Rust.
 
 import { RAMPS } from "./scene.js";
@@ -10,6 +10,8 @@ const svgEl = (tag, attributes = {}, text) => {
   if (text !== undefined) e.textContent = text;
   return e;
 };
+/** "MAT1 3" as "MAT1 #3". */
+const withHash = (title) => title.replace(/ (\d+)$/, " #$1");
 const el = (tag, props = {}, ...children) => {
   const e = Object.assign(document.createElement(tag), props);
   e.append(...children);
@@ -19,6 +21,11 @@ const short = (v) => Number(v.toPrecision(4)).toString();
 /** A fraction as a percentage with two digits; errors below one in a million are only round-off. */
 const percent = (v) => (Math.abs(v) >= 0.0995 ? `${Math.round(100 * v)} %` : Math.abs(v) < 1e-6 ? "0 %" : `${Number((100 * v).toPrecision(2))} %`);
 const times = (v) => `×${Number(v.toPrecision(3))}`;
+/** Three digits, with an exponent as short as possible for moduli and the like. */
+const plain = (v) => {
+  const n = Number(v.toPrecision(3));
+  return n !== 0 && (Math.abs(n) >= 1e5 || Math.abs(n) < 1e-3) ? n.toExponential().replace("e+", "e") : String(n);
+};
 /** Shapes less alike than this from one point to the next are drawn as a dashed line. */
 const WEAK = 0.7;
 
@@ -40,14 +47,20 @@ export class SweepPanel {
   constructor(root, info, goTo) {
     this.root = root;
     this.goTo = goTo;
-    this.scales = info.sweep.scales;
+    this.relative = info.sweep.relative;
+    const [first, second] = info.sweep.axes;
+    // The card is only needed to tell two properties with the same name apart.
+    this.axes = info.sweep.axes.map((a) => ({ ...a, label: second?.name === first.name ? `${a.name} of ${withHash(a.card)}` : a.name }));
     this.points = info.sweep.points.map((p, i) => ({ ...p, frequencies: info.subcases[i].frequencies, rigid: info.subcases[i].rigid }));
-    this.n = this.scales.length;
-    this.axis = "e";
-    this.side = "frequency";
+    this.shape = [first.values.length, second?.values.length ?? 1];
+    this.axis = 0;
+    this.side = second ? "frequency" : "sensitivity";
     this.hover = null;
-    const one = this.scales.reduce((a, s, i) => (Math.abs(Math.log(s)) < Math.abs(Math.log(this.scales[a])) ? i : a), 0);
-    this.nominal = one * this.n + one;
+    const nearest = this.axes.map(({ values, deck }) => {
+      const away = (v) => (v > 0 && deck > 0 ? Math.abs(Math.log(v / deck)) : Math.abs(v - deck));
+      return values.reduce((best, v, i) => (away(v) < away(values[best]) ? i : best), 0);
+    });
+    this.nominal = this.index(nearest);
     this.point = this.nominal;
     this.mode = 0;
     this.nameTracks();
@@ -66,17 +79,19 @@ export class SweepPanel {
     rest.sort((a, b) => a[0] - b[0]).forEach(([, t]) => name(t));
   }
 
-  build({ mid, deck }) {
+  build({ file }) {
     const segmented = (name, label, choices, onchange) => el("div", { className: "segmented", role: "radiogroup", ariaLabel: label },
       ...choices.map(([value, text, title], i) => el("label", { title },
         el("input", { type: "radio", name, value, checked: i === 0, onchange: () => onchange(value) }), el("span", { textContent: text }))));
-    const slider = (key) => {
-      const input = el("input", { type: "range", min: 0, max: this.n - 1, step: 1, ariaLabel: `${key.toUpperCase()} multiplier` });
+    const slider = ({ label }, k) => {
+      const input = el("input", { type: "range", min: 0, max: this.shape[k] - 1, step: 1, ariaLabel: label });
       const output = el("output");
-      input.oninput = () => this.moveTo(...(key === "e" ? [Number(input.value), this.ij[1]] : [this.ij[0], Number(input.value)]));
-      return { input, output, row: el("label", { className: "slider-row" }, input, el("span", { textContent: key.toUpperCase() }), output) };
+      input.oninput = () => this.moveTo(this.ij.map((i, axis) => (axis === k ? Number(input.value) : i)));
+      return { input, output, row: el("label", { className: "slider-row" }, input, el("span", { textContent: label }), output) };
     };
-    this.sliders = { e: slider("e"), g: slider("g") };
+    this.sliders = this.axes.map(slider);
+    const [first, second] = this.axes;
+    const cards = [...new Set(this.axes.map((a) => withHash(a.card)))].join(" and ");
     const plot = () => el("div", { className: "plot" });
     this.lines = plot();
     this.other = plot();
@@ -85,13 +100,13 @@ export class SweepPanel {
     this.tip = el("div", { id: "sweep-tip", hidden: true });
     document.body.append(this.tip);
     this.root.replaceChildren(
-      el("header", {}, el("strong", { textContent: `E and G of MAT1 #${mid}`, title: deck }),
-        this.sliders.e.row, this.sliders.g.row,
-        segmented("sweep-axis", "Horizontal axis", [["e", "Along E"], ["g", "Along G"]], (v) => { this.axis = v; this.draw(); })),
+      el("header", {}, el("strong", { textContent: `${this.axes.map((a) => a.name).join(" and ")} of ${cards}`, title: file }),
+        ...this.sliders.map((s) => s.row),
+        ...(second ? [segmented("sweep-axis", "Horizontal axis", [[0, `Along ${first.label}`], [1, `Along ${second.label}`]], (v) => { this.axis = v; this.draw(); })] : [])),
       el("div", { className: "charts" },
         el("div", {}, this.lines, this.note),
         el("div", {}, segmented("sweep-side", "Second chart", [
-          ["frequency", "Frequency", "Frequency of the selected mode at every point"],
+          ...(second ? [["frequency", "Frequency", "Frequency of the selected mode at every point"]] : []),
           ["sensitivity", "Sensitivity", "How much each mode depends on the property on the horizontal axis"],
           ["error", "Error", "Estimated frequency error of the worst mode at every point"],
         ], (v) => { this.side = v; this.draw(); }), this.other, this.otherNote)));
@@ -100,17 +115,23 @@ export class SweepPanel {
     this.lines.onclick = (e) => { const hit = this.nearest(e); if (hit) this.goTo(hit.point, hit.mode); };
   }
 
-  get ij() { return [Math.floor(this.point / this.n), this.point % this.n]; }
+  /** Position of a point along each axis; the second is 0 if there is only one. */
+  position(point) { return [Math.floor(point / this.shape[1]), point % this.shape[1]]; }
+  index([i, j = 0]) { return i * this.shape[1] + j; }
+  get ij() { return this.position(this.point); }
+  /** A value of an axis, the way the ranges were given. */
+  tick(axis, k) { const { values, deck } = this.axes[axis]; return this.relative ? times(values[k] / deck) : plain(values[k]); }
+  /** The same with its unit's counterpart: "7.1e10 (×1)". */
+  both(axis, k) { const { values, deck } = this.axes[axis]; return deck > 0 ? `${plain(values[k])} (${times(values[k] / deck)})` : plain(values[k]); }
   /** The points along the horizontal axis through the present one. */
   slice() {
-    const [i, j] = this.ij;
-    return this.scales.map((_, k) => (this.axis === "e" ? k * this.n + j : i * this.n + k));
+    return this.axes[this.axis].values.map((_, k) => this.index(this.ij.map((i, axis) => (axis === this.axis ? k : i))));
   }
-  at(point) { return `E ${times(this.scales[Math.floor(point / this.n)])}, G ${times(this.scales[point % this.n])}`; }
+  at(point) { const ij = this.position(point); return this.axes.map((a, axis) => `${a.label} ${this.tick(axis, ij[axis])}`).join(", "); }
 
   /** Goes to another point and stays on the same track, also through points that lack it. */
-  moveTo(i, j) {
-    const point = i * this.n + j;
+  moveTo(ij) {
+    const point = this.index(ij);
     const found = this.points[point].track.indexOf(this.wanted);
     this.moving = true;
     this.goTo(point, found >= 0 ? found : Math.min(this.mode, this.points[point].track.length - 1));
@@ -125,13 +146,12 @@ export class SweepPanel {
   }
 
   draw() {
-    const [i, j] = this.ij;
-    for (const [key, k] of [["e", i], ["g", j]]) {
-      const { input, output } = this.sliders[key];
+    this.sliders.forEach(({ input, output }, axis) => {
+      const k = this.ij[axis];
       input.value = k;
-      input.style.setProperty("--fill", `${(100 * k) / (this.n - 1)}%`);
-      output.textContent = input.ariaValueText = times(this.scales[k]);
-    }
+      input.style.setProperty("--fill", `${(100 * k) / (this.shape[axis] - 1)}%`);
+      output.textContent = input.ariaValueText = this.both(axis, k);
+    });
     const lost = !this.points[this.point].track.includes(this.wanted);
     this.note.textContent = lost
       ? `Track ${this.names.get(this.wanted)} is not among the ${this.points[this.point].track.length} modes found here; mode ${this.mode + 1} is shown instead.`
@@ -154,7 +174,7 @@ export class SweepPanel {
     const [s, w, h] = this.svg(this.lines);
     if (w < 80 || h < 60) return;
     const slice = this.slice();
-    const other = this.axis === "e" ? "G" : "E";
+    const { label } = this.axes[this.axis], n = this.shape[this.axis];
     const [left, right, top, bottom] = [40, w - 30, 6, h - 32];
     // The same scale at every point, so that the lines move and not the axis.
     this.range ??= (() => {
@@ -162,20 +182,20 @@ export class SweepPanel {
       return [Math.min(...f) / 1.1, Math.max(...f) * 1.1];
     })();
     const [lo, hi] = this.range.map(Math.log);
-    const x = (k) => left + ((right - left) * k) / (this.n - 1);
+    const x = (k) => left + ((right - left) * k) / (n - 1);
     const y = (f) => bottom - ((bottom - top) * (Math.log(f) - lo)) / (hi - lo);
-    s.setAttribute("aria-label", `Frequency of every mode against ${this.axis.toUpperCase()}`);
+    s.setAttribute("aria-label", `Frequency of every mode against ${label}`);
 
     for (const f of logTicks(...this.range)) {
       s.append(svgEl("line", { class: "grid", x1: left, x2: right, y1: y(f), y2: y(f) }),
         svgEl("text", { x: left - 6, y: y(f) + 4, "text-anchor": "end" }, f));
     }
-    const every = Math.ceil(this.n / ((right - left) / 44));
-    this.scales.forEach((v, k) => {
-      if (k % every === 0) s.append(svgEl("text", { x: x(k), y: bottom + 14, "text-anchor": "middle" }, times(v)));
-    });
+    const every = Math.ceil(n / ((right - left) / 46));
+    for (let k = 0; k < n; k += every) s.append(svgEl("text", { x: x(k), y: bottom + 14, "text-anchor": "middle" }, this.tick(this.axis, k)));
+    const other = 1 - this.axis;
+    const where = this.axes[other] ? `, at ${this.axes[other].label} ${this.tick(other, this.ij[other])}` : "";
     s.append(svgEl("text", { x: (left + right) / 2, y: h - 4, "text-anchor": "middle" },
-      `Frequency (Hz) against ${this.axis.toUpperCase()}, at ${other} ${times(this.scales[this.ij[other === "G" ? 1 : 0]])}`));
+      `Frequency (Hz) against ${label}${where}`));
     const now = slice.indexOf(this.point);
     s.append(svgEl("line", { class: "here", x1: x(now), x2: x(now), y1: top, y2: bottom }));
 
@@ -200,7 +220,7 @@ export class SweepPanel {
       vertices.forEach((v, i) => {
         const next = vertices[i + 1];
         if (next && next.k === v.k + 1) {
-          const mac = this.points[v.point][`mac_${this.axis}`][v.mode] ?? 0;
+          const mac = this.points[v.point].mac[this.axis][v.mode] ?? 0;
           g.append(svgEl("path", { class: `track${mac < WEAK ? " weak" : ""}${on}`, d: `M${v.x} ${v.y}L${next.x} ${next.y}` }));
         }
         const present = v.point === this.point && v.mode === this.mode;
@@ -209,7 +229,7 @@ export class SweepPanel {
       s.append(g);
       this.trackLines.set(t, g);
       const end = vertices.at(-1);
-      if (end.k === this.n - 1) labels.push({ t, y: end.y });
+      if (end.k === n - 1) labels.push({ t, y: end.y });
     }
     // Leave out numbers that would overlap, but never the selected one.
     labels.sort((a, b) => (b.t === this.wanted) - (a.t === this.wanted) || b.y - a.y);
@@ -268,7 +288,7 @@ export class SweepPanel {
     return node;
   }
 
-  // ---- maps over E and G ------------------------------------------------------------------------
+  // ---- maps over both properties ------------------------------------------------------------------------
 
   drawMap() {
     const [s, w, h] = this.svg(this.other);
@@ -283,30 +303,31 @@ export class SweepPanel {
     const hi = known.length ? Math.max(...known) : 1;
     // The unscaled deck is solved exactly: its error is round-off, which must not set the scale.
     const lo = Math.max(known.length ? Math.min(...known) : 1, error ? hi / 100 : 0);
-    const [left, top] = [46, 4];
-    const [cw, ch] = [(w - left - 4) / this.n, (h - top - 32) / this.n];
+    const [n, rows] = this.shape;
+    const [first, second] = this.axes;
+    const [left, top] = [second ? 50 : 8, 4];
+    const [cw, ch] = [(w - left - 4) / n, Math.min(h - top - 32, second ? Infinity : 60) / rows];
+    const below = top + rows * ch;
     s.setAttribute("aria-label", error ? "Estimated error at every point" : "Frequency of the selected track at every point");
-    const every = [Math.ceil(44 / cw), Math.ceil(13 / ch)];
+    const every = [Math.ceil(46 / cw), Math.ceil(13 / ch)];
     let present = null;
     values.forEach((v, point) => {
-      const [i, j] = [Math.floor(point / this.n), point % this.n];
-      const [x, y] = [left + i * cw, top + (this.n - 1 - j) * ch];
+      const [i, j] = this.position(point);
+      const [x, y] = [left + i * cw, top + (rows - 1 - j) * ch];
       const fill = v > 0 ? rampColor(hi > lo ? Math.log(v / lo) / Math.log(hi / lo) : 0.5) : "#2a323c";
       const what = !error ? (v === null ? `Track ${this.names.get(this.wanted)} is not among the modes found here` : `${short(v)} Hz`)
         : v === null ? `Full solve${this.points[point].certified ? ", no mode missing" : ", not certified"}` : `Estimated error ${percent(v)}`;
       const cell = this.hoverable(svgEl("rect", { class: "cell", x: x + 0.5, y: y + 0.5, width: Math.max(1, cw - 1), height: Math.max(1, ch - 1), fill }),
-        `${what}\n${this.at(point)}`, () => this.moveTo(i, j));
+        `${what}\n${this.at(point)}`, () => this.moveTo([i, j]));
       if (point === this.point) present = cell;
       s.append(cell);
       if (error && v === null) s.append(svgEl("circle", { cx: x + cw / 2, cy: y + ch / 2, r: 2.5, fill: "#e4e8ed", "pointer-events": "none" }));
     });
     present.classList.add("now");
     s.append(present); // above its neighbors
-    this.scales.forEach((v, k) => {
-      if (k % every[0] === 0) s.append(svgEl("text", { x: left + (k + 0.5) * cw, y: h - 18, "text-anchor": "middle" }, times(v)));
-      if (k % every[1] === 0) s.append(svgEl("text", { x: left - 5, y: top + (this.n - 0.5 - k) * ch + 4, "text-anchor": "end" }, times(v)));
-    });
-    s.append(svgEl("text", { x: left + (w - left) / 2, y: h - 3, "text-anchor": "middle" }, "E, with G upwards"));
+    for (let k = 0; k < n; k += every[0]) s.append(svgEl("text", { x: left + (k + 0.5) * cw, y: below + 14, "text-anchor": "middle" }, this.tick(0, k)));
+    for (let k = 0; second && k < rows; k += every[1]) s.append(svgEl("text", { x: left - 5, y: top + (rows - 0.5 - k) * ch + 4, "text-anchor": "end" }, this.tick(1, k)));
+    s.append(svgEl("text", { x: left + (w - left) / 2, y: below + 29, "text-anchor": "middle" }, second ? `${first.label}, with ${second.label} upwards` : first.label));
     this.otherNote.textContent = error
       ? `Worst mode, from ${percent(lo)} or less (dark) to ${percent(hi)} (bright). Dots: full solves.`
       : `Track ${this.names.get(this.wanted)}, from ${short(lo)} Hz (dark) to ${short(hi)} Hz (bright).`;
@@ -314,13 +335,14 @@ export class SweepPanel {
 
   // ---- sensitivity ------------------------------------------------------------------------------
 
-  /** `2 d ln f / d ln p` along the track, from the neighboring points; null if it has none. */
+  /** `2 d ln f / d ln p` along the track, from the neighboring points; null if there are none, or none above 0. */
   sensitivity(mode) {
     const slice = this.slice(), k = slice.indexOf(this.point);
     const track = this.points[this.point].track[mode];
     const at = [k - 1, k, k + 1].map((m) => {
       const p = this.points[slice[m]], i = p ? p.track.indexOf(track) : -1;
-      return i < 0 || p.rigid[i] ? null : [Math.log(this.scales[m]), Math.log(p.frequencies[i])];
+      const v = this.axes[this.axis].values[m];
+      return i < 0 || p.rigid[i] || !(v > 0) ? null : [Math.log(v), Math.log(p.frequencies[i])];
     }).filter(Boolean);
     return at.length < 2 ? null : (2 * (at.at(-1)[1] - at[0][1])) / (at.at(-1)[0] - at[0][0]);
   }
@@ -329,10 +351,10 @@ export class SweepPanel {
     const [s, w, h] = this.svg(this.other);
     if (w < 80 || h < 60) return;
     const { track } = this.points[this.point];
-    const name = this.axis.toUpperCase();
+    const name = this.axes[this.axis].label;
     s.setAttribute("aria-label", `Sensitivity of every mode to ${name}`);
     const values = track.map((_, mode) => this.sensitivity(mode));
-    const max = Math.max(...values.map((v) => v ?? 0), 0.01);
+    const max = Math.max(...values.map((v) => Math.abs(v ?? 0)), 0.01);
     const [left, right, top] = [34, w - 44, 2];
     const row = (h - top) / track.length;
     const every = Math.ceil(11 / row);
@@ -341,12 +363,12 @@ export class SweepPanel {
       const y = top + mode * row;
       if (mode % every === 0 || on) s.append(svgEl("text", { x: left - 6, y: y + row / 2 + 4, "text-anchor": "end", class: on ? "on" : "" }, this.names.get(track[mode])));
       const text = v === null ? "unknown" : percent(v);
-      const width = Math.max(1, ((right - left) * Math.max(0, v ?? 0)) / max);
-      s.append(svgEl("rect", { class: `bar${on ? " on" : ""}`, x: left, y: y + row * 0.15, width, height: row * 0.7 }));
+      const width = Math.max(1, ((right - left) * Math.abs(v ?? 0)) / max);
+      s.append(svgEl("rect", { class: `bar${v < 0 ? " falls" : ""}${on ? " on" : ""}`, x: left, y: y + row * 0.15, width, height: row * 0.7 }));
       if (row >= 11 || on) s.append(svgEl("text", { x: left + width + 5, y: y + row / 2 + 4 }, text));
       s.append(this.hoverable(svgEl("rect", { x: 0, y, width: w, height: row, fill: "transparent" }),
         `${this.describe(this.point, mode)}\nSensitivity to ${name}: ${text}`, () => this.goTo(this.point, mode)));
     });
-    this.otherNote.textContent = `100 %: the frequency grows as √${name}. Tracks in order of frequency at ${this.at(this.point)}.`;
+    this.otherNote.textContent = `100 %: the frequency grows as √${name}${values.some((v) => v < -1e-6) ? "; below 0 it falls" : ""}. Tracks in order of frequency at ${this.at(this.point)}.`;
   }
 }

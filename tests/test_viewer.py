@@ -797,48 +797,146 @@ def test_show_blocks_until_ctrl_c() -> None:
 
 # --- sweeps -------------------------------------------------------------------------------------
 
-@pytest.fixture
-def sweep_folder(tmp_path: Path) -> tuple[Path, object]:
-    """A folder as `material-sweep --out` writes it, for 2 x 2 points that all have the same modes."""
-    res = solve("shells")[0].result
-    info, n = res.viewer_info(), res.n_modes
-    shapes = np.stack([np.frombuffer(res.mode_bytes(m), "<f4") for m in range(n)])
-    # A basis that is not the modes themselves.
-    mix = np.eye(n) + 0.5 * np.eye(n, k=1)
-    (np.linalg.inv(mix) @ shapes).astype("<f4").tofile(tmp_path / "basis.f32")
-    np.stack([mix * (p + 1) for p in range(4)]).astype("<f8").tofile(tmp_path / "coefficients.f64")
-    (tmp_path / "mesh.bin").write_bytes(res.viewer_mesh_bytes())
-    point = {
-        "full": True, "certified": True, "frequencies": res.frequencies_hz.tolist(), "rigid": [False] * n,
-        "error": [0.0] * n, "track": list(range(n)), "mac_e": [1.0] * n, "mac_g": [None] * n,
-    }
-    (tmp_path / "sweep.json").write_text(json.dumps({
-        "version": 1, "title": "T", "deck": "d.bdf", "mid": 1, "n_basis": n, "n_modes": n, "types": info["types"],
-        "sections": info["sections"], "properties": info["properties"], "scales": [0.5, 2.0], "points": [point] * 4,
-    }))
-    return tmp_path, res
+@pytest.fixture(scope="module")
+def shells() -> object:
+    return _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
 
 
-def test_sweep_is_served_like_subcases_with_shapes_put_together_from_the_basis(sweep_folder) -> None:
-    folder, res = sweep_folder
-    with nastran_viewer.show_sweep(folder, block=False, open_browser=False) as viewer:
+@pytest.fixture(scope="module")
+def sweep(shells) -> object:
+    return shells.sweep({"MAT1 1": {"E": (2e10, 2e11)}, "MAT8 2": {"E1": (0.5e11, 2e11)}}, points=(4, 3), subcase=1)
+
+
+def same(a: np.ndarray, b: np.ndarray, rtol: float) -> None:
+    """Equal columns, up to the sign of each."""
+    sign = np.where((a * b).sum(0) < 0, -1, 1)
+    assert (np.linalg.norm(sign * a - b, axis=0) <= rtol * np.linalg.norm(b, axis=0)).all()
+
+
+def test_sweep_tables_and_results_equal_normal_solves(shells, sweep) -> None:
+    assert sweep.shape == (4, 3) and sweep.frequencies_hz.shape == (4, 3, 4)
+    assert sweep.properties == [("MAT1 1", "E"), ("MAT8 2", "E1")] and sweep.deck_values == [7e10, 1.35e11]
+    np.testing.assert_allclose(sweep.values[0], np.geomspace(2e10, 2e11, 4))
+    assert sweep.frequency_errors.max() <= 1e-3 and not sweep.is_full_solve.all()
+    assert sweep.track_mac.shape == (4, 3, 2, 4) and np.isnan(sweep.track_mac[-1, :, 0]).all()
+    for at in [(0, 0), (1, 1), (2, 1)]:
+        ours, theirs = sweep.result(*at), shells.solve(sweep.settings(*at))[0].result
+        np.testing.assert_allclose(sweep.frequencies_hz[at], theirs.frequencies_hz, rtol=1e-3)
+        np.testing.assert_allclose(ours.frequencies_hz, theirs.frequencies_hz, rtol=1e-8)
+        np.testing.assert_allclose(ours.effective_mass, theirs.effective_mass, atol=1e-6 * theirs.effective_mass.max())
+        same(ours.phi_g, theirs.phi_g, 1e-4)
+        eids = sorted(theirs.element_stresses)
+        same(*(np.concatenate([s[e] for e in eids]) for s in (ours.element_stresses, theirs.element_stresses)), 1e-4)
+        assert ours.f06_text.count("\n") == theirs.f06_text.count("\n")
+    # Negative numbers count from the end, as in NumPy.
+    np.testing.assert_allclose(sweep.result(-1, -1).frequencies_hz, sweep.frequencies_hz[3, 2], rtol=1e-3)
+
+
+def test_a_result_of_a_sweep_can_be_shown_and_solved_again_with_its_constraints(sweep) -> None:
+    res = sweep.result(3, 0)
+    again = _nastran_rs.model_of_results([res]).solve()[0].result
+    np.testing.assert_allclose(again.frequencies_hz, res.frequencies_hz, rtol=1e-8)
+
+
+def test_sweep_options(shells) -> None:
+    one = shells.sweep({"MAT1 1": {"NU": (0.0, 0.4)}}, points=3, spacing="linear", settings={"modes": 5}, subcase=3)
+    assert one.shape == (3,) and one.frequencies_hz.shape == (3, 5)
+    np.testing.assert_allclose(one.values[0], [0.0, 0.2, 0.4])
+    assert one.is_rigid_body.all()  # subcase 3 is free
+    assert one.settings(1) == {"modes": 5, "cards": {"MAT1 1": {"NU": 0.2}}}
+    relative = shells.sweep({"MAT1 1": {"E": (0.1, 10)}}, points=3, relative=True, subcase=1)
+    assert relative.values[0].tolist() == pytest.approx([7e9, 7e10, 7e11]) and relative.relative
+    assert relative.values[0][1] == 7e10
+    events = []
+    shells.sweep({"MAT1 1": {"E": (6e10, 7e10)}}, points=2, subcase=1, progress=lambda *e: events.append(e))
+    assert [e[1] for e in events] == ["SWEEP", "SWEEP", "DONE"] and events[-1][3] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("vary", "options", "message"),
+    [
+        ({"MAT1 1": {"E": (1e10, 1e11)}}, {"subcase": None}, "choose one, as in subcase=1"),
+        ({"MAT1 1": {"E": (1e10, 1e11)}}, {"subcase": 9}, "no such subcase"),
+        ({}, {}, "one or two properties"),
+        ({"MAT1 1": {"E": (1e10, 1e11), "NU": (0.1, 0.2), "RHO": (1, 2)}}, {}, "one or two properties"),
+        ({"MAT1 9": {"E": (1e10, 1e11)}}, {}, "there is no MAT1 9"),
+        ({"MAT1 1": {"E1": (1e10, 1e11)}}, {}, "only E, G, NU, RHO"),
+        ({"PSHELL 11": {"T": (0.01, 0.02)}}, {}, "only values of MAT1 and MAT8"),
+        ({"MAT1 1": {"E": (1e11, 1e10)}}, {}, "from a lower to a higher"),
+        ({"MAT1 1": {"E": (1e10, 2e10, 3e10)}}, {}, "lowest, highest"),
+        ({"MAT1 1": {"E": 1e10}}, {}, "lowest, highest"),
+        ({"MAT1 1": {"NU": (0.0, 0.3)}}, {}, 'spacing="linear"'),
+        ({"MAT1 1": {"NU": (0.1, 0.7)}}, {}, "at most 0.5"),
+        ({"MAT1 1": {"E": (1e10, 1e11)}}, {"points": 1}, "at least 2"),
+        ({"MAT1 1": {"E": (1e10, 1e11)}}, {"points": (3, 3)}, "Got 2 for 1"),
+        ({"MAT1 1": {"E": (1e10, 1e11)}}, {"spacing": "cubic"}, "spacing must be"),
+        ({"MAT1 1": {"E": (1e10, 1e11)}}, {"settings": {"v2": 100.0}}, "frequency range"),
+    ],
+)
+def test_sweeps_that_make_no_sense_are_refused(shells, vary, options, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        shells.sweep(vary, **{"subcase": 1, **options})
+
+
+def test_a_wrong_index_is_refused_and_a_sweep_can_be_cancelled(shells, sweep) -> None:
+    for index in [(4, 0), (0, -4), (1,), (1, 1, 1)]:
+        with pytest.raises(IndexError):
+            sweep.result(*index)
+    token = _nastran_rs.CancellationToken()
+    token.cancel()
+    with pytest.raises(_nastran_rs.SolveCancelled):
+        shells.sweep({"MAT1 1": {"E": (1e10, 1e11)}}, subcase=1, cancel_token=token)
+    with pytest.raises(_nastran_rs.SolveCancelled):
+        sweep.result(0, 0, cancel_token=token)
+
+
+def test_sweep_is_served_like_subcases_with_energies_on_request(sweep) -> None:
+    with nastran_viewer.show(sweep, block=False, open_browser=False) as viewer:
         info = json.loads(get(viewer.url + "api/info")[2])
-        assert [s["id"] for s in info["subcases"]] == ["E0.5-G0.5", "E0.5-G2", "E2-G0.5", "E2-G2"]
-        assert {s["mesh"] for s in info["subcases"]} == {0}
-        assert info["sweep"]["scales"] == [0.5, 2.0] and len(info["sweep"]["points"]) == 4
-        assert get(viewer.url + "api/0/mesh")[2] == res.viewer_mesh_bytes()
-        got = np.frombuffer(get(viewer.url + "api/2/mode/1")[2], "<f4")
-        want = 3 * np.frombuffer(res.mode_bytes(1), "<f4")
-        np.testing.assert_allclose(got, want, atol=1e-5 * np.abs(want).max())
-        assert get(viewer.url + "api/2/energy/1")[0] == 204
+        assert len(info["subcases"]) == 12 and {s["mesh"] for s in info["subcases"]} == {0}
+        assert info["subcases"][4]["id"] == f"E{sweep.values[0][1]:.3g}-E1{sweep.values[1][1]:.3g}"
+        assert info["subcases"][4]["frequencies"] == sweep.frequencies_hz[1, 1].tolist()
+        assert info["sweep"]["energies"] and [a["name"] for a in info["sweep"]["axes"]] == ["E", "E1"]
+        assert info["model"]["error"] is None and info["model"]["deck"] is None  # nothing to solve
+        assert get(viewer.url + "api/0/mesh")[2] == sweep.viewer_mesh_bytes()
         assert get(viewer.url + "sweep.js")[0] == 200
+        # The shape put together from the basis is that of the normal result.
+        res = sweep.result(1, 1)
+        got, want = (np.frombuffer(b, "<f4")[:, None] for b in (get(viewer.url + "api/4/mode/1")[2], res.mode_bytes(1)))
+        same(got, want, 0.03)
+        assert get(viewer.url + "api/4/energy/1")[0] == 204
+        assert get(viewer.url + "api/4/energy/1?compute")[2] == res.strain_energy_bytes(1)
+        assert get(viewer.url + "api/4/energy/2")[0] == 200  # kept
+        eid = int(res.element_ids[0])
+        assert json.loads(get(viewer.url + f"api/4/element/{eid}")[2]) == json.loads(json.dumps(res.element_info(eid)))
         with pytest.raises(urllib.error.HTTPError):
-            get(viewer.url + "api/4/mode/0")
+            get(viewer.url + "api/12/mode/0")
 
 
-def test_a_folder_without_a_sweep_is_refused(tmp_path: Path) -> None:
-    with pytest.raises(FileNotFoundError, match="material-sweep --out"):
-        nastran_viewer.show_sweep(tmp_path, block=False, open_browser=False)
+def test_a_saved_sweep_shows_the_same_without_energies(sweep, tmp_path: Path) -> None:
+    folder = tmp_path / "new" / "sweep"
+    nastran_viewer.save_sweep(sweep, folder)
+    with (
+        nastran_viewer.show(sweep, block=False, open_browser=False) as live,
+        nastran_viewer.show(folder, block=False, open_browser=False) as saved,
+    ):
+        a, b = (json.loads(get(v.url + "api/info")[2]) for v in (live, saved))
+        assert a["sweep"].pop("energies") and not b["sweep"].pop("energies")
+        assert a == b
+        for page in ("mesh", "mode/2"):
+            assert get(live.url + "api/7/" + page)[2] == get(saved.url + "api/7/" + page)[2]
+        assert get(saved.url + "api/7/energy/1")[0] == 204
+        assert get(saved.url + "api/7/element/1")[0] == 200
+
+
+def test_only_sweeps_are_saved_and_opened_from_folders(solved, tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError, match="save_sweep"):
+        nastran_viewer.show(tmp_path, block=False, open_browser=False)
+    with pytest.raises(TypeError, match="RustSweepResult"):
+        nastran_viewer.save_sweep(solved["lines"], tmp_path)
+    (tmp_path / "sweep.json").write_text('{"version": 1}')
+    with pytest.raises(ValueError, match="another version"):
+        nastran_viewer.show(tmp_path, block=False, open_browser=False)
 
 
 def test_a_normal_result_has_no_sweep(solved) -> None:

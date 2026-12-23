@@ -448,6 +448,7 @@ fn run_sol103_deck_inner(
                 m_nn,
                 &group_state.g_m,
                 base_warnings,
+                None,
                 config,
                 token,
                 par,
@@ -599,6 +600,7 @@ fn run_sol103_inner(
         st.m_nn,
         &st.g_m,
         warnings,
+        None,
         config,
         token,
         par,
@@ -701,6 +703,8 @@ fn solve_steps5_to_12(
     m_nn: SymCsc<u32>,
     g_m: &Csc,
     mut warnings: Vec<String>,
+    // Modes of a sweep and its shift. Step 8 then only has to refine them.
+    known: Option<(ReadOutput, f64)>,
     config: &SolveConfig,
     token: &CancellationToken,
     par: Par,
@@ -758,17 +762,24 @@ fn solve_steps5_to_12(
     // =========================================================================
     // STEP 8: Real Eigenvalue Extraction (READ / REIGL) — drops factor before Step 9
     // =========================================================================
-    let mut read_out = read_modes(
-        model,
-        uset,
-        &smp,
-        &gpwg,
-        union_opt.as_ref(),
-        symbolic_opt.take(),
-        config,
-        token,
-        par,
-    )?;
+    let refined = match (known, &union_opt) {
+        (Some(modes), Some(union)) => sweep::refined(modes, &smp, union, &mut symbolic_opt, config, par)?,
+        _ => None,
+    };
+    let mut read_out = match refined {
+        Some(modes) => modes,
+        None => read_modes(
+            model,
+            uset,
+            &smp,
+            &gpwg,
+            union_opt.as_ref(),
+            symbolic_opt.take(),
+            config,
+            token,
+            par,
+        )?,
+    };
 
     if read_out.sturm_status != SturmStatus::Verified {
         warnings.push(format!(

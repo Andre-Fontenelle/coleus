@@ -16,13 +16,14 @@ use nastran_core::{
 };
 use nastran_sol103::output::{flatbin, npy, op2};
 use nastran_sol103::edit::{CardEdit, card_values, edited, materials_of, users_of};
+use nastran_sol103::sweep::{Axis, Property, SweepPoint, SweepResult, run_sweep};
 use nastran_sol103::viewer::{Card, RetainedModel, SECTION_NAMES, TYPE_NAMES, Value, ViewerData, ViewerHandle, ViewerSource};
 use nastran_sol103::{Sol103Result, SubcaseResult, viz};
-use numpy::{IntoPyArray, PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2};
+use numpy::{Element, IntoPyArray, PyArray1, PyArray2, PyArrayDyn, PyReadonlyArray1, PyReadonlyArray2};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyIOError, PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyAny, PyBytes, PyDict, PyList};
+use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyTuple};
 
 create_exception!(
     _nastran_rs,
@@ -793,6 +794,57 @@ impl PyModel {
         wrap_subcases(py, solved)
     }
 
+    /// Find the modes for a grid of values of one or two material properties, from a few full
+    /// solves. `vary` has the range of each, as in `{"MAT1 1": {"E": (7e9, 7e11)}}`.
+    #[pyo3(signature = (vary, *, points = None, spacing = None, relative = false, tolerance = 1e-3, settings = None, subcase = None, progress = None, cancel_token = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn sweep(
+        &self,
+        py: Python<'_>,
+        vary: &Bound<'_, PyDict>,
+        points: Option<&Bound<'_, PyAny>>,
+        spacing: Option<&Bound<'_, PyAny>>,
+        relative: bool,
+        tolerance: f64,
+        settings: Option<&Bound<'_, PyDict>>,
+        subcase: Option<u32>,
+        progress: Option<Py<PyAny>>,
+        cancel_token: Option<PyRef<'_, PyCancellationToken>>,
+    ) -> PyResult<PySweepResult> {
+        let mut deck = self.deck_with(&self.settings_from(settings)?)?;
+        let ids: Vec<u32> = deck.subcases.iter().map(|s| s.id).collect();
+        match subcase {
+            Some(id) => deck.subcases.retain(|s| s.id == id),
+            None if ids.len() > 1 => {
+                return Err(PyValueError::new_err(format!("The deck has the subcases {ids:?}; choose one, as in subcase={}.", ids[0])));
+            }
+            None => {}
+        }
+        let Some(sc) = deck.subcases.first() else {
+            return Err(PyValueError::new_err(format!("There is no such subcase, only {ids:?}.")));
+        };
+        if sc.eigrl.nd.is_none() || sc.eigrl.v1.is_some() || sc.eigrl.v2.is_some() {
+            return Err(PyValueError::new_err(
+                "A sweep finds a number of lowest modes, but the EIGRL card asks for a frequency range. Use settings={\"modes\": 20, \"v1\": None, \"v2\": None}.",
+            ));
+        }
+        let axes = axes_from(&deck.base_model, vary, points, spacing, relative)?;
+        let deck_values = axes.iter().map(|a| a.property.value(&deck.base_model)).collect::<Result<_, _>>().map_err(map_nastran_err)?;
+        let settings = match settings {
+            Some(s) => s.copy()?,
+            None => PyDict::new(py),
+        };
+
+        let base = self.handle.source().clone();
+        let config = base.config().clone();
+        let inner = run_cancellable(py, progress, token_of(cancel_token), move |tok, sink| {
+            let source = base.with_deck(Arc::new(deck.clone()))?;
+            run_sweep(deck, source, axes, tolerance, &config, tok, sink)
+        })?;
+        let file = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
+        Ok(PySweepResult { inner, settings: settings.unbind(), deck_values, relative, title: self.title.clone(), file: file.unwrap_or_default() })
+    }
+
     /// Warnings, mass properties (in input units, `None` if unknown) and unconnected grids, with
     /// `settings` as for `solve`.
     #[pyo3(signature = (settings = None))]
@@ -807,6 +859,310 @@ impl PyModel {
         d.set_item("inertia", c.mass.as_ref().map(|g| g.i_cg))?;
         d.set_item("unconnected", c.unconnected)?;
         Ok(d)
+    }
+}
+
+/// One item per property: the same for all, or a sequence.
+fn per_property<T: Clone + for<'a, 'py> FromPyObject<'a, 'py>>(given: &Bound<'_, PyAny>, n: usize, what: &str) -> PyResult<Vec<T>> {
+    if let Ok(one) = given.extract::<T>() {
+        return Ok(vec![one; n]);
+    }
+    let all: Vec<T> = given.extract().map_err(|_| PyValueError::new_err(what.to_string()))?;
+    if all.len() == n { Ok(all) } else { Err(PyValueError::new_err(format!("{what} Got {} for {n} properties.", all.len()))) }
+}
+
+/// The values to solve for, from the arguments of `RustModel.sweep`.
+fn axes_from(
+    model: &Model,
+    vary: &Bound<'_, PyDict>,
+    points: Option<&Bound<'_, PyAny>>,
+    spacing: Option<&Bound<'_, PyAny>>,
+    relative: bool,
+) -> PyResult<Vec<Axis>> {
+    let bad = PyValueError::new_err::<String>;
+    let mut ranges = Vec::new();
+    for (title, values) in vary {
+        let title: String = title.extract()?;
+        let (card, id) = split_title(&title)?;
+        let values = values.cast_into::<PyDict>().map_err(|_| bad(format!("{title} must have a range per value, as in {{\"E\": (7e9, 7e11)}}.")))?;
+        for (name, range) in values {
+            let property = Property { card: card.into(), id, name: name.extract()? };
+            let range: Vec<f64> = range.extract().map_err(|_| bad(format!("{property}: give its range as (lowest, highest).")))?;
+            let &[lo, hi] = range.as_slice() else {
+                return Err(bad(format!("{property}: give its range as (lowest, highest); points sets how many values are in between.")));
+            };
+            if !(lo < hi && lo.is_finite() && hi.is_finite()) {
+                return Err(bad(format!("{property}: the range must go from a lower to a higher value.")));
+            }
+            ranges.push((property, lo, hi));
+        }
+    }
+    let n = ranges.len();
+    if !(1..=2).contains(&n) {
+        return Err(bad(format!("Give one or two properties to vary, not {n}.")));
+    }
+    let counts: Vec<usize> = match points {
+        Some(p) => per_property(p, n, "points must be a whole number, or one per property.")?,
+        None => vec![9; n],
+    };
+    let spacings: Vec<String> = match spacing {
+        Some(s) => per_property(s, n, "spacing must be \"log\" or \"linear\", or one per property.")?,
+        None => vec!["log".into(); n],
+    };
+    let mut out = Vec::new();
+    for (((property, mut lo, mut hi), count), spacing) in ranges.into_iter().zip(counts).zip(spacings) {
+        let deck = property.value(model).map_err(map_nastran_err)?;
+        if count < 2 {
+            return Err(bad("points must be at least 2.".into()));
+        }
+        if relative {
+            if deck == 0.0 {
+                return Err(bad(format!("{property} is 0 in the deck, so its range cannot be relative.")));
+            }
+            (lo, hi) = (lo * deck, hi * deck);
+        }
+        let at = |i: usize| i as f64 / (count - 1) as f64;
+        let mut values: Vec<f64> = match spacing.as_str() {
+            "log" if lo > 0.0 => (0..count).map(|i| lo * (hi / lo).powf(at(i))).collect(),
+            "log" => return Err(bad(format!("{property}: a range that reaches 0 or below needs spacing=\"linear\"."))),
+            "linear" => (0..count).map(|i| lo + (hi - lo) * at(i)).collect(),
+            _ => return Err(bad(format!("spacing must be \"log\" or \"linear\", not {spacing:?}."))),
+        };
+        values[count - 1] = hi;
+        // The deck itself, without the round-off of the spacing.
+        values.iter_mut().filter(|v| (**v - deck).abs() < 1e-12 * deck.abs()).for_each(|v| *v = deck);
+        out.push(Axis { property, values });
+    }
+    Ok(out)
+}
+
+/// Modes for a grid of values of one or two material properties, from `RustModel.sweep`.
+/// Arrays have one axis per property, in the order given, and then one for the modes.
+#[pyclass(name = "RustSweepResult", module = "_nastran_rs", frozen)]
+pub struct PySweepResult {
+    inner: SweepResult,
+    /// As given to `sweep`.
+    settings: Py<PyDict>,
+    deck_values: Vec<f64>,
+    relative: bool,
+    title: String,
+    file: String,
+}
+
+impl PySweepResult {
+    fn n_modes_max(&self) -> usize {
+        self.inner.points.iter().map(|p| p.modes.read.eigenvalues.len()).max().unwrap_or(0)
+    }
+
+    /// An array over the points, with `inner` more axes that `row` gives the values of.
+    fn array<'py, T: Element>(
+        &self,
+        py: Python<'py>,
+        inner: &[usize],
+        missing: T,
+        row: impl Fn(&SweepPoint) -> Vec<T>,
+    ) -> PyResult<Bound<'py, PyArrayDyn<T>>> {
+        let size: usize = inner.iter().product();
+        let mut flat = Vec::with_capacity(size * self.inner.points.len());
+        for p in &self.inner.points {
+            let mut values = row(p);
+            values.resize_with(size, || missing.clone_ref(py));
+            flat.append(&mut values);
+        }
+        let shape: Vec<usize> = self.inner.shape().iter().chain(inner).copied().collect();
+        let array = numpy::ndarray::ArrayD::from_shape_vec(shape, flat);
+        Ok(array.map_err(|e| PyRuntimeError::new_err(format!("sweep shape error: {e}")))?.into_pyarray(py))
+    }
+
+    /// Position of a point in the list; negative numbers count from the end.
+    fn point(&self, index: &Bound<'_, PyTuple>) -> PyResult<usize> {
+        let shape = self.inner.shape();
+        let given: Vec<isize> = index.extract()?;
+        if given.len() != shape.len() {
+            return Err(PyIndexError::new_err(format!("give {} number(s), one per property", shape.len())));
+        }
+        given.iter().zip(&shape).try_fold(0, |at, (&i, &n)| {
+            let k = if i < 0 { i + n as isize } else { i };
+            let ok = (0..n as isize).contains(&k);
+            if ok { Ok(at * n + k as usize) } else { Err(PyIndexError::new_err(format!("{i} is out of range for {n} values"))) }
+        })
+    }
+}
+
+#[pymethods]
+impl PySweepResult {
+    /// `TITLE` of the deck, or empty.
+    #[getter]
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    /// Name of the file the model was read from, or empty.
+    #[getter]
+    fn file(&self) -> &str {
+        &self.file
+    }
+
+    /// What was varied, as `(card, name)`, such as `("MAT1 1", "E")`.
+    #[getter]
+    fn properties(&self) -> Vec<(String, String)> {
+        self.inner.axes.iter().map(|a| (format!("{} {}", a.property.card, a.property.id), a.property.name.clone())).collect()
+    }
+
+    /// The values of each property.
+    #[getter]
+    fn values<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyArray1<f64>>> {
+        self.inner.axes.iter().map(|a| a.values.clone().into_pyarray(py)).collect()
+    }
+
+    /// The value of each property in the deck.
+    #[getter]
+    fn deck_values(&self) -> Vec<f64> {
+        self.deck_values.clone()
+    }
+
+    /// Whether the ranges were given relative to the deck.
+    #[getter]
+    fn relative(&self) -> bool {
+        self.relative
+    }
+
+    /// Number of values of each property.
+    #[getter]
+    fn shape<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyTuple>> {
+        PyTuple::new(py, self.inner.shape())
+    }
+
+    /// Frequencies in Hz, ascending at each point; `NaN` where a point has fewer modes.
+    #[getter]
+    fn frequencies_hz<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+        self.array(py, &[self.n_modes_max()], f64::NAN, |p| p.modes.frequencies_hz())
+    }
+
+    /// Estimated relative error of each frequency; 0 at full solves.
+    #[getter]
+    fn frequency_errors<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+        self.array(py, &[self.n_modes_max()], f64::NAN, |p| p.modes.error.iter().map(|e| 0.5 * e).collect())
+    }
+
+    #[getter]
+    fn is_rigid_body<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
+        self.array(py, &[self.n_modes_max()], false, |p| p.modes.read.is_rigid_body.clone())
+    }
+
+    /// Which modes of different points have the same shape: equal numbers, or -1 for no mode.
+    #[getter]
+    fn tracks<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<i64>>> {
+        self.array(py, &[self.n_modes_max()], -1, |p| p.track.iter().map(|&t| t as i64).collect())
+    }
+
+    /// Likeness (MAC) of each mode to the same track at the next value of each property, with
+    /// one more axis for the property before that of the modes. `NaN` if it is not there.
+    #[getter]
+    fn track_mac<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+        let n = self.n_modes_max();
+        self.array(py, &[self.inner.axes.len(), n], f64::NAN, |p| {
+            p.mac.iter().flat_map(|m| (0..n).map(|i| m.get(i).copied().flatten().unwrap_or(f64::NAN))).collect()
+        })
+    }
+
+    /// Which points were solved fully, instead of with the reduced basis.
+    #[getter]
+    fn is_full_solve<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
+        self.array(py, &[], false, |p| vec![p.full])
+    }
+
+    /// Which points are proven to lack no mode. Only full solves can be.
+    #[getter]
+    fn is_verified<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<bool>>> {
+        self.array(py, &[], false, |p| vec![p.modes.certified()])
+    }
+
+    /// `settings` with which `RustModel.solve` solves a point fully.
+    #[pyo3(signature = (*index))]
+    fn settings<'py>(&self, py: Python<'py>, index: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyDict>> {
+        let point = self.point(index)?;
+        let out = self.settings.bind(py).copy()?;
+        let cards = PyDict::new(py);
+        if let Some(given) = out.get_item("cards")? {
+            for (title, values) in given.cast_into::<PyDict>()? {
+                cards.set_item(title, values.cast_into::<PyDict>()?.copy()?)?;
+            }
+        }
+        for e in self.inner.edits(point) {
+            let title = format!("{} {}", e.card, e.id);
+            let card = match cards.get_item(&title)? {
+                Some(c) => c.cast_into::<PyDict>()?,
+                None => PyDict::new(py),
+            };
+            for (name, v) in e.values {
+                card.set_item(name, v)?;
+            }
+            cards.set_item(title, card)?;
+        }
+        out.set_item("cards", cards)?;
+        Ok(out)
+    }
+
+    /// The normal result of a point, with forces, stresses and all else. It is worked out anew in
+    /// every call, from the modes that the sweep found.
+    #[pyo3(signature = (*index, progress = None, cancel_token = None))]
+    fn result(
+        &self,
+        py: Python<'_>,
+        index: &Bound<'_, PyTuple>,
+        progress: Option<Py<PyAny>>,
+        cancel_token: Option<PyRef<'_, PyCancellationToken>>,
+    ) -> PyResult<PySol103Result> {
+        let point = self.point(index)?;
+        let inner = run_cancellable(py, progress, token_of(cancel_token), |tok, sink| self.inner.result(point, tok, sink))?;
+        Ok(PySol103Result { inner })
+    }
+
+    /// See `RustSol103Result.viewer_info`.
+    fn viewer_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        viewer_info_to_py(py, py.detach(|| self.handle().data()).map_err(map_nastran_err)?)
+    }
+
+    /// See `RustSol103Result.viewer_mesh_bytes`.
+    fn viewer_mesh_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let buf = py.detach(|| self.handle().data().map(|d| d.pack())).map_err(map_nastran_err)?;
+        Ok(PyBytes::new(py, &buf))
+    }
+
+    /// Element, property and material values of element `eid` at a point.
+    #[pyo3(signature = (eid, *index))]
+    fn element_info<'py>(&self, py: Python<'py>, eid: u32, index: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyDict>> {
+        let edits = self.inner.edits(self.point(index)?);
+        let source = self.inner.source().with_values(&edits).map_err(PyValueError::new_err)?;
+        element_info_to_py(py, &ViewerHandle::new(source, ModelParams::default()), eid)
+    }
+
+    /// `(n_basis, 3 n_grids)` Basic translations of the shapes that all modes are made of.
+    fn viewer_basis<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let (n, all) = (self.inner.basis_size(), self.inner.basis_translations.clone());
+        let arr = numpy::ndarray::Array2::from_shape_vec((n, all.len() / n.max(1)), all);
+        Ok(arr.map_err(|e| PyRuntimeError::new_err(format!("basis shape error: {e}")))?.into_pyarray(py))
+    }
+
+    /// Mode shapes in terms of `viewer_basis`, with the basis as the last axis.
+    fn viewer_coefficients<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArrayDyn<f64>>> {
+        let n = self.inner.basis_size();
+        self.array(py, &[self.n_modes_max(), n], 0.0, |p| {
+            let q = &p.modes.q;
+            (0..q.ncols()).flat_map(|j| (0..n).map(move |i| if i < q.nrows() { q[(i, j)] } else { 0.0 })).collect()
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        let axes: Vec<String> = self.inner.axes.iter().map(|a| format!("{} values of {}", a.values.len(), a.property)).collect();
+        format!("<RustSweepResult: {}; {} of {} points solved fully>", axes.join(" x "), self.inner.n_full_solves, self.inner.points.len())
+    }
+}
+
+impl PySweepResult {
+    fn handle(&self) -> ViewerHandle {
+        ViewerHandle::new(self.inner.source().clone(), ModelParams::default())
     }
 }
 
@@ -1422,6 +1778,7 @@ fn _nastran_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySubcaseResult>()?;
     m.add_class::<PyCancellationToken>()?;
     m.add_class::<PyModel>()?;
+    m.add_class::<PySweepResult>()?;
     m.add("SolveCancelled", m.py().get_type::<SolveCancelled>())?;
     m.add_function(wrap_pyfunction!(write_op2_subcases, m)?)?;
     m.add_function(wrap_pyfunction!(run_sol103, m)?)?;

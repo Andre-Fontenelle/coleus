@@ -50,22 +50,24 @@ class Solver:
         self.settings: dict[str, Any] = {}
         self.edited: list[str] = []
         self.solved_with: dict[str, Any] | None = None
-        # None if the results being shown are from different runs.
-        self.model: Any = server.subcases[0].result
-        if _is_solved(self.model):
+        # None if the results being shown are from different runs or a sweep.
+        self.model: Any = None if server.sweep else server.subcases[0].result
+        if self.model is not None and _is_solved(self.model):
             import _nastran_rs
 
             self.solved_with = {}
             try:
                 self.model = _nastran_rs.model_of_results([s.result for s in server.subcases])
-            except (TypeError, ValueError):  # a TypeError for the points of a sweep
+            except ValueError:
                 self.model = None
 
     def info(self) -> dict[str, Any]:
-        error = self.model.setup_error if self.model else "the results are from different runs."
+        # The page does not offer to solve a sweep, so there is nothing to explain.
+        why = None if self._server.sweep else "the results are from different runs."
+        error = self.model.setup_error if self.model else why
         return {
             "settings": self.settings,
-            "deck": None if error else self.model.settings,
+            "deck": None if error or not self.model else self.model.settings,
             "error": _plain(error) if error else None,
             "edited": self.edited,
             "materials": self.model.materials if self.model else [],

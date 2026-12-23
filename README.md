@@ -505,9 +505,27 @@ These commands (Cmd+K) solve it. For results passed in from Python, they solve t
 
 From Python, `_nastran_rs.read_bdf_file("wing.bdf").solve({"modes": 20, "cards": {"MAT1 1": {"E": 7e10}}})` does the same.
 
-With results it has all of these:
+`python -m nastran_viewer wing.bdf` solves a deck and shows it. Given a folder from `save_sweep`, it opens that sweep.
 
-`python -m nastran_viewer wing.bdf` solves a deck and shows it. Given a folder saved by the `material-sweep` prototype, it shows how the modes move with `E` and `G`: see [docs/reduced_basis_sweep.md](docs/reduced_basis_sweep.md).
+### Material sweeps
+
+To see how the modes change with one or two material properties, give their ranges. Far fewer full solves than points are needed:
+
+```python
+model = _nastran_rs.read_bdf_file("wing.bdf")
+sweep = model.sweep({"MAT1 1": {"E": (7e9, 7e11), "G": (2.6e9, 2.6e11)}}, points=9)
+
+sweep.frequencies_hz                               # (9, 9, number of modes)
+result = sweep.result(4, 7)                        # the normal result of one point
+nastran_viewer.show(sweep)                         # frequencies, sensitivities and mode shapes
+nastran_viewer.save_sweep(sweep, "wing_sweep")     # to open again with show("wing_sweep")
+```
+
+See [docs/reduced_basis_sweep.md](docs/reduced_basis_sweep.md) for the options, method, accuracy and limits.
+
+### Using the viewer
+
+With results, the viewer has all of these:
 
 - **Mode**: pick it from the list, or step with the arrow buttons or Ctrl+Left / Ctrl+Right (Cmd on a Mac).
 - **Commands**: press Cmd+K (Ctrl+K on Windows and Linux) for a list of commands, and type to filter it. Type an ID to select that grid or element and zoom in on it (`12`, `grid 12`, `CQUAD4 12`), or `mode 7` to go to a mode. The mode overview and model checks open from here.

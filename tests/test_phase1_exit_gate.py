@@ -25,6 +25,18 @@ from tests.parity import Sol103Backend, max_principal_angle_rad
 # =============================================================================
 
 
+# The square root that turns an eigenvalue into a frequency magnifies the rounding error of a
+# rigid-body mode: relative input changes of 1e-13 move its frequency by up to about 4e-7 Hz.
+RIGID_BODY_TOL_HZ = 1e-5
+
+
+def assert_frequency(f_num: float, f_ana: float, rel_tol: float) -> None:
+    if f_ana == 0.0:
+        assert abs(f_num) < RIGID_BODY_TOL_HZ
+    else:
+        assert abs(f_num - f_ana) / f_ana < rel_tol
+
+
 @pytest.mark.parity
 def test_p1_analytical_case1_free_free(solver_backend: Sol103Backend) -> None:
     L, mat, pbar = s.build_beam_properties()
@@ -68,8 +80,7 @@ def test_p1_analytical_case1_free_free(solver_backend: Sol103Backend) -> None:
     assert res.sturm_status == "VERIFIED"
     assert res.max_m_ortho_err < 1e-12
     for f_num, f_ana in zip(res.frequencies_hz, analytical):
-        err = abs(f_num - f_ana) if f_ana == 0.0 else abs(f_num - f_ana) / f_ana
-        assert err < 1e-9
+        assert_frequency(f_num, f_ana, rel_tol=1e-9)
 
 
 @pytest.mark.parity
@@ -139,8 +150,7 @@ def test_p1_analytical_case3_mpc_planar(solver_backend: Sol103Backend) -> None:
     assert len(res.frequencies_hz) == 5
     assert int(np.sum(res.is_rigid_body)) == 2
     for f_num, f_ana in zip(res.frequencies_hz, analytical):
-        err = abs(f_num - f_ana) if f_ana == 0.0 else abs(f_num - f_ana) / f_ana
-        assert err < 1e-10
+        assert_frequency(f_num, f_ana, rel_tol=1e-10)
     # SDR1 MPC back-expansion u_x2 = -u_x1 on axial mode (mode 5)
     assert abs(res.phi_g[0, 4] + res.phi_g[6, 4]) < 1e-12
     assert abs(res.phi_g[0, 4]) > 0.1

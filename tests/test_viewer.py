@@ -636,7 +636,7 @@ def test_every_value_of_every_card_can_be_set() -> None:
         titles += [f"{card} {pid}" for card, pid in info["properties"]] + model.materials()
         for title in titles:
             for field, old, _, can_be_blank, kind in model.card_values(title):
-                new = {"MAT1": 1, "MAT1 or MAT8": 1, "digits": 5, "number": 0.25}.get(kind, old)
+                new = {"MAT1": 1, "MAT1 or MAT9": 1, "MAT1 or MAT2 or MAT8": 1, "digits": 5, "number": 0.25}.get(kind, old)
                 changed = {v[0]: v[1] for v in model.card_values(title, {"cards": {title: {field: new}}})}
                 assert changed == {v[0]: v[1] for v in model.card_values(title)} | {field: new}, (title, field)
                 if can_be_blank and field != "MID1":
@@ -715,16 +715,37 @@ def test_new_cards_are_like_those_in_a_file(name, element, old, new, added, card
     assert np.array_equal(unused.frequencies_hz, model.solve()[0].result.frequencies_hz)
 
 
+@pytest.mark.parametrize(
+    ("name", "old", "new", "title", "owner", "field", "changes"),
+    [
+        ("solids", "MAT1,2,2.+11,,.3,7850.", "MAT9,2,{},,,,,,2.+11\n,,,,,2.+11\n,8.+10,,,8.+10,,8.+10,7850.", "MAT9 2", "PSOLID 2", "MID", {"G11": 3e11}),
+        ("shells", "MAT8,2,1.35+11", "MAT2,2,{},,,1.+10,,5.+9,1600.\n$", "MAT2 2", "PCOMP 12", "Ply 1 MID", {"G11": 3e11}),
+    ],
+)
+def test_edit_matrix_materials(name: str, old: str, new: str, title: str, owner: str, field: str, changes: dict[str, float]) -> None:
+    deck = (DECKS / f"viewer_{name}.bdf").read_text()
+    assert deck.count(old) == 1
+    model, file = (coleus.read_bdf_str(deck.replace(old, new.format(v))) for v in ("2.+11", "3.+11"))
+    settings = {"cards": {title: changes}}
+    assert title in model.materials() and title in model.cards_of(owner)
+    assert field in [v[0] for v in model.card_values(owner)]
+    assert model.card_values(title, settings) == file.card_values(title)
+    edited, expected, before = (m.solve(c)[0].result.frequencies_hz for m, c in ((model, settings), (file, {}), (model, {})))
+    assert np.allclose(edited, expected, rtol=1e-9, atol=1e-3)
+    assert not np.allclose(edited, before, rtol=1e-6, atol=1e-3)
+
+
 def test_new_cards_must_be_complete_and_have_a_free_id() -> None:
     model = coleus.read_bdf_file(DECKS / "viewer_shells.bdf")
     kinds = ["PBAR", "PBEAM", "PROD", "PELAS", "PBUSH", "PSHELL", "PCOMP", "PSOLID"]
-    added = {f"{card} {50 + i}": 2 for i, card in enumerate(kinds)} | {"MAT1 50": 0, "MAT8 51": 0}
+    added = {f"{card} {50 + i}": 2 for i, card in enumerate(kinds)} | {"MAT1 50": 0, "MAT8 51": 0, "MAT2 52": 0, "MAT9 53": 0}
     assert model.incomplete({"added": added}) == {
         "PBAR 50": ["MID", "A", "I1", "I2", "J"], "PBEAM 51": ["MID", "A", "I1", "I2", "J"], "PROD 52": ["MID", "A"],
         "PELAS 53": ["K"], "PSHELL 55": ["MID1 or MID2", "T"], "PCOMP 56": ["Ply 1 MID", "Ply 1 T", "Ply 2 MID", "Ply 2 T"],
         "PSOLID 57": ["MID"], "MAT1 50": ["E", "NU"], "MAT8 51": ["E1", "E2", "NU12", "G12"],
+        "MAT2 52": ["G11", "G22", "G33"], "MAT9 53": ["G11", "G22", "G33", "G44", "G55", "G66"],
     }
-    assert model.materials({"added": added}) == ["MAT1 1", "MAT8 2", "MAT1 50", "MAT8 51"]
+    assert model.materials({"added": added}) == ["MAT1 1", "MAT8 2", "MAT1 50", "MAT8 51", "MAT2 52", "MAT9 53"]
     json.dumps([model.card_values(t, {"added": added}) for t in added], allow_nan=False)
     with pytest.raises(ValueError, match="MAT1 50 has no E, NU yet"):
         model.solve({"added": {"MAT1 50": 0}})

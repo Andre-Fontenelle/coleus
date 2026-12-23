@@ -24,6 +24,11 @@
 //! many times too stiff in in-plane bending. `CTRIA3` is a constant-strain triangle and stays
 //! too stiff in that case.
 //!
+//! # Bending
+//! `CQUAD4` adds the same four modes to the curvatures, coupled to the membrane ones through `B`.
+//! Without them, nothing relieves the curvature across the bending direction where the moment
+//! varies along an element. MSC results agree with this (`docs/msc_sol103_comparison.md`).
+//!
 //! # Mass policy
 //! Lumped (`COUPMASS <= 0`): translational mass `(rho t + NSM) * int N_i dA` per grid,
 //! placed at the mass centroid of the section (`ZOFFS`, or `PCOMP` `Z0`), without the rotary
@@ -32,7 +37,10 @@
 //! unsymmetric laminates couple translations and rotations exactly.
 //!
 //! # Transverse shear
-//! `PSHELL` with blank `MID3` (and `PCOMP` with any ply lacking `G1Z`/`G2Z`) is rigid in
+//! `PCOMP` takes the shear stress through the plies from equilibrium, and the stiffness from its
+//! energy: see [`laminate_shear`]. Plies carry shear in series, so a soft core governs.
+//!
+//! `PSHELL` with blank `MID3` (and `PCOMP` with any ply lacking `G1Z`/`G2Z`, or of `MAT2`) is rigid in
 //! transverse shear (Kirchhoff limit). A very large penalty would lock `CTRIA3` and amplify
 //! round-off, so a small shear flexibility is left:
 //! - `CQUAD4`: a penalty of `RIGID_SHEAR_Q4 * 12 D / h_i^2` along each local axis.
@@ -50,7 +58,7 @@ use nastran_core::{
 use crate::line::ElemMatrices;
 use crate::util::{
     DMat, M3, NodeBlock, build_transform, cross3, dot3, grid_info, lu_solve, norm3, q_iso, scale3, sub3,
-    triangle_rule,
+    is_positive_definite, triangle_rule,
 };
 
 type Q3 = [[f64; 3]; 3];
@@ -101,10 +109,43 @@ fn shell_mat(model: &Model, mid: u32, pid: u32) -> Result<ShellMat, NastranError
         };
         return Ok(ShellMat { q, gs, rho: m.rho });
     }
+    if let Some(m) = model.mat2s.get(&mid) {
+        let q = m.matrix();
+        // Zero stiffness in some directions is fine, as of stiffeners smeared over a plate.
+        let (values, _) = nastran_core::dense::sym_eig_jacobi(&q.concat(), 3);
+        if !(values[2] > 0.0 && values[0] >= -1e-9 * values[2]) {
+            return Err(NastranError::fatal_2101(
+                "EMG",
+                format!("MAT2 {mid}: its matrix has a negative stiffness in some direction, or is zero."),
+            ));
+        }
+        // It says nothing about transverse shear, so a ply of it is rigid there.
+        return Ok(ShellMat { q, gs: None, rho: m.rho });
+    }
     Err(NastranError::fatal_2101(
         "EMG",
-        format!("Shell property {pid} references undefined material {mid} (MAT1/MAT8)."),
+        format!("Shell property {pid} references undefined material {mid} (MAT1/MAT2/MAT8)."),
     ))
+}
+
+/// Transverse shear moduli of the `MID3` of a `PSHELL`, `None` = rigid in shear. Of a `MAT2`, they are
+/// `G11`, `G12` and `G22`.
+fn shear_mat(model: &Model, mid: u32, pid: u32) -> Result<Option<G2>, NastranError> {
+    let Some(m) = model.mat2s.get(&mid) else { return Ok(shell_mat(model, mid, pid)?.gs) };
+    let [g11, g12, g13, g22, g23, g33] = m.g;
+    if [g13, g23, g33].iter().any(|g| *g != 0.0) {
+        return Err(NastranError::fatal_2101(
+            "EMG",
+            format!("PSHELL {pid}: G13, G23 and G33 of MAT2 {mid} must be blank or zero, as MID3 refers to it."),
+        ));
+    }
+    if !is_positive_definite(&[g11, g12, g12, g22], 2) {
+        return Err(NastranError::fatal_2101(
+            "EMG",
+            format!("PSHELL {pid}: G11, G12 and G22 of MAT2 {mid} must be positive definite, as MID3 refers to it."),
+        ));
+    }
+    Ok(Some([[g11, g12], [g12, g22]]))
 }
 
 /// Rotate a plane-stress `Q` from material axes (axis 1 at angle `th` from element x) to element axes.
@@ -147,6 +188,61 @@ fn rotate_g(g: &G2, th: f64) -> G2 {
         }
     }
     out
+}
+
+/// Transverse shear stiffness of a laminate from plies `(t, Q, G)`, bottom to top, in laminate axes.
+///
+/// With `z` from the neutral plane of axis `i`, equilibrium gives the shear stress of a unit force
+/// as `phi_i(z) = S_i(z) / (EI)_i`, `S_i(z) = int_z^top Q_ii z dz`. Equal energy then gives the
+/// flexibility `F_ij = int phi_i phi_j (G^-1)_ij dz`. One material throughout gives `5/6 G t`.
+///
+/// Each axis bends on its own here, which is approximate where plies are at an angle to the
+/// laminate axes. `None` if a ply has no shear stiffness, or none of them stretches.
+fn laminate_shear(plies: &[(f64, Q3, G2)]) -> Option<G2> {
+    let total: f64 = plies.iter().map(|p| p.0).sum();
+    let (mut a, mut b, mut d) = ([0.0; 2], [0.0; 2], [0.0; 2]);
+    let mut z = -0.5 * total;
+    for (t, q, _) in plies {
+        let top = z + t;
+        for i in 0..2 {
+            a[i] += q[i][i] * t;
+            b[i] += q[i][i] * 0.5 * (top * top - z * z);
+            d[i] += q[i][i] * (top * top * top - z * z * z) / 3.0;
+        }
+        z = top;
+    }
+    if !(a[0] > 0.0 && a[1] > 0.0) {
+        return None;
+    }
+    let neutral = [b[0] / a[0], b[1] / a[1]];
+    let ei = [d[0] - neutral[0] * b[0], d[1] - neutral[1] * b[1]];
+    // The integrand is of degree 4 within a ply, so three points are exact.
+    let (points, weights) = crate::util::gauss_legendre(3);
+    let mut flex = [[0.0; 2]; 2];
+    let mut s0 = [0.0; 2]; // int Q_ii z dz from the bottom face
+    let mut z = -0.5 * total;
+    for (t, q, g) in plies {
+        if !is_positive_definite(&g.concat(), 2) {
+            return None;
+        }
+        let (g_inv, _) = inv2(g);
+        let at = |i: usize, x: f64| {
+            let (lo, hi) = (z - neutral[i], x - neutral[i]);
+            s0[i] + 0.5 * q[i][i] * (hi * hi - lo * lo)
+        };
+        for (x, w) in points.iter().zip(weights) {
+            let x = z + 0.5 * t * (1.0 + x);
+            let phi = [at(0, x) / ei[0], at(1, x) / ei[1]];
+            for i in 0..2 {
+                for j in 0..2 {
+                    flex[i][j] += 0.5 * t * w * phi[i] * phi[j] * g_inv[i][j];
+                }
+            }
+        }
+        s0 = [at(0, z + t), at(1, z + t)];
+        z += t;
+    }
+    Some(inv2(&flex).0)
 }
 
 fn add_scaled_q(dst: &mut Q3, src: &Q3, s: f64) {
@@ -215,8 +311,7 @@ fn pshell_section(model: &Model, p: &PShell, th_mat: f64, zoffs: f64) -> Result<
             rho = sm.rho;
         }
         if let Some(m3) = p.mid3 {
-            let s3 = shell_mat(model, m3, p.pid)?;
-            ds = s3.gs.map(|g| {
+            ds = shear_mat(model, m3, p.pid)?.map(|g| {
                 let gr = rotate_g(&g, th_mat);
                 [[p.ts_t * t * gr[0][0], p.ts_t * t * gr[0][1]], [p.ts_t * t * gr[1][0], p.ts_t * t * gr[1][1]]]
             });
@@ -286,8 +381,7 @@ fn pcomp_section(model: &Model, p: &PComp, th_mat: f64, zoffs: f64) -> Result<Sh
         mu2: 0.0,
         recovery: Vec::new(),
     };
-    let mut ds_sum = [[0.0; 2]; 2];
-    let mut shear_ok = true;
+    let mut shear_plies = Vec::with_capacity(p.plies.len());
     for ply in &p.plies {
         if !(ply.t > 0.0) {
             return Err(NastranError::fatal_2101("EMG", format!("PCOMP {}: ply thickness must be > 0.", p.pid)));
@@ -299,16 +393,9 @@ fn pcomp_section(model: &Model, p: &PComp, th_mat: f64, zoffs: f64) -> Result<Sh
         add_scaled_q(&mut sec.a, &qb, zt - zb);
         add_scaled_q(&mut sec.b, &qb, 0.5 * (zt * zt - zb * zb));
         add_scaled_q(&mut sec.d, &qb, (zt * zt * zt - zb * zb * zb) / 3.0);
-        match sm.gs {
-            Some(g) => {
-                let gr = rotate_g(&g, th);
-                for i in 0..2 {
-                    for j in 0..2 {
-                        ds_sum[i][j] += gr[i][j] * ply.t;
-                    }
-                }
-            }
-            None => shear_ok = false,
+        if let Some(g) = sm.gs {
+            let th = ply.theta_deg.to_radians();
+            shear_plies.push((ply.t, rotate_q(&sm.q, th), rotate_g(&g, th)));
         }
         sec.mu0 += sm.rho * (zt - zb);
         sec.mu1 += sm.rho * 0.5 * (zt * zt - zb * zb);
@@ -318,8 +405,12 @@ fn pcomp_section(model: &Model, p: &PComp, th_mat: f64, zoffs: f64) -> Result<Sh
         sec.recovery.push(RecoveryPoint { q_m: qb, q_k, ply_angle: Some(th) });
         z = zt;
     }
-    if shear_ok {
-        sec.ds = Some([[5.0 / 6.0 * ds_sum[0][0], 5.0 / 6.0 * ds_sum[0][1]], [5.0 / 6.0 * ds_sum[1][0], 5.0 / 6.0 * ds_sum[1][1]]]);
+    // One ply that is rigid in shear makes the whole laminate rigid.
+    if shear_plies.len() == p.plies.len() {
+        let ds = laminate_shear(&shear_plies).ok_or_else(|| {
+            NastranError::fatal_2101("EMG", format!("PCOMP {}: E, and G of every ply, must be > 0.", p.pid))
+        })?;
+        sec.ds = Some(rotate_g(&ds, th_mat));
     }
     sec.mu0 += p.nsm;
     apply_offset(&mut sec, zoffs);
@@ -670,19 +761,22 @@ fn q4_rows(xy: &[[f64; 2]], xi: f64, eta: f64) -> (PointB, DMat, f64) {
     (pb, bs, det)
 }
 
-/// Rows `(6 x 4)` of the incompatible membrane modes `u, v ~ {1 - xi^2, 1 - eta^2}`. As in
-/// Taylor-Beresford-Wilson QM6, derivatives use the Jacobian at the center, scaled by
+/// Rows `(6 x 8)` of the incompatible modes `{1 - xi^2, 1 - eta^2}`: columns 0 to 3 for `u, v` times
+/// `membrane`, 4 to 7 for `beta_x, beta_y` times `bending`. The two factors only scale the unknowns,
+/// and zero leaves the modes out. As in Taylor-Beresford-Wilson QM6, derivatives use the Jacobian at the center, scaled by
 /// `det0 / det`, so they integrate to zero and the patch test holds on any shape. They vanish
 /// at the center, where stresses are recovered.
-fn q4_incompatible_rows(j0inv: &[[f64; 2]; 2], ratio: f64, xi: f64, eta: f64) -> DMat {
-    let mut g = DMat::zeros(6, 4);
+fn q4_incompatible_rows(j0inv: &[[f64; 2]; 2], ratio: f64, xi: f64, eta: f64, membrane: f64, bending: f64) -> DMat {
+    let mut g = DMat::zeros(6, 8);
     for (m, dp) in [[-2.0 * xi, 0.0], [0.0, -2.0 * eta]].iter().enumerate() {
         let dx = ratio * (j0inv[0][0] * dp[0] + j0inv[0][1] * dp[1]);
         let dy = ratio * (j0inv[1][0] * dp[0] + j0inv[1][1] * dp[1]);
-        g.set(0, 2 * m, dx);
-        g.set(1, 2 * m + 1, dy);
-        g.set(2, 2 * m, dy);
-        g.set(2, 2 * m + 1, dx);
+        for (row, col, f) in [(0, 2 * m, membrane), (3, 4 + 2 * m, bending)] {
+            g.set(row, col, f * dx);
+            g.set(row + 1, col + 1, f * dy);
+            g.set(row + 2, col, f * dy);
+            g.set(row + 2, col + 1, f * dx);
+        }
     }
     g
 }
@@ -716,12 +810,22 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
     let h2 = [0, 1].map(|d| 4.0 * (j0[0][d] * j0[0][d] + j0[1][d] * j0[1][d]));
     let ds = shear_matrix(&sec, h2, None);
     let gam = drilling_gamma(&sec, k6rot);
-    // Incompatible membrane modes (QM6): `eps += G a`, with `a` condensed below. They need a
-    // membrane stiffness to act on.
-    let qm6 = sec.a[0][0] > 0.0 && sec.a[2][2] > 0.0;
+    // Incompatible modes (QM6): `[eps, kappa] += G a`, with `a` condensed below. They need a
+    // stiffness to act on, in all directions. The radius of gyration makes both kinds alike in size.
+    let membrane = is_positive_definite(&sec.a.concat(), 3);
+    let bending = is_positive_definite(&sec.d.concat(), 3);
+    let trace = |q: &Q3| q[0][0] + q[1][1] + q[2][2];
+    let mode_scale = [
+        if membrane { 1.0 } else { 0.0 },
+        match (membrane, bending) {
+            (true, true) => (trace(&sec.a) / trace(&sec.d)).sqrt(),
+            (false, true) => 1.0,
+            _ => 0.0,
+        },
+    ];
     let (j0inv, det0) = inv2(&j0);
-    let mut kaa = DMat::zeros(4, 4);
-    let mut kau = DMat::zeros(4, 24);
+    let mut kaa = DMat::zeros(8, 8);
+    let mut kau = DMat::zeros(8, 24);
     let mut k = DMat::zeros(24, 24);
     let mut m = DMat::zeros(24, 24);
     let mut lump = [0.0f64; 4];
@@ -736,8 +840,8 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
             bmb.data[72..].copy_from_slice(&pb.bb.data);
             k.add_btdb(&bmb, &c6, dv);
             k.add_btdb(&bs, &ds, dv);
-            if qm6 {
-                let g = q4_incompatible_rows(&j0inv, det0 / det, xi, eta);
+            if membrane || bending {
+                let g = q4_incompatible_rows(&j0inv, det0 / det, xi, eta, mode_scale[0], mode_scale[1]);
                 let gtc = g.transpose().matmul(&c6);
                 let (aa, au) = (gtc.matmul(&g), gtc.matmul(&bmb));
                 kaa.data.iter_mut().zip(&aa.data).for_each(|(x, y)| *x += dv * y);
@@ -770,7 +874,13 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
             }
         }
     }
-    if qm6 {
+    if membrane || bending {
+        // Modes left out: any stiffness here keeps them at zero.
+        for i in 0..8 {
+            if mode_scale[i / 4] == 0.0 {
+                kaa.set(i, i, kaa.at(4 - 4 * (i / 4), 4 - 4 * (i / 4)));
+            }
+        }
         let a = lu_solve(&kaa, &kau).ok_or_else(|| {
             NastranError::fatal_2101("EMG", format!("CQUAD4 {}: singular incompatible-mode block.", el.eid))
         })?;
@@ -1015,6 +1125,53 @@ mod tests {
         }
     }
 
+    fn plies(list: &[(f64, f64, f64)]) -> Vec<(f64, Q3, G2)> {
+        list.iter().map(|&(t, e, g)| (t, q_iso(e, 0.3), [[g, 0.0], [0.0, 0.5 * g]])).collect()
+    }
+
+    #[track_caller]
+    fn assert_g2(got: G2, want: G2, tol: f64) {
+        let size = want[0][0].abs().max(want[1][1].abs());
+        for (g, w) in got.concat().iter().zip(want.concat()) {
+            assert!((g - w).abs() <= tol * size, "{got:?}, expected {want:?}");
+        }
+    }
+
+    #[test]
+    fn laminate_shear_of_one_material_is_five_sixths() {
+        // However it is cut into plies, and at any angle.
+        let want = [[5.0 / 6.0 * 4e9 * 0.01, 0.0], [0.0, 5.0 / 6.0 * 2e9 * 0.01]];
+        assert_g2(laminate_shear(&plies(&[(0.01, 7e10, 4e9)])).unwrap(), want, 1e-12);
+        assert_g2(laminate_shear(&plies(&[(0.002, 7e10, 4e9), (0.005, 7e10, 4e9), (0.003, 7e10, 4e9)])).unwrap(), want, 1e-12);
+        let (g, th) = ([[4e9, 0.0], [0.0, 2e9]], 0.6);
+        let turned = laminate_shear(&[(0.01, rotate_q(&q_iso(7e10, 0.3), th), rotate_g(&g, th))]).unwrap();
+        assert_g2(turned, rotate_g(&want, th), 1e-12);
+    }
+
+    #[test]
+    fn laminate_shear_of_a_sandwich_is_that_of_its_core() {
+        // Thin stiff faces on a soft core: `G d^2 / c`, with `d` between the mid-planes of the faces.
+        let (tf, c, gc) = (1e-5, 0.02, 5e7);
+        let k = laminate_shear(&plies(&[(tf, 7e10, 2.7e10), (c, 1e3, gc), (tf, 7e10, 2.7e10)])).unwrap();
+        let want = gc * (c + tf) * (c + tf) / c;
+        assert_g2(k, [[want, 0.0], [0.0, 0.5 * want]], 1e-3);
+        // Upside down, and unsymmetric: the same stiffness.
+        let mut list = plies(&[(0.002, 7e10, 2.7e10), (0.01, 1e8, gc), (0.001, 2e11, 8e10)]);
+        let up = laminate_shear(&list).unwrap();
+        list.reverse();
+        assert_g2(laminate_shear(&list).unwrap(), up, 1e-10);
+    }
+
+    #[test]
+    fn laminate_shear_needs_every_ply() {
+        assert!(laminate_shear(&plies(&[(0.01, 7e10, 4e9), (0.01, 7e10, 0.0)])).is_none());
+        let mut model = base_model(&[[0.0; 3]]);
+        model.materials.insert(3, Mat1 { mid: 3, e: 7e10, nu: 0.3, g: Some(0.0), rho: 1.0, ..Default::default() });
+        model.pcomps.get_mut(&2).unwrap().plies[1].mid = 3;
+        let err = pcomp_section(&model, &model.pcomps[&2], 0.0, 0.0).unwrap_err().to_string();
+        assert!(err.contains("PCOMP 2: E, and G of every ply, must be > 0."), "{err}");
+    }
+
     /// 4-element distorted membrane + bending patch with one interior node.
     #[test]
     fn mitc4_patch_test_constant_membrane_strain_and_curvature() {
@@ -1026,37 +1183,41 @@ mod tests {
         let mut model = base_model(&pts);
         model.pshells.get_mut(&1).unwrap().mid3 = None; // Kirchhoff limit
         let (geom, uset) = build_geometry_and_uset(&model, false).unwrap();
-        let quads = [[1, 5, 9, 8], [5, 2, 6, 9], [9, 6, 3, 7], [8, 9, 7, 4]];
-        let n = 6 * pts.len();
-        let mut kg = DMat::zeros(n, n);
-        for (e, g) in quads.iter().enumerate() {
-            let q = CQuad4 { eid: e as u32 + 1, pid: 1, g: *g, orient: ShellOrient::Theta(0.0), zoffs: 0.0, ..Default::default() };
-            let em = cquad4_matrices(&q, &model, &geom, &uset).unwrap();
-            let k = em.k.unwrap();
-            for (a, da) in em.dofs.iter().enumerate() {
-                for (b, db) in em.dofs.iter().enumerate() {
-                    kg.add(da.as_usize(), db.as_usize(), k.at(a, b));
+        // The laminate is unsymmetric, so its membrane and bending modes are coupled.
+        // MCID gives the plies one direction over all elements.
+        for (pid, zoffs) in [(1u32, 0.0), (1, 0.004), (2, 0.0), (2, -0.003)] {
+            let quads = [[1, 5, 9, 8], [5, 2, 6, 9], [9, 6, 3, 7], [8, 9, 7, 4]];
+            let n = 6 * pts.len();
+            let mut kg = DMat::zeros(n, n);
+            for (e, g) in quads.iter().enumerate() {
+                let q = CQuad4 { eid: e as u32 + 1, pid, g: *g, orient: ShellOrient::Mcid(0), zoffs, ..Default::default() };
+                let em = cquad4_matrices(&q, &model, &geom, &uset).unwrap();
+                let k = em.k.unwrap();
+                for (a, da) in em.dofs.iter().enumerate() {
+                    for (b, db) in em.dofs.iter().enumerate() {
+                        kg.add(da.as_usize(), db.as_usize(), k.at(a, b));
+                    }
                 }
             }
-        }
-        // Linear membrane field + constant curvature bending field (w = x^2/2 + xy/3 + y^2/4).
-        let mut u = vec![0.0; n];
-        for (i, p) in pts.iter().enumerate() {
-            let (x, y) = (p[0], p[1]);
-            u[6 * i] = 1e-3 * x + 2e-4 * y;
-            u[6 * i + 1] = -3e-4 * x + 5e-4 * y;
-            u[6 * i + 2] = 1e-3 * (0.5 * x * x + x * y / 3.0 + 0.25 * y * y);
-            let wx = 1e-3 * (x + y / 3.0);
-            let wy = 1e-3 * (x / 3.0 + 0.5 * y);
-            u[6 * i + 3] = wy; // theta_x = dw/dy
-            u[6 * i + 4] = -wx; // theta_y = -dw/dx
-            u[6 * i + 5] = 0.5 * (-3e-4 - 2e-4);
-        }
-        let f = kg.matvec(&u);
-        let fmax = f.iter().fold(0.0f64, |m, x| m.max(x.abs()));
-        let interior = &f[6 * 8..6 * 9];
-        for (c, v) in interior.iter().enumerate() {
-            assert!(v.abs() < 1e-8 * fmax, "interior residual comp {c}: {v:e} (fmax {fmax:e})");
+            // Linear membrane field + constant curvature bending field (w = x^2/2 + xy/3 + y^2/4).
+            let mut u = vec![0.0; n];
+            for (i, p) in pts.iter().enumerate() {
+                let (x, y) = (p[0], p[1]);
+                u[6 * i] = 1e-3 * x + 2e-4 * y;
+                u[6 * i + 1] = -3e-4 * x + 5e-4 * y;
+                u[6 * i + 2] = 1e-3 * (0.5 * x * x + x * y / 3.0 + 0.25 * y * y);
+                let wx = 1e-3 * (x + y / 3.0);
+                let wy = 1e-3 * (x / 3.0 + 0.5 * y);
+                u[6 * i + 3] = wy; // theta_x = dw/dy
+                u[6 * i + 4] = -wx; // theta_y = -dw/dx
+                u[6 * i + 5] = 0.5 * (-3e-4 - 2e-4);
+            }
+            let f = kg.matvec(&u);
+            let fmax = f.iter().fold(0.0f64, |m, x| m.max(x.abs()));
+            let interior = &f[6 * 8..6 * 9];
+            for (c, v) in interior.iter().enumerate() {
+                assert!(v.abs() < 1e-8 * fmax, "pid {pid} zoffs {zoffs} interior residual comp {c}: {v:e} (fmax {fmax:e})");
+            }
         }
     }
 

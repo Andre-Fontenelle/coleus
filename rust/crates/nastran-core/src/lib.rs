@@ -20,7 +20,7 @@ pub use coord::{CoordCard, CoordKind, CoordSingularityFallback, CoordTable, EYE3
 pub use diagnostic::DiagnosticRecorder;
 pub use model::{
     CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CornerThickness,
-    DOF_LABELS, DeckRequest, Derived, EigrlCard, GridTable, Mat1, Mat8, Model, ModelParams, MpcEquation, MpcTerm, NormMethod,
+    DOF_LABELS, DeckRequest, Derived, EigrlCard, GridTable, Mat1, Mat2, Mat8, Mat9, Model, ModelParams, MpcEquation, MpcTerm, NormMethod,
     Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbar, Rbe2, Rbe3, Rbe3Group,
     ShellOrient, SolidKind, SubcaseSpec,
 };

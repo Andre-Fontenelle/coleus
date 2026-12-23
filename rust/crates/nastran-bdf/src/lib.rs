@@ -8,7 +8,7 @@
 //! - Bulk Data small-field (8-char), large-field (16-char `*`), and free-field (`,`)
 //!   with explicit (`+TAG`/`*TAG`) and implicit/blank continuations and NASTRAN implicit
 //!   exponent floats (`1.0-5`, `1.-5`, `1.5D-4`)
-//! - Cards: `GRID` (+ `PS`), `SPOINT` (+ `THRU`), `CORD2R/C/S`, `MAT1`, `MAT8`, `PBAR`,
+//! - Cards: `GRID` (+ `PS`), `SPOINT` (+ `THRU`), `CORD2R/C/S`, `MAT1`, `MAT2`, `MAT8`, `MAT9`, `PBAR`,
 //!   `CBAR` (+ orientation grid `G0`, `PA`/`PB`, `WA`/`WB`, `OFFT=GGG` only), `CONM2` (+ `CID=-1`), `SPC`, `SPC1` (+ `THRU`), `SPCADD`,
 //!   `MPC`, `MPCADD`, `OMIT`, `OMIT1` (+ `THRU`), `SUPORT`, `SUPORT1`, `EIGRL`, `PARAM`
 //!   (incl. `K6ROT`).
@@ -29,7 +29,7 @@ use std::sync::Arc;
 
 use nastran_core::{
     CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CoordCard, CoordKind,
-    CornerThickness, DeckRequest, Derived, EigrlCard, Mat1, Mat8, Model, ModelParams, MpcEquation, MpcTerm, NastranError,
+    CornerThickness, DeckRequest, Derived, EigrlCard, Mat1, Mat2, Mat8, Mat9, Model, ModelParams, MpcEquation, MpcTerm, NastranError,
     NormMethod, Orient, PBar, PBeam, PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbar, Rbe2, Rbe3,
     Rbe3Group, ShellOrient, SolidKind, SubcaseSpec,
 };
@@ -559,7 +559,7 @@ fn parse_bulk_card(
                 }
             }
         }
-        "MAT1" | "MAT8" => claim("material", parse_nastran_u32(get(0))?)?,
+        "MAT1" | "MAT2" | "MAT8" | "MAT9" => claim("material", parse_nastran_u32(get(0))?)?,
         "EIGRL" => claim("EIGRL set", parse_nastran_u32(get(0))?)?,
         _ => {}
     }
@@ -932,6 +932,22 @@ fn parse_bulk_card(
                 },
             );
         }
+        "MAT2" => {
+            let mid = parse_nastran_u32(get(0))?;
+            let mut g = [0.0; 6];
+            for (i, g) in g.iter_mut().enumerate() {
+                *g = parse_opt_f64(f, 1 + i, 0.0)?;
+            }
+            base.mat2s.insert(mid, Mat2 { mid, g, rho: parse_opt_f64(f, 7, 0.0)? });
+        }
+        "MAT9" => {
+            let mid = parse_nastran_u32(get(0))?;
+            let mut g = [0.0; 21];
+            for (i, g) in g.iter_mut().enumerate() {
+                *g = parse_opt_f64(f, 1 + i, 0.0)?;
+            }
+            base.mat9s.insert(mid, Mat9 { mid, g, rho: parse_opt_f64(f, 22, 0.0)? });
+        }
         "PROD" => {
             let pid = parse_nastran_u32(get(0))?;
             base.prods.insert(
@@ -1180,7 +1196,8 @@ fn parse_bulk_card(
         }
         "PSOLID" => {
             let pid = parse_nastran_u32(get(0))?;
-            base.psolids.insert(pid, PSolid { pid, mid: parse_nastran_u32(get(1))? });
+            let cordm = if get(2).is_empty() { None } else { Some(parse_nastran_i32(get(2))?) };
+            base.psolids.insert(pid, PSolid { pid, mid: parse_nastran_u32(get(1))?, cordm });
         }
         "CHEXA" | "CPENTA" | "CTETRA" => {
             let eid = parse_nastran_u32(get(0))?;

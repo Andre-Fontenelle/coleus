@@ -538,6 +538,25 @@ pub fn q_iso(e: f64, nu: f64) -> [[f64; 3]; 3] {
     [[c, c * nu, 0.0], [c * nu, c, 0.0], [0.0, 0.0, 0.5 * c * (1.0 - nu)]]
 }
 
+/// Whether the symmetric `n x n` matrix `a` is positive definite, by Cholesky factorization. Pivots lost to
+/// round-off count as zero.
+pub fn is_positive_definite(a: &[f64], n: usize) -> bool {
+    let mut l = vec![0.0; n * n];
+    for j in 0..n {
+        for i in j..n {
+            let v = a[i * n + j] - (0..j).map(|k| l[i * n + k] * l[j * n + k]).sum::<f64>();
+            if i > j {
+                l[i * n + j] = v / l[j * n + j];
+            } else if v > 1e-12 * a[j * n + j] && v.is_finite() {
+                l[j * n + j] = v.sqrt();
+            } else {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// 3D isotropic constitutive matrix (Voigt `[xx, yy, zz, xy, yz, zx]`, engineering shear).
 pub fn c_iso3d(e: f64, nu: f64) -> DMat {
     let lam = e * nu / ((1.0 + nu) * (1.0 - 2.0 * nu));

@@ -248,7 +248,7 @@ class Model:
     ) -> list[tuple[str, float | None, float | None, bool, str]]:
         """The values on an element, property or material card as `(name, value, implied, can be blank,
         kind)`. The value is `None` if it is blank or not set yet, and `implied` is what the solver then uses. The kind
-        is `"number"`, `"digits"` for components, or the cards an ID can refer to, such as `"MAT1 or MAT8"`."""
+        is `"number"`, `"digits"` for components, or the cards an ID can refer to, such as `"MAT1 or MAT9"`."""
     def values_of(self, titles: list[str], settings: dict[str, Any] | None = None) -> dict[str, dict[str, float | None]]:
         """The values on many cards as `{title: {name: value}}`."""
     def checks(self, settings: dict[str, Any] | None = None) -> dict[str, Any]:

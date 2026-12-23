@@ -9,14 +9,18 @@
 //! - Quadratic elements use full Gauss / collapsed-Gauss integration.
 //! - Lumped mass (`COUPMASS <= 0`) uses **HRZ diagonal scaling** (never row-sum, which yields
 //!   negative corner masses on `CTETRA10`/`CHEXA20`); `COUPMASS > 0` uses consistent mass.
+//! - `MAT9` is turned from its material axes (`CORDM` of the `PSOLID`) to Basic at every integration
+//!   point, since the axes of a cylindrical or spherical system change within an element.
 //! - Every element is rejected if `det J <= 0` at any integration point or node;
 //!   [`solid_quality_warnings`] reports mid-side nodes far from their edge midpoints.
 
-use nastran_core::{CSolid, GIdx, Mat1, NastranError, ResolvedGeometry, SolidKind, USetTable};
+use nastran_core::{CSolid, CoordKind, GIdx, Mat1, Mat9, NastranError, PSolid, ResolvedCoord, ResolvedGeometry, SolidKind, USetTable};
+
+use std::borrow::Cow;
 
 use crate::line::ElemMatrices;
 use crate::util::{
-    DMat, EYE, M3, NodeBlock, build_transform, c_iso3d, gauss_legendre, grid_info, inv3, norm3,
+    DMat, EYE, M3, NodeBlock, build_transform, c_iso3d, gauss_legendre, grid_info, inv3, is_positive_definite, norm3,
     sub3, tetra_rule, triangle_rule,
 };
 
@@ -345,25 +349,134 @@ fn qm6_dnat(p: [f64; 3]) -> [[f64; 3]; 3] {
     [[-2.0 * p[0], 0.0, 0.0], [0.0, -2.0 * p[1], 0.0], [0.0, 0.0, -2.0 * p[2]]]
 }
 
-struct SolidLocal {
+/// Material of a solid element.
+#[derive(Copy, Clone, Debug)]
+pub enum SolidMaterial<'a> {
+    Isotropic(&'a Mat1),
+    /// With the coordinate system of its axes (`0` = Basic).
+    Anisotropic(&'a Mat9, u32),
+}
+
+impl<'a> From<&'a Mat1> for SolidMaterial<'a> {
+    fn from(mat: &'a Mat1) -> Self {
+        Self::Isotropic(mat)
+    }
+}
+
+impl<'a> SolidMaterial<'a> {
+    /// A `MAT9` with the axes of the property `p`.
+    pub fn anisotropic(mat: &'a Mat9, p: &PSolid) -> Result<Self, NastranError> {
+        match p.cordm.unwrap_or(0) {
+            -1 => Err(NastranError::NotImplemented(
+                "PSOLID CORDM = -1 (element coordinate system) with MAT9; use 0 or the ID of a coordinate system",
+            )),
+            cid if cid < 0 => {
+                Err(NastranError::fatal_2101("EMG", format!("PSOLID {}: CORDM = {cid} must be -1 or above.", p.pid)))
+            }
+            cid => Ok(Self::Anisotropic(mat, cid as u32)),
+        }
+    }
+
+    fn rho(&self) -> f64 {
+        match self {
+            Self::Isotropic(m) => m.rho,
+            Self::Anisotropic(m, _) => m.rho,
+        }
+    }
+
+    /// Checks the constants and prepares the stiffness for the element `el`.
+    fn stiffness<'g>(&self, el: &CSolid, geom: &'g ResolvedGeometry) -> Result<Stiffness<'g>, NastranError> {
+        let (card, eid) = (el.kind.card_name(), el.eid);
+        let fatal = |msg: String| Err(NastranError::fatal_2101("EMG", format!("{card} {eid}: {msg}")));
+        match *self {
+            Self::Isotropic(m) => {
+                if !(m.nu > -1.0 && m.nu < 0.5) {
+                    return fatal(format!("MAT1 {} requires -1 < nu < 0.5 for solids.", m.mid));
+                }
+                Ok(Stiffness { eid, card, c: c_iso3d(m.e, m.nu), axes: None })
+            }
+            Self::Anisotropic(m, cid) => {
+                let c = DMat { rows: 6, cols: 6, data: m.matrix().concat() };
+                if !is_positive_definite(&c.data, 6) {
+                    return fatal(format!("the matrix of MAT9 {} must be positive definite.", m.mid));
+                }
+                if cid == 0 {
+                    return Ok(Stiffness { eid, card, c, axes: None });
+                }
+                let Some(cs) = geom.coord_table.get(cid) else {
+                    return fatal(format!("CORDM {cid} of its PSOLID is not defined."));
+                };
+                if cs.kind == CoordKind::Rectangular {
+                    return Ok(Stiffness { eid, card, c: rotate_c(&c, &cs.basis), axes: None });
+                }
+                Ok(Stiffness { eid, card, c, axes: Some(cs) })
+            }
+        }
+    }
+}
+
+/// Stiffness matrix of the material in Basic.
+struct Stiffness<'g> {
+    eid: u32,
+    card: &'static str,
+    /// In Basic, or in the material axes if these are not the same everywhere.
+    c: DMat,
+    axes: Option<&'g ResolvedCoord>,
+}
+
+impl Stiffness<'_> {
+    /// At the point of the element with the shape functions `n`.
+    fn at(&self, x: &[[f64; 3]], n: &[f64]) -> Result<Cow<'_, DMat>, NastranError> {
+        let Some(cs) = self.axes else { return Ok(Cow::Borrowed(&self.c)) };
+        let point = [0, 1, 2].map(|k| n.iter().zip(x).map(|(n, x)| n * x[k]).sum());
+        match cs.displacement_frame(self.eid, point, false)? {
+            (t, None) => Ok(Cow::Owned(rotate_c(&self.c, &t))),
+            (_, Some(_)) => Err(NastranError::fatal_2101(
+                "EMG",
+                format!(
+                    "{} {}: the material axes are not defined at a point on the axis of CORDM {}.",
+                    self.card, self.eid, cs.cid
+                ),
+            )),
+        }
+    }
+}
+
+/// `C` in Basic from `C` in the axes that are the columns of `r`: `T^T C T` with `eps_mat = T eps_basic`.
+fn rotate_c(c: &DMat, r: &M3) -> DMat {
+    const PAIRS: [(usize, usize); 6] = [(0, 0), (1, 1), (2, 2), (0, 1), (1, 2), (2, 0)];
+    let mut t = DMat::zeros(6, 6);
+    for (i, &(p, q)) in PAIRS.iter().enumerate() {
+        for (j, &(k, l)) in PAIRS.iter().enumerate() {
+            // `eps_pq = r_kp r_lq eps_kl`, with `gamma_kl = 2 eps_kl`.
+            let v = r[k][p] * r[l][q] + r[l][p] * r[k][q];
+            t.set(i, j, v * if i < 3 { 0.5 } else { 1.0 });
+        }
+    }
+    let mut out = DMat::zeros(6, 6);
+    out.add_btdb(&t, c, 1.0);
+    out.symmetrize();
+    out
+}
+
+struct SolidLocal<'g> {
     setup: SolidSetup,
     /// Condensed stiffness in Basic translational DOFs.
     k: DMat,
     /// `a = -kaa^{-1} kau u` recovery operator for QM6 (9 x 24).
     qm6_recover: Option<DMat>,
-    c: DMat,
+    material: Stiffness<'g>,
 }
 
-fn solid_local(el: &CSolid, mat: &Mat1, geom: &ResolvedGeometry, uset: &USetTable) -> Result<SolidLocal, NastranError> {
+fn solid_local<'g>(
+    el: &CSolid,
+    mat: SolidMaterial<'_>,
+    geom: &'g ResolvedGeometry,
+    uset: &USetTable,
+) -> Result<SolidLocal<'g>, NastranError> {
     let setup = solid_setup(el, geom, uset)?;
     check_jacobians(&setup, el.eid)?;
-    if !(mat.nu > -1.0 && mat.nu < 0.5) {
-        return Err(NastranError::fatal_2101(
-            "EMG",
-            format!("{} {}: MAT1 {} requires -1 < nu < 0.5 for solids.", el.kind.card_name(), el.eid, mat.mid),
-        ));
-    }
-    let c = c_iso3d(mat.e, mat.nu);
+    let material = mat.stiffness(el, geom)?;
     let nn = setup.x.len();
     let nd = 3 * nn;
     let mut k = DMat::zeros(nd, nd);
@@ -376,7 +489,8 @@ fn solid_local(el: &CSolid, mat: &Mat1, geom: &ResolvedGeometry, uset: &USetTabl
         (EYE, 1.0)
     };
     for (p, w) in rule(el.kind, false) {
-        let (_, d) = shape(el.kind, p);
+        let (n, d) = shape(el.kind, p);
+        let c = material.at(&setup.x, &n)?;
         let (jinv, det) = inv3(&jacobian(&setup.x, &d)).unwrap();
         let b = b_matrix(&cart_derivs(&jinv, &d));
         let dv = w * det;
@@ -416,7 +530,7 @@ fn solid_local(el: &CSolid, mat: &Mat1, geom: &ResolvedGeometry, uset: &USetTabl
         qm6_recover = Some(neg);
     }
     k.symmetrize();
-    Ok(SolidLocal { setup, k, qm6_recover, c })
+    Ok(SolidLocal { setup, k, qm6_recover, material })
 }
 
 fn solid_mass(s: &SolidSetup, rho: f64, coupmass: i32) -> DMat {
@@ -459,23 +573,24 @@ fn solid_transform(s: &SolidSetup) -> DMat {
     build_transform(&blocks)
 }
 
-pub fn csolid_matrices(
+pub fn csolid_matrices<'a>(
     el: &CSolid,
-    mat: &Mat1,
+    mat: impl Into<SolidMaterial<'a>>,
     geom: &ResolvedGeometry,
     uset: &USetTable,
     coupmass: i32,
 ) -> Result<ElemMatrices, NastranError> {
+    let mat = mat.into();
     let sl = solid_local(el, mat, geom, uset)?;
-    let m = solid_mass(&sl.setup, mat.rho, coupmass);
+    let m = solid_mass(&sl.setup, mat.rho(), coupmass);
     let t = solid_transform(&sl.setup);
     Ok(ElemMatrices { k: Some(sl.k.congruence(&t)), m: Some(m.congruence(&t)), dofs: sl.setup.dofs })
 }
 
 /// Centroid stresses `[sxx, syy, szz, txy, tyz, tzx]` in Basic (QM6 modes re-condensed).
-pub fn csolid_stresses(
+pub fn csolid_stresses<'a>(
     el: &CSolid,
-    mat: &Mat1,
+    mat: impl Into<SolidMaterial<'a>>,
     geom: &ResolvedGeometry,
     uset: &USetTable,
     u_e: &[f64],
@@ -486,14 +601,15 @@ pub fn csolid_stresses(
 /// Centroid stresses for `n_modes` element displacement vectors stored back to back in
 /// `u_modes` (mode-major). Element setup (including the QM6 condensation) is done once;
 /// the per-mode arithmetic is identical to the single-mode path, so results are bitwise equal.
-pub fn csolid_stresses_modes(
+pub fn csolid_stresses_modes<'a>(
     el: &CSolid,
-    mat: &Mat1,
+    mat: impl Into<SolidMaterial<'a>>,
     geom: &ResolvedGeometry,
     uset: &USetTable,
     u_modes: &[f64],
     n_modes: usize,
 ) -> Result<Vec<f64>, NastranError> {
+    let mat = mat.into();
     let sl = solid_local(el, mat, geom, uset)?;
     let t = solid_transform(&sl.setup);
     let pc = match el.kind {
@@ -501,7 +617,8 @@ pub fn csolid_stresses_modes(
         SolidKind::Penta6 | SolidKind::Penta15 => [1.0 / 3.0, 1.0 / 3.0, 0.0],
         SolidKind::Tetra4 | SolidKind::Tetra10 => [0.25, 0.25, 0.25],
     };
-    let (_, d) = shape(el.kind, pc);
+    let (n, d) = shape(el.kind, pc);
+    let c = sl.material.at(&sl.setup.x, &n)?;
     let (jinv, _) = inv3(&jacobian(&sl.setup.x, &d)).unwrap();
     let b = b_matrix(&cart_derivs(&jinv, &d));
     let g = sl.qm6_recover.as_ref().map(|_| b_matrix(&cart_derivs(&jinv, &qm6_dnat(pc))));
@@ -518,7 +635,7 @@ pub fn csolid_stresses_modes(
                 eps[i] += ea[i];
             }
         }
-        out.extend(sl.c.matvec(&eps));
+        out.extend(c.matvec(&eps));
     }
     Ok(out)
 }

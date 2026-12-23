@@ -213,6 +213,58 @@ pub struct Mat8 {
     pub rho: f64,
 }
 
+/// Anisotropic shell material (`MAT2`): the stiffness matrix itself, in material axes.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Mat2 {
+    pub mid: u32,
+    /// `G11, G12, G13, G22, G23, G33` of `[s1, s2, t12] = G [e1, e2, g12]` (engineering shear). As the `MID3` of a
+    /// `PSHELL`, `[t_zx, t_yz] = [[G11, G12], [G12, G22]] [g_zx, g_yz]`, and the rest must be zero.
+    pub g: [f64; 6],
+    pub rho: f64,
+}
+
+impl Mat2 {
+    pub const NAMES: [&'static str; 6] = ["G11", "G12", "G13", "G22", "G23", "G33"];
+
+    pub fn matrix(&self) -> [[f64; 3]; 3] {
+        symmetric(&self.g)
+    }
+}
+
+/// Anisotropic solid material (`MAT9`): the stiffness matrix itself, in material axes.
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct Mat9 {
+    pub mid: u32,
+    /// Upper triangle by rows, `G11, G12, ..., G16, G22, ..., G66`, for `[xx, yy, zz, xy, yz, zx]` (engineering shear).
+    pub g: [f64; 21],
+    pub rho: f64,
+}
+
+impl Mat9 {
+    pub const NAMES: [&'static str; 21] = [
+        "G11", "G12", "G13", "G14", "G15", "G16", "G22", "G23", "G24", "G25", "G26", "G33", "G34", "G35", "G36", "G44",
+        "G45", "G46", "G55", "G56", "G66",
+    ];
+
+    pub fn matrix(&self) -> [[f64; 6]; 6] {
+        symmetric(&self.g)
+    }
+}
+
+/// Full matrix from its upper triangle by rows.
+fn symmetric<const N: usize>(upper: &[f64]) -> [[f64; N]; N] {
+    let mut out = [[0.0; N]; N];
+    let mut values = upper.iter();
+    for i in 0..N {
+        for j in i..N {
+            let v = *values.next().expect("N (N + 1) / 2 values");
+            out[i][j] = v;
+            out[j][i] = v;
+        }
+    }
+    out
+}
+
 /// Rod property (`PROD`).
 #[derive(Copy, Clone, Debug)]
 pub struct PRod {
@@ -496,11 +548,13 @@ pub struct CTria3 {
     pub corner_t: CornerThickness,
 }
 
-/// Solid property (`PSOLID`, isotropic `MAT1`).
+/// Solid property (`PSOLID`, with a `MAT1` or `MAT9`).
 #[derive(Copy, Clone, Debug)]
 pub struct PSolid {
     pub pid: u32,
     pub mid: u32,
+    /// Coordinate system of the axes of a `MAT9`: `0` = Basic, `-1` = element. A blank is taken as Basic.
+    pub cordm: Option<i32>,
 }
 
 /// Solid element topology.
@@ -630,6 +684,8 @@ pub struct Model {
     pub cbars: Vec<CBar>,
     pub conm2s: Vec<Conm2>,
     pub mat8s: HashMap<u32, Mat8>,
+    pub mat2s: HashMap<u32, Mat2>,
+    pub mat9s: HashMap<u32, Mat9>,
     pub prods: HashMap<u32, PRod>,
     pub crods: Vec<CRod>,
     pub pelas: HashMap<u32, PElas>,

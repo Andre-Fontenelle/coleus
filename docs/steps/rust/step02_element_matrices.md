@@ -59,13 +59,15 @@ Whereas the educational Python solver only handled `CBAR` + `CONM2` and stored e
 
 Implemented in [`shell.rs`](../../../rust/crates/nastran-elements/src/shell.rs):
 
-- **Shear-locking-free bending & incompatible membrane modes**: `CQUAD4` uses **MITC4** (Mixed Interpolation of Tensorial Components) transverse shear interpolation plus Wilson/Taylor **incompatible membrane modes** (preventing in-plane shear locking on coarse bending meshes); `CTRIA3` uses **MITC3** with **Lyly–Stenberg stabilization** ($f = t^2 / (t^2 + \alpha h^2)$, $\alpha = 0.1$) to prevent locking in thin plates.
+- **Shear-locking-free bending & incompatible membrane modes**: `CQUAD4` uses **MITC4** (Mixed Interpolation of Tensorial Components) transverse shear interpolation plus Wilson/Taylor **incompatible membrane modes** (preventing in-plane shear locking on coarse bending meshes) and the same four modes for the curvatures, coupled through $B$; `CTRIA3` uses **MITC3** with **Lyly–Stenberg stabilization** ($f = t^2 / (t^2 + \alpha h^2)$, $\alpha = 0.1$) to prevent locking in thin plates.
 - **Drilling stiffness (`PARAM,K6ROT`)**: Adds Hughes–Brezzi drilling stabilization $\gamma = (K6ROT / 100) \cdot 10^{-3} A_{33}$ coupling $\theta_z$ to in-plane rotation $\frac{1}{2}(\partial v/\partial x - \partial u/\partial y)$ so coplanar shells have no singular drilling DOFs while remaining invariant under rigid-body rotations.
 - **Warping & `ZOFFS` offset ordering**:
   1. Non-planar `CQUAD4`s are projected onto their mean plane and connected to their physical grid points via rigid links $\mathbf{w}_i = -h_i \mathbf{n}$ (exact rigid-body invariance).
   2. `ZOFFS` shifts the section ABD matrices from the mid-surface to the reference plane: $B' = B + z_0 A$, $D' = D + 2 z_0 B + z_0^2 A$, and is carried into **both** consistent and lumped (`COUPMASS <= 0`) shell mass matrices (along with `PCOMP` $Z_0$) so offset shell CG and rotary coupling remain exact.
 - **Composites (`PCOMP` + `MAT8`) & `PSHELL` `MID2`**: Integrates ply-by-ply stiffness and through-thickness mass moments $(\mu_0, \mu_1, \mu_2)$ so unsymmetric laminates and `ZOFFS` couple translational and rotational inertia; `PSHELL` bending stress recovery uses `MID2` when specified.
-- **Kirchhoff transverse-shear limit**: When `PSHELL` leaves `MID3` blank (or a `PCOMP` ply lacks `G1Z`/`G2Z`), transverse shear uses calibrated rigid-shear penalties (preventing both shear locking on `CTRIA3` and round-off amplification on fine `CQUAD4` plates).
+- **Anisotropic shells (`MAT2`)**: $G$ is used as given for `MID1`, `MID2` and plies. It may have zero stiffness in some directions, but not negative. As `MID3`, `G11`, `G12` and `G22` are the transverse shear moduli $[\tau_{zx}, \tau_{yz}]$, and the other terms must be zero.
+- **Laminate transverse shear**: `laminate_shear` takes the shear stress through the plies from equilibrium, $S_i(z) = \int_z Q_{ii} z\,dz$ about the neutral plane, and the stiffness from its energy, $F_{ij} = \int \frac{S_i S_j}{(EI)_i (EI)_j} (G^{-1})_{ij}\,dz$. Plies carry shear in series, so a soft core governs. A single material gives $\frac{5}{6} G t$.
+- **Kirchhoff transverse-shear limit**: When `PSHELL` leaves `MID3` blank (or a `PCOMP` ply lacks `G1Z`/`G2Z`, or is of `MAT2`, which has no transverse shear moduli), transverse shear uses calibrated rigid-shear penalties (preventing both shear locking on `CTRIA3` and round-off amplification on fine `CQUAD4` plates).
 
 ```rust
 // rust/crates/nastran-elements/src/shell.rs
@@ -95,6 +97,7 @@ match sec.ds {
 Implemented in [`solid.rs`](../../../rust/crates/nastran-elements/src/solid.rs):
 
 - **`CHEXA8` with QM6 incompatible modes**: Full $2\times 2\times 2$ Gauss integration augmented with 9 Taylor–Beresford–Wilson incompatible bubble modes ($1-\xi^2, 1-\eta^2, 1-\zeta^2$ per displacement component), evaluated with the centroid Jacobian $J_0$ and scaled by $\det(J_0)/\det(J)$ so the patch test passes on distorted meshes. The 9 massless internal modes are condensed at the element level (`k -= kua * kaa^{-1} * kua^T`) — giving accurate bending behavior with **zero hourglass modes**.
+- **Anisotropic material (`MAT9`)**: The $6 \times 6$ matrix, in the order $xx, yy, zz, xy, yz, zx$, is turned from the axes of the `PSOLID` `CORDM` to Basic, $C = T^T C_{mat} T$. For a cylindrical or spherical `CORDM` this is done at every integration point. Stresses stay in Basic.
 - **HRZ diagonal mass lumping (`COUPMASS <= 0`)**: On quadratic serendipity elements (`CHEXA20`, `CPENTA15`, `CTETRA10`), naive row-sum mass lumping produces **negative corner masses**, destroying positive semi-definiteness of $M_{gg}$! The Rust solver strictly uses **Hinton–Rock–Zienkiewicz (HRZ) diagonal scaling**, scaling the positive diagonal of the consistent mass matrix so total element mass is conserved exactly:
 
 ```rust
@@ -133,6 +136,8 @@ if coupmass > 0 {
 | **Unsymmetric `PBAR`/`PBEAM` with invalid $I_{12}$ ($I_1 I_2 < I_{12}^2$)** | Indefinite bending stiffness tensor $D$ gives spurious negative eigenvalues. | `coupled_bending` explicitly checks `i1 >= 0 && i2 >= 0 && i1 * i2 >= i12 * i12` before inverting the $2\times 2$ Timoshenko block. |
 | **Pin flags `PA`/`PB` creating an internal mechanism** | Releasing both ends in torsion or creating a hinge chain produces a singular released sub-block $K_{dd}$. | `condensation_transform` detects singular released blocks and aborts with `FATAL 2101 (EMG)`; releasing a DOF that already has zero stiffness (e.g. $J = 0$) is cleanly ignored. |
 | **Incompressible solid (`nu >= 0.5`) or invalid `MAT8` (`1 - nu12*nu21 <= 0`)** | Division by zero or negative Lamé bulk modulus in $C_{\text{iso}}$ / $Q$. | Rejected with `FATAL 2101 (EMG)` inside `solid_local` and `shell_mat`. |
+| **Anisotropic solid (`MAT9`) with a blank `CORDM`** | Codes disagree on the default axes: Altair OptiStruct documents the basic system, Autodesk Nastran the element system. | Uses the basic system and warns (`element_quality_warnings`). `CORDM = -1` (element system) is rejected as not implemented. The MSC default was not checked in its guide. |
+| **`MAT9` that is not positive definite** | Negative or singular stiffness. | Rejected with `FATAL 2101 (EMG)`. |
 | **Shells with variable corner thicknesses** | Silently dropping corner thicknesses or failing on `PCOMP` where corner thickness doesn't apply. | `PSHELL` averages corner thicknesses and emits a warning (`element_quality_warnings`); `PCOMP` ignores corner thicknesses with an explicit warning. |
 | **Duplicate element IDs across element types (including `RBE2`/`RBE3`)** | Corrupts element force/stress maps and nondeterministic assembly order. | `collect_elements` builds a unified `HashSet<u32>` across all structural elements and `RBE2`/`RBE3` and rejects any collision as `FATAL 2101 (IFP)`. |
 

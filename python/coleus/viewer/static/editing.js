@@ -82,6 +82,8 @@ export function settingOptions() {
 /** What to know about a value before changing it. */
 const VALUE_HINTS = [
   [/^MAT1 /, /^G$/, "Used for torsion and transverse shear only."],
+  [/^MAT2 /, /^G/, "Term of the stiffness matrix for the directions 1, 2 and 12 (shear). For MID3 of a PSHELL, G11, G12 and G22 are the transverse shear moduli and the others must be 0."],
+  [/^MAT9 /, /^G/, "Term of the stiffness matrix for x, y, z, xy, yz and zx, in this order, in the axes of CORDM of the PSOLID."],
   [/^PSHELL /, /^Z/, "For stresses only, so it does not change the modes."],
   [/^PELAS /, /^GE$/, "Damping, which does not change the modes."],
   [/^(CBAR|CBEAM|CBUSH) /, /^X/, "Part of the orientation vector, in basic axes."],
@@ -191,7 +193,7 @@ export const assignCommand = (title) => ({
 export const NEW_PROPERTIES = [
   ["PSHELL", "Shell"], ["PCOMP", "Composite shell"], ["PSOLID", "Solid"], ["PBAR", "CBAR"], ["PBEAM", "CBEAM"], ["PROD", "Rod"], ["PELAS", "Spring"], ["PBUSH", "CBUSH"],
 ];
-export const NEW_MATERIALS = [["MAT1", "Isotropic"], ["MAT8", "Orthotropic shell"]];
+export const NEW_MATERIALS = [["MAT1", "Isotropic"], ["MAT8", "Orthotropic shell"], ["MAT2", "Anisotropic shell"], ["MAT9", "Anisotropic solid"]];
 
 /** The ID after the highest one of the cards `titles`. */
 const nextId = (titles) => titles.reduce((a, title) => Math.max(a, Number(title.split(" ")[1])), 0) + 1;
@@ -335,7 +337,7 @@ export function choosePid(title, current) {
  */
 export function chooseMid(owner, field, title, current) {
   const { materials, incomplete } = state.info.model;
-  const kinds = /^(PSHELL|PCOMP) /.test(owner) ? ["MAT1", "MAT8"] : ["MAT1"];
+  const kinds = /^(PSHELL|PCOMP) /.test(owner) ? ["MAT1", "MAT2", "MAT8"] : owner.startsWith("PSOLID ") ? ["MAT1", "MAT9"] : ["MAT1"];
   const users = owner === title ? 1 : elementsWith(owner) || 1;
   const run = (mid, alone) => edit(async (all) => {
     let target = owner;

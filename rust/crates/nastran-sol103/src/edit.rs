@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use nastran_core::{
-    CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CornerThickness, Derived, Mat1, Mat8, Model, Orient, PBar, PBeam,
+    CBar, CBeam, CBush, CElas, CQuad4, CRod, CSolid, CTria3, Conm2, CornerThickness, Derived, Mat1, Mat2, Mat8, Mat9, Model, Orient, PBar, PBeam,
     PBush, PComp, PElas, PRod, PShell, PSolid, Ply, Rbar, Rbe2, Rbe3, ShellOrient,
 };
 
@@ -60,6 +60,8 @@ impl Mat1Card {
 enum AnyCard {
     Mat1(Mat1Card),
     Mat8(Mat8),
+    Mat2(Mat2),
+    Mat9(Mat9),
     PBar(PBar),
     PBeam(PBeam),
     PRod(PRod),
@@ -266,7 +268,15 @@ fn order(card: &str) -> usize {
 }
 
 const PROPERTIES: [&str; 8] = ["PBAR", "PBEAM", "PROD", "PELAS", "PBUSH", "PSHELL", "PCOMP", "PSOLID"];
-const MATERIALS: [&str; 2] = ["MAT1", "MAT8"];
+const MATERIALS: [&str; 4] = ["MAT1", "MAT2", "MAT8", "MAT9"];
+/// Materials of shells.
+const SHELL_MATERIALS: &str = "MAT1 or MAT2 or MAT8";
+
+/// Whether a term of a stiffness matrix, such as `G11`, is on the diagonal.
+fn is_diagonal(name: &str) -> bool {
+    let digits = name.trim_start_matches('G').as_bytes();
+    digits[0] == digits[1]
+}
 
 impl AnyCard {
     /// A card with the defaults of NASTRAN, on which the fields without a default are not set.
@@ -277,6 +287,15 @@ impl AnyCard {
             "MAT1" => Self::Mat1(Mat1Card::new(Mat1 { mid: id, e: NO, nu: NO, ..Mat1::default() })),
             "MAT8" => {
                 Self::Mat8(Mat8 { mid: id, e1: NO, e2: NO, nu12: NO, g12: NO, g1z: None, g2z: None, rho: 0.0 })
+            }
+            // Of the matrix, only the diagonal must be given.
+            "MAT2" => {
+                let g = Mat2::NAMES.map(|name| if is_diagonal(name) { NO } else { 0.0 });
+                Self::Mat2(Mat2 { mid: id, g, rho: 0.0 })
+            }
+            "MAT9" => {
+                let g = Mat9::NAMES.map(|name| if is_diagonal(name) { NO } else { 0.0 });
+                Self::Mat9(Mat9 { mid: id, g, rho: 0.0 })
             }
             "PBAR" => Self::PBar(PBar {
                 pid: id,
@@ -299,7 +318,7 @@ impl AnyCard {
                 let ply = Ply { mid: 0, t: NO, theta_deg: 0.0 };
                 Self::PComp(PComp { pid: id, z0: None, nsm: 0.0, plies: vec![ply; *plies] })
             }
-            "PSOLID" => Self::PSolid(PSolid { pid: id, mid: 0 }),
+            "PSOLID" => Self::PSolid(PSolid { pid: id, mid: 0, cordm: None }),
             _ => return None,
         })
     }
@@ -321,6 +340,8 @@ impl AnyCard {
         Some(match card {
             "MAT1" => Self::Mat1(Mat1Card::new(*model.materials.get(&id)?)),
             "MAT8" => Self::Mat8(*model.mat8s.get(&id)?),
+            "MAT2" => Self::Mat2(*model.mat2s.get(&id)?),
+            "MAT9" => Self::Mat9(*model.mat9s.get(&id)?),
             "PBAR" => Self::PBar(*model.pbars.get(&id)?),
             "PBEAM" => Self::PBeam(*model.pbeams.get(&id)?),
             "PROD" => Self::PRod(*model.prods.get(&id)?),
@@ -351,6 +372,8 @@ impl AnyCard {
         match self {
             Self::Mat1(c) => drop(model.materials.insert(c.mat.mid, c.mat)),
             Self::Mat8(c) => drop(model.mat8s.insert(c.mid, c)),
+            Self::Mat2(c) => drop(model.mat2s.insert(c.mid, c)),
+            Self::Mat9(c) => drop(model.mat9s.insert(c.mid, c)),
             Self::PBar(c) => drop(model.pbars.insert(c.pid, c)),
             Self::PBeam(c) => drop(model.pbeams.insert(c.pid, c)),
             Self::PRod(c) => drop(model.prods.insert(c.pid, c)),
@@ -399,7 +422,7 @@ impl AnyCard {
             Field { name: "PID".into(), slot: Slot::Id(v), rule: Rule::Card(cards) }
         }
         fn shell_mid<'a>(name: &str, v: &'a mut Option<u32>) -> Field<'a> {
-            Field { name: name.into(), slot: Slot::BlankId(v), rule: Rule::Card("MAT1 or MAT8") }
+            Field { name: name.into(), slot: Slot::BlankId(v), rule: Rule::Card(SHELL_MATERIALS) }
         }
         fn comps(name: impl Into<String>, v: &mut Vec<u8>) -> Field<'_> {
             Field { name: name.into(), slot: Slot::Comps(v), rule: Digits }
@@ -451,6 +474,16 @@ impl AnyCard {
                 blank("G2Z", &mut c.g2z, None, NotNegative),
                 real("RHO", &mut c.rho, NotNegative),
             ],
+            Self::Mat2(Mat2 { g, rho, .. }) => {
+                let rule = |name| if is_diagonal(name) { NotNegative } else { Any };
+                let g = Mat2::NAMES.into_iter().zip(g).map(|(name, v)| real(name, v, rule(name)));
+                g.chain([real("RHO", rho, NotNegative)]).collect()
+            }
+            Self::Mat9(Mat9 { g, rho, .. }) => {
+                let rule = |name| if is_diagonal(name) { Positive } else { Any };
+                let g = Mat9::NAMES.into_iter().zip(g).map(|(name, v)| real(name, v, rule(name)));
+                g.chain([real("RHO", rho, NotNegative)]).collect()
+            }
             Self::PBar(c) => vec![
                 mid(&mut c.mid),
                 real("A", &mut c.area, NotNegative),
@@ -508,14 +541,14 @@ impl AnyCard {
                 let t: f64 = c.plies.iter().map(|p| p.t).sum();
                 let mut out = vec![blank("Z0", &mut c.z0, Some(-0.5 * t), Any), real("NSM", &mut c.nsm, Any)];
                 for (i, ply) in c.plies.iter_mut().enumerate() {
-                    let (slot, rule) = (Slot::Id(&mut ply.mid), Rule::Card("MAT1 or MAT8"));
+                    let (slot, rule) = (Slot::Id(&mut ply.mid), Rule::Card(SHELL_MATERIALS));
                     out.push(Field { name: format!("Ply {} MID", i + 1), slot, rule });
                     out.push(real(format!("Ply {} T", i + 1), &mut ply.t, Positive));
                     out.push(real(format!("Ply {} THETA", i + 1), &mut ply.theta_deg, Any));
                 }
                 out
             }
-            Self::PSolid(c) => vec![mid(&mut c.mid)],
+            Self::PSolid(c) => vec![Field { rule: Rule::Card("MAT1 or MAT9"), ..mid(&mut c.mid) }],
             Self::CBar(_, CBar { pid: id, v, pa, pb, wa, wb, .. })
             | Self::CBeam(_, CBeam { pid: id, v, pa, pb, wa, wb, .. }) => {
                 let pid = pid(id, if is_bar { "PBAR" } else { "PBEAM" });
@@ -605,7 +638,7 @@ fn values(mut c: AnyCard) -> Vec<FieldValue> {
 /// The material cards that a property or element refers to, or `None` if there is no such card.
 pub fn materials_of(model: &Model, card: &str, id: u32) -> Option<Vec<(&'static str, u32)>> {
     let mids = AnyCard::get(model, card, id)?.materials();
-    let name = |mid| if model.materials.contains_key(&mid) { Some("MAT1") } else { model.mat8s.get(&mid).map(|_| "MAT8") };
+    let name = |mid| MATERIALS.into_iter().find(|card| AnyCard::get(model, card, mid).is_some());
     Some(mids.into_iter().filter_map(|mid| Some((name(mid)?, mid))).collect())
 }
 
@@ -630,7 +663,9 @@ pub fn all_cards(model: &Model, materials: bool) -> Vec<(&'static str, u32)> {
     let mut out: Vec<(&'static str, u32)> = Vec::new();
     if materials {
         out.extend(model.materials.keys().map(|&id| ("MAT1", id)));
+        out.extend(model.mat2s.keys().map(|&id| ("MAT2", id)));
         out.extend(model.mat8s.keys().map(|&id| ("MAT8", id)));
+        out.extend(model.mat9s.keys().map(|&id| ("MAT9", id)));
     } else {
         out.extend(model.pbars.keys().map(|&id| ("PBAR", id)));
         out.extend(model.pbeams.keys().map(|&id| ("PBEAM", id)));

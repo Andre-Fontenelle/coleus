@@ -603,7 +603,7 @@ coleus.io.write_hdf5(subcases, out_dir / "beam.h5", compression="gzip")
 
 - **Deck structure**: Executive Control (`SOL 103`), Case Control (`TITLE`, `SUBCASE`, `LABEL`, `METHOD`, `SPC`, `MPC`, `SUPORT1`, `DISP`, `SPCFORCES`, `ELFORCE`, `STRESS`/`ELSTRESS`, `MEFFMASS`, `RIGID`, global and subcase `PARAM` overrides), `INCLUDE` directives (relative, cycle-checked), and small-field (8-char), large-field (16-char `*`), and free-field (`,`) Bulk Data with NASTRAN implicit exponent floats (`1.0-5`, `1.-5`, `1.5D-4`).
 - **Geometry & coordinate systems**: `GRID` (including `PS`), `SPOINT` (with `THRU`), `CORD2R`, `CORD2C`, `CORD2S`.
-- **Materials**: `MAT1`, `MAT8`.
+- **Materials**: `MAT1`, `MAT2` (shells), `MAT8` (shells), `MAT9` (solids, with `CORDM` of the `PSOLID` blank, `0` or a coordinate system, but not `-1`). `MID4` of the `PSHELL` is not supported. Material fields for temperature, damping and strength are ignored.
 - **Elements & properties**:
   - 0D / springs / bushings / masses: `CONM2` (including `CID=-1`), `PELAS`/`CELAS1`/`CELAS2`, `PBUSH`/`CBUSH`
   - 1D rods, bars & beams: `PROD`/`CROD`/`CONROD`, `PBAR`/`CBAR`, `PBEAM`/`CBEAM`

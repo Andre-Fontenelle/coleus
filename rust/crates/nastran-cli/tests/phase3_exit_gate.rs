@@ -229,7 +229,7 @@ fn solid_bar(kind: SolidKind, nx: usize) -> Model {
     let lid = |i: usize, j: usize, k: usize| (1 + i + mx * (j + my * k)) as u32;
     let mut m = Model::default();
     m.materials.insert(1, Mat1 { mid: 1, e: 2.0e11, nu: 0.3, rho: 7800.0, ..Default::default() });
-    m.psolids.insert(1, PSolid { pid: 1, mid: 1 });
+    m.psolids.insert(1, PSolid { pid: 1, mid: 1, cordm: None });
     m.params.coupmass = 1;
     let mut used: BTreeSet<(usize, usize, usize)> = BTreeSet::new();
     let mut eid = 1u32;
@@ -503,7 +503,7 @@ fn mixed_free_model(cd: u32) -> Model {
     m.coords.push(CoordCard { cid: 8, kind: CoordKind::Spherical, rid: 0, a: [-1.0, 0.5, -0.5], b: [-0.8, 0.7, 0.5], c: [0.0, 0.0, 0.0] });
     m.materials.insert(1, Mat1 { mid: 1, e: 7.0e10, nu: 0.33, rho: 2700.0, ..Default::default() });
     m.pshells.insert(1, PShell::isotropic(1, 1, 0.01));
-    m.psolids.insert(2, PSolid { pid: 2, mid: 1 });
+    m.psolids.insert(2, PSolid { pid: 2, mid: 1, cordm: None });
     m.pbeams.insert(3, PBeam { nsm: 0.5, m1: 0.01, n2: 0.005, ..PBeam::simple(3, 1, 4e-4, 2e-8, 1e-8, 5e-9) });
     m.params.coupmass = 1;
     let cds = [cd, if cd == 0 { 0 } else { 8 }];

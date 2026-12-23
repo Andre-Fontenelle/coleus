@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use nastran_core::{GIdx, Mat1, Model, ModelParams, NastranError, PRod, ResolvedGeometry, USetTable};
+use nastran_core::{GIdx, Mat1, Model, ModelParams, NastranError, PRod, PSolid, ResolvedGeometry, USetTable};
 
 use crate::line::{
     ElemMatrices, cbeam_forces, cbeam_matrices, cbush_forces, cbush_matrices, celas_force,
@@ -13,7 +13,7 @@ use crate::line::{
 use crate::shell::{
     cquad4_matrices_with, cquad4_stresses, cquad4_stresses_modes, ctria3_matrices_with, ctria3_stresses, ctria3_stresses_modes,
 };
-use crate::solid::{csolid_matrices, csolid_stresses, csolid_stresses_modes, solid_quality_warnings};
+use crate::solid::{SolidMaterial, csolid_matrices, csolid_stresses, csolid_stresses_modes, solid_quality_warnings};
 use crate::util::DMat;
 use crate::{eval_cbar_global, eval_cbar_local_forces, eval_conm2_global};
 
@@ -74,6 +74,17 @@ fn mat1<'a>(model: &'a Model, mid: u32, card: &str, pid: u32) -> Result<&'a Mat1
     model.materials.get(&mid).ok_or_else(|| {
         NastranError::fatal_2101("EMG", format!("{card} {pid} references undefined MAT1 {mid}."))
     })
+}
+
+/// The material of the property `p`, which exists.
+fn solid_material<'a>(model: &'a Model, p: &PSolid) -> Result<SolidMaterial<'a>, NastranError> {
+    if let Some(m) = model.mat9s.get(&p.mid) {
+        return SolidMaterial::anisotropic(m, p);
+    }
+    let m = model.materials.get(&p.mid).ok_or_else(|| {
+        NastranError::fatal_2101("EMG", format!("PSOLID {} references undefined material {} (MAT1/MAT9).", p.pid, p.mid))
+    })?;
+    Ok(m.into())
 }
 
 fn missing(card: &str, eid: u32, pcard: &str, pid: u32) -> NastranError {
@@ -159,8 +170,7 @@ pub fn eval_element_with(
         ElemRef::CSolid(i) => {
             let el = &model.csolids[i];
             let p = model.psolids.get(&el.pid).ok_or_else(|| missing(el.kind.card_name(), el.eid, "PSOLID", el.pid))?;
-            let mat = mat1(model, p.mid, "PSOLID", p.pid)?;
-            csolid_matrices(el, mat, geom, uset, coup)
+            csolid_matrices(el, solid_material(model, p)?, geom, uset, coup)
         }
     }
 }
@@ -288,7 +298,7 @@ pub fn recover_element(
         ElemRef::CSolid(i) => {
             let el = &model.csolids[i];
             let p = &model.psolids[&el.pid];
-            csolid_stresses(el, &model.materials[&p.mid], geom, uset, u_e)
+            csolid_stresses(el, solid_material(model, p)?, geom, uset, u_e)
         }
     }
 }
@@ -311,7 +321,7 @@ pub fn recover_element_modes(
         ElemRef::CSolid(i) => {
             let el = &model.csolids[i];
             let p = &model.psolids[&el.pid];
-            csolid_stresses_modes(el, &model.materials[&p.mid], geom, uset, u_modes, n_modes)
+            csolid_stresses_modes(el, solid_material(model, p)?, geom, uset, u_modes, n_modes)
         }
         _ => {
             let nd = if n_modes == 0 { 0 } else { u_modes.len() / n_modes };
@@ -327,6 +337,15 @@ pub fn recover_element_modes(
 /// Non-fatal element quality warnings (mid-side node placement, ...).
 pub fn element_quality_warnings(model: &Model, geom: &ResolvedGeometry) -> Vec<String> {
     let mut w: Vec<String> = model.csolids.iter().flat_map(|el| solid_quality_warnings(el, geom)).collect();
+    let no_axes = |p: &&PSolid| p.cordm.is_none() && model.mat9s.contains_key(&p.mid);
+    let mut no_axes: Vec<u32> = model.psolids.values().filter(no_axes).map(|p| p.pid).collect();
+    no_axes.sort_unstable();
+    if let Some(first) = no_axes.first() {
+        w.push(format!(
+            "{} PSOLID(s) with a MAT9 have a blank CORDM, taken as the basic coordinate system; Autodesk Nastran takes the element system. Enter 0 to confirm (first: {first}).",
+            no_axes.len()
+        ));
+    }
     let shells = (model.cquad4s.iter().map(|e| (e.eid, e.pid, 4, e.corner_t)))
         .chain(model.ctria3s.iter().map(|e| (e.eid, e.pid, 3, e.corner_t)));
     let (mut tapered, mut ignored) = (Vec::new(), Vec::new());

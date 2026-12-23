@@ -9,7 +9,7 @@ use std::ops::Deref;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use nastran_core::{
-    CoordKind, DeckRequest, Mat8, Model, ModelParams, NastranError, Orient, ResolvedGeometry,
+    CoordKind, DeckRequest, Mat2, Mat8, Mat9, Model, ModelParams, NastranError, Orient, ResolvedGeometry,
     ShellOrient, SolveConfig, SubcaseSpec, USetTable, build_geometry_and_uset,
 };
 use nastran_elements::{ElemRef, collect_elements, element_dofs, element_quality_warnings, eval_element_with};
@@ -969,6 +969,11 @@ fn property_card(model: &Model, prop: PropRef, mids: &mut Vec<u32>) -> Card {
             if let Some(p) = model.psolids.get(pid) {
                 mids.push(p.mid);
                 o.int("MID", p.mid);
+                match p.cordm {
+                    Some(-1) => drop(o.text("CORDM", "element")),
+                    Some(cid) => drop(o.text("CORDM", cid.to_string())),
+                    None => {}
+                }
             }
         }
     }
@@ -980,6 +985,18 @@ fn material_card(model: &Model, mid: u32) -> Option<Card> {
     let card = if let Some(m) = model.materials.get(&mid) {
         o.real("E", m.e).opt("G", m.shear_modulus().ok()).real("NU", m.nu).real("RHO", m.rho);
         "MAT1"
+    } else if let Some(m) = model.mat2s.get(&mid) {
+        for (name, v) in Mat2::NAMES.iter().zip(m.g) {
+            o.real(name, v);
+        }
+        o.real("RHO", m.rho);
+        "MAT2"
+    } else if let Some(m) = model.mat9s.get(&mid) {
+        for (name, v) in Mat9::NAMES.iter().zip(m.g) {
+            o.real(name, v);
+        }
+        o.real("RHO", m.rho);
+        "MAT9"
     } else {
         let Mat8 { e1, e2, nu12, g12, g1z, g2z, rho, .. } = *model.mat8s.get(&mid)?;
         o.real("E1", e1).real("E2", e2).real("NU12", nu12).real("G12", g12);

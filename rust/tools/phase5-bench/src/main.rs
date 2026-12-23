@@ -129,7 +129,7 @@ fn gen_shell(nc: usize, nz: usize, r: f64, len: f64, t: f64) -> Model {
 fn gen_solid(kind: SolidKind, nx: usize, ny: usize, nz: usize, l: [f64; 3]) -> Model {
     let mut m = Model { title: format!("phase5 {kind:?} block {nx}x{ny}x{nz}"), ..Model::default() };
     m.materials.insert(1, steel());
-    m.psolids.insert(1, PSolid { pid: 1, mid: 1 });
+    m.psolids.insert(1, PSolid { pid: 1, mid: 1, cordm: None });
     // Doubled lattice (for tetra10 mid-side nodes); grid ids assigned on first use.
     let (dx, dy, dz) = (2 * nx - 1, 2 * ny - 1, 2 * nz - 1);
     let mut ids = vec![0u32; dx * dy * dz];

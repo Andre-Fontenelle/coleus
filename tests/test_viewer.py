@@ -22,6 +22,8 @@ pytestmark = pytest.mark.rust_only
 
 coleus = pytest.importorskip("coleus")
 
+from coleus._progress import Progress  # noqa: E402
+
 
 DECKS = Path(__file__).parent / "decks"
 NONE = 0xFFFFFFFF
@@ -432,6 +434,42 @@ def test_solve_from_the_page(solved) -> None:
         for s, sc in zip(info, solved["shells"], strict=True):
             assert np.allclose(s["frequencies"], sc.result.frequencies_hz, rtol=1e-9, atol=1e-3)
         assert post(viewer.url + "api/solve")[1] == {"state": "done"}  # not again
+
+
+def test_progress_has_the_stages_and_their_times() -> None:
+    now = 0.0
+    progress = Progress(3, clock=lambda: now)
+
+    def at(time: float, step: int, phase: str = "", detail: str = "") -> tuple:
+        nonlocal now
+        now = time
+        progress(step, phase, detail, 0.5)
+        s = progress.state()
+        return s["subcase"], s["stage"], s["seconds"]
+
+    assert at(0, 1) == (1, 0, [0, None, None, None])
+    assert at(2, 4) == (1, 0, [2, None, None, None])
+    assert at(3, 0, "SUBCASE") == (1, 1, [3, 0, None, None])
+    assert at(4, 8) == (1, 2, [3, 1, 0, None])
+    assert at(9, 8, "READ", "4 of 9 modes found") == (1, 2, [3, 1, 5, None])
+    now = 10.0  # the clock goes on between two reports
+    assert progress.state()["seconds"] == [3, 1, 6, None] and progress.state()["elapsed"] == 10
+    assert at(11, 9) == (1, 3, [3, 1, 7, 0])
+    # The second subcase has the same matrices, the third needs its own.
+    assert at(12, 0, "SUBCASE") == (2, 1, [3, 0, None, None])
+    assert at(13, 12) == (2, 3, [3, 1, None, 0])
+    assert at(14, 1) == (3, 0, [0, None, None, None])
+    assert at(15, 0, "SUBCASE") == (3, 1, [1, 0, None, None])
+
+
+def test_solve_status_says_where_the_solve_is() -> None:
+    model = coleus.read_bdf_file(str(DECKS / "viewer_shells.bdf"))
+    with coleus.viewer.show(model, block=False, open_browser=False) as viewer:
+        first = post(viewer.url + "api/solve")[1]
+        assert first["state"] in ("running", "done")
+        if first["state"] == "running":
+            assert first["subcases"] == 3 and first["stage"] in range(4) and 0 <= first["fraction"] <= 1
+        assert wait_for_solve(viewer.url) == {"state": "done"}
 
 
 def test_solve_reports_errors_and_keeps_the_model() -> None:

@@ -179,6 +179,8 @@ impl CancellationToken {
 ///
 /// Events are emitted only *between* numeric kernels: an individual factorization,
 /// `SpMV` batch or Lanczos block step is atomic and never reports or cancels midway.
+/// The sparse Step 8, which takes most of the time of a large model, reports before each
+/// factorization and after each block step (see [`ReadProgress`]).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ProgressEvent {
     /// DMAP step number `1..=12` (`0` for run-level events such as subcase start).
@@ -189,6 +191,45 @@ pub struct ProgressEvent {
     pub detail: String,
     /// Coarse completed fraction of the whole run in `[0, 1]`.
     pub fraction: f64,
+}
+
+/// What the sparse Step 8 is about to do.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ReadActivity {
+    /// Factorization number `number`: the longest time without a report. With `check` it is for the
+    /// Sturm count, which tells whether modes are missing.
+    Factorizing { number: usize, check: bool },
+    /// Block Lanczos at shift number `shift`, after `iteration` block steps.
+    Searching { shift: usize, iteration: usize },
+    /// Combining the modes of all shifts, and comparing them with the Sturm count.
+    Checking,
+}
+
+/// State of the sparse Step 8. The modes are provisional until the Sturm count was checked.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ReadProgress {
+    pub activity: ReadActivity,
+    /// Converged modes in the wanted range. Never decreases, and never exceeds `wanted`.
+    pub found: usize,
+    /// `None` while the number of modes in the wanted range is not known.
+    pub wanted: Option<usize>,
+}
+
+impl std::fmt::Display for ReadProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.wanted {
+            Some(wanted) => write!(f, "{} of {wanted} modes found, ", self.found)?,
+            None => write!(f, "{} modes found, ", self.found)?,
+        }
+        match self.activity {
+            ReadActivity::Factorizing { number, check: false } => write!(f, "factorization {number}"),
+            ReadActivity::Factorizing { number, check: true } => {
+                write!(f, "checking that none is missing, factorization {number}")
+            }
+            ReadActivity::Searching { shift, iteration } => write!(f, "shift {shift}, iteration {iteration}"),
+            ReadActivity::Checking => write!(f, "checking that none is missing"),
+        }
+    }
 }
 
 /// Receiver of phase-boundary [`ProgressEvent`]s. Must be cheap and non-blocking:

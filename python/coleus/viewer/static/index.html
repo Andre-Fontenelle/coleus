@@ -138,6 +138,12 @@
       <button type="button" id="show-checks" class="action" aria-expanded="false" aria-controls="checks" title="Show the model checks" hidden>
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 18.5 17h-17zM10 7.5v5M10 14.2v.8"/></svg><span></span></button>
     </div>
+    <details id="progress" open hidden>
+      <summary>Solving <span id="progress-time" class="time"></span></summary>
+      <progress id="progress-bar" max="1" value="0" aria-label="Part of the solve that is done"></progress>
+      <p id="progress-subcase" hidden></p>
+      <ol id="progress-stages"></ol>
+    </details>
     <div id="legend" hidden></div>
     <div id="busy" role="status" hidden></div>
     <div id="error" role="alert" hidden></div>

@@ -800,6 +800,7 @@ fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>) {
         103,
         budget_bytes,
         &CancellationToken::new(),
+        &|_| {},
     )
     .expect("259k-DOF lowest modes");
     println!(
@@ -892,6 +893,7 @@ fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>) {
         103,
         budget_bytes,
         &CancellationToken::new(),
+        &|_| {},
     )
     .expect("259k-DOF interior [V1, V2] band");
     println!(
@@ -947,6 +949,7 @@ fn run_phase2_exit_gate(threads: usize, budget_bytes: Option<usize>) {
         103,
         None,
         &CancellationToken::new(),
+        &|_| {},
     )
     .expect("forced multiplicity-12 cluster");
     assert_eq!(out12.sturm_status, SturmStatus::Verified, "{}", out12.sturm_detail);

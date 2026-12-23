@@ -328,6 +328,37 @@ def set_value_while_solving(page: Page) -> None:
     page.locator("#commands [role=option].changed").first.wait_for()
 
 
+def test_progress_panel_shows_the_stage_of_the_solve(show) -> None:
+    page = show(coleus.read_bdf_str(SHELLS))
+    page.evaluate("""() => {
+        const { fetch } = window;
+        window.answer = { state: "running", fraction: 0.4, elapsed: 0.5, stage: 2, seconds: [1.14, 0.6, 185, null], step: 8,
+            phase: "READ", detail: "43 of 100 modes found, shift 2, iteration 17", subcase: 2, subcases: 3 };
+        window.fetch = (url, options) => (window.answer && url === "/api/solve"
+            ? Promise.resolve(new Response(JSON.stringify(window.answer))) : fetch(url, options));
+    }""")
+    choose(page, "Solve for modes (SOL 103)")
+    page.locator("#cancel-solve").wait_for()
+    panel = page.locator("#progress")
+    assert panel.is_hidden()  # too short to be worth it so far
+    page.evaluate("window.answer.elapsed = 187")
+    panel.wait_for()
+    assert panel.locator("summary").inner_text().split() == ["Solving", "3", "min", "07", "s"]
+    assert page.locator("#progress-subcase").inner_text() == "Subcase 2 of 3"
+    assert panel.locator("li .time").all_text_contents() == ["1.1 s", "0.6 s", "3 min 05 s", ""]
+    now = panel.locator("li[aria-current=step]")
+    assert now.locator("span").first.inner_text() == "Find the modes"
+    assert now.locator("p").inner_text() == "43 of 100 modes found, shift 2, iteration 17"
+    # It stays closed while the solve goes on.
+    panel.locator("summary").click()
+    page.evaluate("Object.assign(window.answer, { step: 11, stage: 3, detail: '', seconds: [1, 1, 190, 2] })")
+    now.locator("p", has_text="Forces, stresses and effective mass").wait_for(state="attached")
+    assert not now.locator("p").is_visible()
+    page.evaluate("window.answer = null")
+    settled(page)
+    assert panel.is_hidden() and page.errors == []
+
+
 # V13, low; reviewers' A5. An edit made while the page loads the results of a solve was lost from the page, and with
 # the next edit also from the server. The window is short; here the mesh is kept back to be in it. Cause: `showModel`
 # put the state from before the wait over the one from the edit.

@@ -113,10 +113,19 @@ Both `run_bdf_file` and `run_bdf_str` accept optional keyword arguments:
 | `max_sturm_probes` | `24` | Maximum number of Sturm sequence verification probes during multi-shift Lanczos. |
 | `progress` | `None` | Optional callback `progress(step: int, phase: str, detail: str, fraction: float)`. |
 | `cancel_token` | `None` | Optional `coleus.CancellationToken` for cooperative cancellation. |
+| `verbose` | `False` | Print the stage of the solve, the modes found so far and the time of each stage. |
+
+With `verbose=True`, the last line is updated in place while the solver works. In a file or notebook, a new line appears at most every 10 seconds instead. `run_sol103` and `Model.solve` have it too.
+
+```text
+✓ Build the matrices                         0.4 s
+✓ Constraints and reduction                  0.2 s
+● Find the modes  1.8 s  25 %  13 of 50 modes found, shift 1, iteration 9
+```
 
 ### Progress Callbacks and Cancellation
 
-The solver runs on a Rust worker thread with the GIL released. Progress callbacks are safely delivered on the calling Python thread, and `Ctrl-C` (`KeyboardInterrupt`) or `CancellationToken.cancel()` stops the solve cleanly at the next phase boundary:
+The solver runs on a Rust worker thread with the GIL released. Progress callbacks are safely delivered on the calling Python thread, and `Ctrl-C` (`KeyboardInterrupt`) or `CancellationToken.cancel()` stops the solve cleanly at the next phase boundary or Lanczos iteration. A factorization that has started is always finished first:
 
 ```python
 import threading
@@ -143,6 +152,8 @@ except coleus.SolveCancelled:
 finally:
     timer.cancel()
 ```
+
+For a large model, nearly all of the time goes to step 8, the search for the modes. With the sparse solver, `detail` then tells how far it is, such as `43 of 100 modes found, shift 2, iteration 17`. `fraction` follows the number of modes found. How many shifts are needed is not known in advance, so it does not predict the remaining time. The total is left out while it is unknown, which can happen with `V2`.
 
 ### Programmatic Model Solving (`run_sol103`)
 
@@ -469,7 +480,7 @@ Given a `.bdf` file, the viewer shows the model without anything that needs mode
 
 The **Solve** and **Solve settings** buttons are there until the model is solved. These commands (Cmd+K) do the same and more. For results passed in from Python, they solve the same subcases again with the same solver options, and the results in Python stay as they are:
 
-- **Solve for modes (SOL 103)** solves the deck with its constraints and `EIGRL`, and shows the modes. Without an `EIGRL` card it finds the 10 lowest.
+- **Solve for modes (SOL 103)** solves the deck with its constraints and `EIGRL`, and shows the modes. Without an `EIGRL` card it finds the 10 lowest. If it takes more than a second, a panel shows the stage of the solve, the number of modes found so far and the time each stage took. Click its title to fold it.
 - **Solve settings** lists the number of modes, frequency range, title and the `PARAM`s `WTMASS`, `COUPMASS`, `AUTOSPC`, `K6ROT` and `GRDPNT`. Changes apply to all subcases from the next solve on. They last while the viewer runs, and the file is never changed.
 - **Edit property**, **Edit material** and **Edit element** find a card by its ID and list its values, such as `T`, `E`, `RHO` or `ZOFFS`. Properties and `CONROD`s list those of their materials too, and can refer to another material of the file. Changed values count from the next solve on, like the settings, and show the original next to them. A change to a material applies to everything that uses it. The grids and coordinate systems of an element cannot be changed.
 - **Add property** and **Add material** create a card, blank or as a copy of another one, and go on to its values. A new material can be chosen as the `MID` of a property. New cards exist only in the viewer and are not written to the file.

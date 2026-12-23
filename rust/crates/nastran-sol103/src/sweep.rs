@@ -732,7 +732,7 @@ fn solve_full(
     } else {
         (None, None)
     };
-    let mut read = read_modes(&model, &a.uset, &a.smp, &a.gpwg, union.as_ref(), symbolic, config, token, par)?;
+    let mut read = read_modes(&model, &a.uset, &a.smp, &a.gpwg, union.as_ref(), symbolic, config, token, par, &|_| {})?;
     let n = read.eigenvalues.len();
     let m_phi = times(&a.smp.m_aa, read.phi_a.as_ref());
     for j in 0..n {

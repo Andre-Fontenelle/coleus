@@ -764,6 +764,13 @@ def test_add_property_from_the_page() -> None:
         assert wait_for_solve(viewer.url) == {"state": "done"}
         assert ["PSHELL", 50] in json.loads(get(viewer.url + "api/0/tables")[2])["properties"]
         assert json.loads(get(viewer.url + "api/info")[2])["model"]["regrouped"] == []  # the mesh has it now
+        element = json.loads(get(viewer.url + "api/0/element/101")[2])
+        assert element["pid"] == 50 and element["solved"] is None
+        change({"cards": {"PSHELL 11": {"T": 0.5}}})
+        element = json.loads(get(viewer.url + "api/0/element/101")[2])
+        assert (element["pid"], element["solved"]["pid"]) == (11, 50)
+        assert dict(element["property"]["values"])["T"] == 0.5
+        assert dict(element["solved"]["property"]["values"])["T"] == 0.02
         model = change({})
         assert model["properties"] == ["PSHELL 11", "PCOMP 12"] and model["regrouped"] == [[101, "PSHELL 11"]]
         assert change({"cards": {"CQUAD4 101": {"PID": 12}}})["regrouped"] == [[101, "PCOMP 12"]]

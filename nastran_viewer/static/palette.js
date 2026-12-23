@@ -58,7 +58,8 @@ function filter(commands, typed) {
 
 /**
  * Runs `dialog` as the palette. `search(typed)` returns further commands made for that text, listed
- * first. Returns the function that opens and closes it, for a command with the shortcut `openKeys`.
+ * first. Returns `toggle`, which opens and closes it, for a command with the shortcut `openKeys`, and
+ * `show`, which opens the list that a path of commands leads to.
  */
 export function createPalette(dialog, commands, search, openKeys) {
   const input = dialog.querySelector("input"), list = dialog.querySelector('[role="listbox"]');
@@ -187,5 +188,5 @@ export function createPalette(dialog, commands, search, openKeys) {
     if (open) toggle();
     else if (usable(command)) run(command);
   }, true);
-  return toggle;
+  return { toggle, show };
 }

@@ -186,6 +186,10 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #info dl, #checks dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 12px; margin: 0; }
 #info dt, #checks dt { color: var(--muted); }
 #info dd, #checks dd { margin: 0; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#info button.id { padding: 0; border: 0; border-bottom: 1px dotted var(--accent); border-radius: 0; background: none; color: var(--accent); font: inherit; cursor: pointer; }
+#info button.id:hover { border-bottom-style: solid; }
+#info .changed, #info .changed button.id { color: #f0c75e; }
+#info .changed button.id { border-color: #f0c75e; }
 /* Plies. T is left aligned so that its decimal points line up. */
 #info table { width: 100%; margin-top: 6px; border-collapse: collapse; font-variant-numeric: tabular-nums; }
 #info th { padding: 0 0 2px; border-bottom: 1px solid var(--line); color: var(--muted); font-weight: 400; text-align: left; }

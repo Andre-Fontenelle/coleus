@@ -214,13 +214,13 @@ async function changeSettings(settings) {
   const regrouped = grouping(info.model) !== grouping(state.info.model);
   state.info.model = info.model;
   if (regrouped) regroup();
+  if (state.selection?.element !== undefined) select(state.selection); // its panel lists the values
   if (!isSolved()) {
     // The rest of `info` can be about newer results, which `solve` is about to show.
     if (!info.subcases[0].solved) state.info.subcases[0].title = info.subcases[0].title;
     state.checks.clear();
     state.marked.clear();
     loadChecks();
-    if (state.selection?.element !== undefined) select(state.selection); // its panel lists the values
   }
   showTitle();
 }
@@ -382,21 +382,27 @@ const NEW_PROPERTIES = [
 ];
 const NEW_MATERIALS = [["MAT1", "Isotropic"], ["MAT8", "Orthotropic shell"]];
 
+/** The ID after the highest one of the cards `titles`. */
+const nextId = (titles) => titles.reduce((a, title) => Math.max(a, Number(title.split(" ")[1])), 0) + 1;
+
+/** Adds the card `name` to `settings`, as a copy of the card `source` if there is one. */
+async function addCard(settings, name, source) {
+  const values = source ? (await getJson(`/api/card/${source.replace(" ", "/")}`))[0].values : [];
+  (settings.added ??= {})[name] = name.startsWith("PCOMP") ? Math.max(1, values.filter((v) => /^Ply \d+ T$/.test(v.name)).length) : 0;
+  (settings.cards ??= {})[name] = Object.fromEntries(values.filter((v) => v.value !== null || v.can_be_blank).map((v) => [v.name, v.value]));
+}
+
 /** New cards of each kind and copies of the `existing` ones. Goes on to the values, in the list of the command `edit`. */
 function addOptions(kinds, existing, edit) {
-  const ids = existing.map((title) => Number(title.split(" ")[1]));
   const add = (title, words, detail, card, source) => ({
     title, words, detail,
     input: {
-      hint: `ID of the new ${card}.`, value: () => String(ids.reduce((a, b) => Math.max(a, b), 0) + 1),
+      hint: `ID of the new ${card}.`, value: () => String(nextId(existing)),
       save: async (typed) => {
         const id = parseNumber(typed);
         if (!Number.isInteger(id) || id < 1) throw new Error("The ID must be a whole number above 0.");
         const settings = structuredClone(state.info.model.settings), name = `${card} ${id}`;
-        const values = source ? (await getJson(`/api/card/${source.replace(" ", "/")}`))[0].values : [];
-        const plies = card === "PCOMP" ? Math.max(1, values.filter((v) => /^Ply \d+ T$/.test(v.name)).length) : 0;
-        (settings.added ??= {})[name] = plies;
-        (settings.cards ??= {})[name] = Object.fromEntries(values.filter((v) => v.value !== null || v.can_be_blank).map((v) => [v.name, v.value]));
+        await addCard(settings, name, source);
         await changeSettings(settings);
         const command = cardCommand(name);
         await command.load();
@@ -994,8 +1000,65 @@ function swatch(color, text) {
 
 // ---- selection -----------------------------------------------------------------------------
 
-const list = (rows) => el("dl", {}, ...rows.flatMap(([k, v]) =>
-  [el("dt", { textContent: k }), el("dd", { textContent: typeof v === "number" ? num(v) : v })]));
+const list = (rows) => el("dl", {}, ...rows.flatMap(([k, v]) => [el("dt", { textContent: k }), el("dd", {}, typeof v === "number" ? num(v) : v)]));
+
+/** An ID in the panel that opens the palette with `command` to choose another. */
+const idButton = (textContent, command) => el("button", { type: "button", className: "id", title: `Change ${command.prompt}`, textContent, onclick: () => palette.show([command]) });
+
+/** Lets the user choose another property for the element `title`, which has the property `current`. */
+function choosePid(title, current) {
+  const { properties, incomplete } = state.info.model, type = title.split(" ")[0];
+  const run = (p) => {
+    const settings = structuredClone(state.info.model.settings);
+    ((settings.cards ??= {})[title] ??= {}).PID = Number(p.split(" ")[1]);
+    changeSettings(settings).catch(showError);
+  };
+  return {
+    title: "Property", prompt: `the property of ${withHash(title)}`,
+    options: properties.filter((p) => ELEMENTS_OF[p.split(" ")[0]].includes(type) && !(p in incomplete))
+      .map((p) => ({ title: withHash(p), words: p.split(" ")[1], detail: p === current ? "current" : "", run: () => run(p) })),
+  };
+}
+
+/**
+ * Lets the user choose another material for `field` of the card `owner`: a CONROD, or the property of
+ * the element `title`. If more elements have that property, the change can be for this one only.
+ */
+function chooseMid(owner, field, title, current) {
+  const { materials, incomplete } = state.info.model;
+  const kinds = /^(PSHELL|PCOMP) /.test(owner) ? ["MAT1", "MAT8"] : ["MAT1"];
+  const count = owner === title ? 1 : state.groups.property.groups.find((g) => g.name === withHash(owner))?.count ?? 1;
+  const run = async (mid, alone) => {
+    try {
+      const settings = structuredClone(state.info.model.settings);
+      let target = owner;
+      if (alone) {
+        target = `${owner.split(" ")[0]} ${nextId(state.info.model.properties)}`;
+        await addCard(settings, target, owner);
+        (settings.cards[title] ??= {}).PID = Number(target.split(" ")[1]);
+      }
+      ((settings.cards ??= {})[target] ??= {})[field] = mid;
+      await changeSettings(settings);
+    } catch (e) {
+      showError(e);
+    }
+  };
+  const option = (m) => {
+    const mid = Number(m.split(" ")[1]), row = { title: withHash(m), words: String(mid), detail: mid === current ? "current" : "" };
+    if (count === 1) return { ...row, run: () => run(mid, false) };
+    return {
+      ...row, prompt: `Use ${withHash(m)} for`,
+      options: [
+        { title: `Only ${withHash(title)}`, detail: `gets a copy of ${withHash(owner)}`, run: () => run(mid, true) },
+        { title: `All ${count.toLocaleString("en-US")} elements of ${withHash(owner)}`, run: () => run(mid, false) },
+      ],
+    };
+  };
+  return {
+    title: "Material", prompt: `the material for ${field} of ${withHash(owner)}`,
+    options: materials.filter((m) => kinds.includes(m.split(" ")[0]) && !(m in incomplete)).map(option),
+  };
+}
 
 const CP_NAMES = [
   ["rectangular", "X", "Y", "Z"], ["cylindrical", "R", "θ (deg)", "Z"], ["spherical", "R", "θ (deg)", "φ (deg)"],
@@ -1045,27 +1108,42 @@ const SCIENTIFIC = [[/^MAT/, /^[EG]/], [/^(CELAS|PELAS|PBUSH)/, /^K/]];
 /** "MAT8 3" as "MAT8 #3": many card names end in a digit, so this sets the ID apart. */
 const withHash = (title) => title.replace(/ (\d+)$/, " #$1");
 
-/** Heading and rows of an element, property or material card named `title`. */
-function card(title, rows, heading = withHash(title)) {
+/**
+ * Heading and rows of an element, property or material card named `title`. `solved` has the rows that
+ * the results were solved with, if they may differ, and `choose(field, id)` the command to change a material.
+ */
+function card(title, rows, solved, choose, heading = withHash(title)) {
   const names = SCIENTIFIC.find(([cards]) => cards.test(title))?.[1];
-  const format = ([name, v]) => [name, names?.test(name) && typeof v === "number" ? scientific(v) : v];
-  return [el("h2", { textContent: heading }), list(rows.map(format))];
+  const format = (name, v) => (typeof v !== "number" ? v : names?.test(name) ? scientific(v) : num(v));
+  const before = new Map(solved);
+  return [el("h2", { textContent: heading }), list(rows.map(([name, v]) => {
+    const text = format(name, v);
+    const shown = choose && /^MID[123]?$/.test(name) ? idButton(text, choose(name, v)) : text;
+    return [name, before.has(name) && before.get(name) !== v ? changedValue(shown, format(name, before.get(name))) : shown];
+  }))];
 }
 
+/** A value that is not the one the results were solved with. */
+const changedValue = (now, before) => el("span", { className: "changed" }, now, ` (solved: ${before})`);
+
 /** The rows of a property card, with the plies of a laminate as a table so that they line up. */
-function propertyCard({ title, values }, materials) {
+function propertyCard({ title, values }, materials, solved, choose) {
   const names = new Map(materials.map((m) => [m.title.split(" ")[1], withHash(m.title)]));
   const rows = [], plies = [];
   for (const [name, v] of values) {
     const ply = name.startsWith("Ply ") && /^MID (\d+), T (.+), (.+°)$/.exec(v);
-    if (ply) plies.push([name.slice(4), names.get(ply[1]) ?? `MID ${ply[1]}`, num(Number(ply[2])), ply[3]]);
+    if (ply) {
+      const material = names.get(ply[1]) ?? `MID ${ply[1]}`;
+      const before = new Map(solved).get(name);
+      const cells = [name.slice(4), choose ? idButton(material, choose(`${name} MID`, Number(ply[1]))) : material, num(Number(ply[2])), ply[3]];
+      plies.push(el("tr", before !== undefined && before !== v ? { className: "changed", title: `Solved with ${before}` } : {}, ...cells.map((c) => el("td", {}, c))));
+    }
     else rows.push([name, v]);
   }
-  if (!plies.length) return card(title, rows);
-  const line = (tag, cells) => el("tr", {}, ...cells.map((textContent) => el(tag, { textContent })));
-  return [...card(title, rows), el("table", {},
-    el("thead", {}, line("th", ["Ply", "Material", "T", "Angle"])),
-    el("tbody", {}, ...plies.map((cells) => line("td", cells))))];
+  if (!plies.length) return card(title, rows, solved, choose);
+  return [...card(title, rows, solved), el("table", {},
+    el("thead", {}, el("tr", {}, ...["Ply", "Material", "T", "Angle"].map((textContent) => el("th", { textContent })))),
+    el("tbody", {}, ...plies))];
 }
 
 function showInfo() {
@@ -1092,15 +1170,22 @@ function showInfo() {
   const e = s.element, d = s.details;
   const prop = m.elem_prop[e];
   const grids = Array.from(m.conn_ids.subarray(m.conn_offset[e], m.conn_offset[e + 1])).join(", ");
+  const title = `${m.types[m.elem_type[e]]} ${m.elem_ids[e]}`, owner = d?.property?.title;
+  /** The rows of the same card when the results were solved. */
+  const solved = (name) => [d.solved?.property, ...(d.solved?.materials ?? [])].find((c) => c?.title === name)?.values;
+  const choose = (of) => (canEdit() ? (field, id) => chooseMid(of, field, title, id) : null);
   const cards = d ? [
-    ...(d.values.length ? card(d.type, d.values, "Element") : []),
-    ...(d.property ? propertyCard(d.property, d.materials) : []),
-    ...d.materials.flatMap((c) => card(c.title, c.values)),
+    ...(d.values.length ? card(d.type, d.values, d.solved?.values, choose(title), "Element") : []),
+    ...(d.property ? propertyCard(d.property, d.materials, solved(owner), choose(owner)) : []),
+    ...d.materials.flatMap((c) => card(c.title, c.values, solved(c.title))),
   ] : [];
+  let pid = prop === NONE ? "none" : String(d?.pid ?? m.properties[prop][1]);
+  if (owner && canEdit()) pid = idButton(pid, choosePid(title, owner));
+  if (d?.solved && d.solved.pid !== d.pid) pid = changedValue(pid, d.solved.pid);
   box.replaceChildren(
-    head(`${m.types[m.elem_type[e]]} #${m.elem_ids[e]}`),
+    head(withHash(title)),
     list([
-      ["Grids", grids], ["Property ID", prop === NONE ? "none" : String(d?.pid ?? m.properties[prop][1])],
+      ["Grids", grids], ["Property ID", pid],
       ...(isSolved() ? [[`Strain energy, mode ${state.mode + 1}`, energyRow(e)]] : []),
       ...(isDrawn(e) ? [] : [["Not drawn", "inside the model"]]),
     ]),
@@ -1589,6 +1674,9 @@ const hasMesh = () => state.mesh !== null, hasShape = () => state.shape !== null
 const lookFrom = (direction) => { flight = null; view.view(direction); relabel(); };
 
 /** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
+/** The command palette, once it is made from the commands below. */
+let palette = null;
+
 /** Whether the model can be solved again with other values. */
 const canEdit = () => hasMesh() && Boolean(state.info?.model.deck);
 
@@ -1670,7 +1758,8 @@ function searchNumber(typed) {
 
 {
   const keys = "Mod+K";
-  $("open-palette").onclick = createPalette($("palette"), COMMANDS, searchNumber, keys);
+  palette = createPalette($("palette"), COMMANDS, searchNumber, keys);
+  $("open-palette").onclick = palette.toggle;
   $("open-palette").querySelector("kbd").textContent = describeKeys(keys);
   // The buttons that do the same as a command with a shortcut mention it.
   for (const [id, title] of [["previous-mode", "Previous mode"], ["next-mode", "Next mode"], ["copy-image", "Copy image"], ["save-gif", "Save GIF"]]) {

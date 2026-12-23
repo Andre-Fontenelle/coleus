@@ -444,9 +444,11 @@ class _Handler(BaseHTTPRequestHandler):
         if what == "element":
             if arg >= 2**32:
                 raise KeyError(f"no element with ID {arg}")
-            # Results have the values they were solved with.
-            changes = () if _is_solved(res) else (self.server.solver.settings,)
-            return self._send_json(res.element_info(arg, *changes))
+            # The values as they are now and, if they may have changed since, those of the results.
+            solver = self.server.solver
+            info = solver.model.element_info(arg, solver.settings) if solver.model else res.element_info(arg)
+            solved = res.element_info(arg) if _is_solved(res) and solver.solved_with != solver.settings else None
+            return self._send_json({**info, "solved": solved})
         if what == "mesh":
             return self._send(200, res.viewer_mesh_bytes())
         if not _is_solved(res):

@@ -44,3 +44,12 @@ nastran-sol103 = { path = "crates/nastran-sol103" }
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# Also used by `cargo test`. Without optimization the numerical tests take more than 10 minutes
+# instead of seconds. The workspace crates need it too, as `faer` is generic and is compiled
+# into them. Debug assertions and overflow checks stay on.
+[profile.dev]
+opt-level = 3
+
+[profile.dev.package."*"]
+opt-level = 3

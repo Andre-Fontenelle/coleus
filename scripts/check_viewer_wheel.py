@@ -10,8 +10,7 @@ import re
 import sys
 import urllib.request
 
-import _nastran_rs
-import nastran_viewer
+import coleus
 
 DECK = """SOL 103
 CEND
@@ -30,11 +29,11 @@ ENDDATA
 
 
 def main() -> int:
-    if "site-packages" not in nastran_viewer.__file__:
-        print(f"[FAIL] nastran_viewer is not the installed one: {nastran_viewer.__file__}", file=sys.stderr)
+    if "site-packages" not in coleus.__file__:
+        print(f"[FAIL] coleus is not the installed one: {coleus.__file__}", file=sys.stderr)
         return 1
     seen: set[str] = set()
-    with nastran_viewer.show(_nastran_rs.run_bdf_str(DECK), block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(coleus.run_bdf_str(DECK), block=False, open_browser=False) as viewer:
         todo = [""]
         while todo:
             name = todo.pop()
@@ -49,7 +48,7 @@ def main() -> int:
                     todo.append(target)
         for api in ("info", "0/tables", "0/mesh", "0/mode/0", "0/energy/0?compute", "0/element/1"):
             urllib.request.urlopen(f"{viewer.url}api/{api}", timeout=30).read()
-    print(f"[PASS] viewer served {len(seen)} files from {nastran_viewer.__file__}")
+    print(f"[PASS] viewer served {len(seen)} files from {coleus.__file__}")
     return 0 if {"vendor/three.module.min.js", "vendor/OrbitControls.js", "app.js"} <= seen else 1
 
 

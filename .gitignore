@@ -10,6 +10,10 @@
 /build/
 *.egg-info/
 *.whl
+# written into the package by `maturin develop`
+/python/coleus/_core*.so
+/python/coleus/_core*.pyd
+/python/coleus/viewer/static/vendor/
 
 # OS / editor noise
 .DS_Store

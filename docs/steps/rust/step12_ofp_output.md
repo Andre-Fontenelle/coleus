@@ -1,12 +1,12 @@
 # Step 12: Output File Processing (`OFP`), Multi-Format Exporters & 3D Binary Streams (Rust)
 
 **NASTRAN DMAP Module:** `OFP` (Output File Processor)  
-**Deliverables:** `.f06` text report (`GPST`, `GPWG`, `RBMG`, `LAMA`, `OUGV1`, `MEFFMASS`), MSC-style 32-bit `.op2` (`LAMA`, `OUGV1`, `OQG1`), memory-mappable `.npy` directory, flat self-describing binary container (`NRS103FB`), Python-side HDF5 (`nastran_io.py`), and packed little-endian 3D visualization streams (`NRVM` mesh + `f32` mode displacements)  
+**Deliverables:** `.f06` text report (`GPST`, `GPWG`, `RBMG`, `LAMA`, `OUGV1`, `MEFFMASS`), MSC-style 32-bit `.op2` (`LAMA`, `OUGV1`, `OQG1`), memory-mappable `.npy` directory, flat self-describing binary container (`NRS103FB`), Python-side HDF5 (`coleus/io.py`), and packed little-endian 3D visualization streams (`NRVM` mesh + `f32` mode displacements)  
 **Rust Implementation:**  
 - `.f06` summary & full streaming writer: [`ofp.rs`](../../../rust/crates/nastran-sol103/src/ofp.rs), [`output::write_f06`](../../../rust/crates/nastran-sol103/src/output/mod.rs)  
 - `.op2`, `.npy`, and `NRS103FB` writers: [`output/op2.rs`](../../../rust/crates/nastran-sol103/src/output/op2.rs), [`output/npy.rs`](../../../rust/crates/nastran-sol103/src/output/npy.rs), [`output/flatbin.rs`](../../../rust/crates/nastran-sol103/src/output/flatbin.rs)  
 - 3D binary visualization packer: [`viz.rs`](../../../rust/crates/nastran-sol103/src/viz.rs)  
-- Python HDF5 / readers & PyO3 bindings: [`nastran_io.py`](../../../nastran_io.py), [`nastran-py/src/lib.rs`](../../../rust/crates/nastran-py/src/lib.rs)  
+- Python HDF5 / readers & PyO3 bindings: [`coleus/io.py`](../../../python/coleus/io.py), [`nastran-py/src/lib.rs`](../../../rust/crates/nastran-py/src/lib.rs)  
 **Python Reference Version:** [Step 12 (Python)](../python/step12_ofp_output.md)
 
 ---
@@ -25,7 +25,7 @@ Step 12 assembles the self-contained `Sol103Result` (including `OutputGeometry` 
 3. **Zero-Copy `.npy` Directory & Flat Binary Container (`NRS103FB`) (`output/mod.rs`, `npy.rs`, `flatbin.rs`)**:
    - Both writers share a single canonical array list (`result_arrays(res)` — 22 named arrays) that **borrows** `phi_g_col_major` and `q_g_col_major` directly (`ArrayData::F64(&[f64])`) and writes them in native **Fortran column-major order** without ever transposing or duplicating those multi-hundred-MB buffers!
    - Element forces (`OEF1`) and stresses (`OES1`) are flattened deterministically (sorted by ascending `eid`) into CSR-like triples `(eids, offsets, values)`.
-4. **Python-Side HDF5 (`nastran_io.write_hdf5`)**:
+4. **Python-Side HDF5 (`coleus.io.write_hdf5`)**:
    - Deliberately kept in Python (`h5py`) so the core Rust `abi3` wheel never links `libhdf5` and remains pure-Rust + vendored METIS.
 5. **Packed 3D Visualization Buffers (`viz.rs`)**:
    - `build_output_geometry` extracts 1D element/RBE lines, shell triangles, and **only exterior solid faces** (faces shared by two adjacent solids cancel out, avoiding millions of hidden interior triangles!).
@@ -77,7 +77,7 @@ arr("q_g",   vec![ng, nm], true, ArrayData::F64(&res.q_g_col_major)),
 ```
 
 - **`npy.rs`** constructs 64-byte-aligned `.npy` v1.0 headers (`'fortran_order': True` for `phi_g`/`q_g`) and streams raw little-endian payloads in 64 KiB chunks.
-- **`flatbin.rs`** writes a compact single file (`magic = b"NRS103FB"`, `version = 1`, `n_arrays`, `n_arrays x 64-byte` directory entries with absolute 8-byte-aligned byte offsets, followed by zero-padded payloads) so `nastran_io.read_flat_binary` maps every array directly via `np.memmap`.
+- **`flatbin.rs`** writes a compact single file (`magic = b"NRS103FB"`, `version = 1`, `n_arrays`, `n_arrays x 64-byte` directory entries with absolute 8-byte-aligned byte offsets, followed by zero-padded payloads) so `coleus.io.read_flat_binary` maps every array directly via `np.memmap`.
 
 ### 2.3 Multi-Subcase `.op2` Tables (`LAMA`, `OUGV1`, `OQG1`)
 
@@ -135,7 +135,7 @@ When serving a mode to the 3D viewer, `mode_translations_basic` transforms each 
 | **Duplicating `phi_g`/`q_g` during `.npy` / flat binary export** | Transposing column-major `phi_g` to C-order allocates a second 800 MB buffer during export. | Writes native Fortran column-major order (`'fortran_order': True` in `.npy`, `fortran = 1` in `NRS103FB`) by borrowing `&res.phi_g_col_major` directly. |
 | **Rotated `CD` grids in 3D visualization** | Plotting `CD`-frame `[T1, T2, T3]` directly onto Basic coordinates twists the animated mode shape on cylindrical/spherical models! | `mode_translations_basic` multiplies every grid's `[T1, T2, T3]` by `grid_t_cd[i]` before packing `mode_bytes`. |
 | **Quadratic solids (`CHEXA20`/`CPENTA15`/`CTETRA10`) in 3D mesh display** | Interior faces create millions of wasted triangles and obscure rendering. | `build_output_geometry` extracts only corner-node faces seen **once** (`count == 1`), yielding a clean exterior skin. |
-| **Single-precision `.op2` vs. double-precision needs** | Users expecting `float64` or element stresses (`OES1`) in `.op2` would be surprised. | Follows NASTRAN's default 32-bit `PARAM,POST,-1` (`LAMA`, `OUGV1`, `OQG1`) and documents `.npy`, `NRS103FB`, and HDF5 (`nastran_io.write_hdf5`) for full `float64` and `OEF1`/`OES1` recovery. |
+| **Single-precision `.op2` vs. double-precision needs** | Users expecting `float64` or element stresses (`OES1`) in `.op2` would be surprised. | Follows NASTRAN's default 32-bit `PARAM,POST,-1` (`LAMA`, `OUGV1`, `OQG1`) and documents `.npy`, `NRS103FB`, and HDF5 (`coleus.io.write_hdf5`) for full `float64` and `OEF1`/`OES1` recovery. |
 
 ---
 

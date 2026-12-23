@@ -18,7 +18,7 @@
 //! ```
 //!
 //! The same arrays as the NPY writer ([`super::result_arrays`]); a NumPy reader is
-//! `nastran_io.read_flat_binary`.
+//! `coleus.io.read_flat_binary`.
 
 use std::io::{self, Write};
 

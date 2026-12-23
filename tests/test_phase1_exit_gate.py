@@ -328,7 +328,7 @@ def test_p1_parity_r2_r3_r4_r5_hardened_edge_cases(solver_backend: Sol103Backend
 @pytest.mark.rust_only
 def test_p1_rust_vs_python_direct_numerical_parity_on_all_presets() -> None:
     """Direct side-by-side comparison of Rust vs Python oracle on representative models."""
-    _nastran_rs = pytest.importorskip("_nastran_rs")
+    coleus = pytest.importorskip("coleus")
 
     models = [
         make_beam(
@@ -363,7 +363,7 @@ def test_p1_rust_vs_python_direct_numerical_parity_on_all_presets() -> None:
 
     for m in models:
         py_res = s.run_sol103(m)
-        rs_res = _nastran_rs.run_sol103(m)
+        rs_res = coleus.run_sol103(m)
         np.testing.assert_array_equal(rs_res.is_rigid_body, py_res.read.is_rigid_body)
         elastic = ~py_res.read.is_rigid_body
         if np.any(elastic):
@@ -406,7 +406,7 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
       - negative-lambda model (E < 0)
       - sparse RBMG (SUPORT) + LOWER_CERTIFIED status coverage
     """
-    _nastran_rs = pytest.importorskip("_nastran_rs")
+    coleus = pytest.importorskip("coleus")
 
     # 1. Lumped null(M) + MPC cluster + SUPORT sparse RBMG
     m_lump_mpc = make_beam(
@@ -422,8 +422,8 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
         ],
         eigrl=s.EigrlCard(nd=8),
     )
-    r_dense = _nastran_rs.run_sol103(m_lump_mpc, dense_threshold=500)
-    r_sparse = _nastran_rs.run_sol103(m_lump_mpc, dense_threshold=0)
+    r_dense = coleus.run_sol103(m_lump_mpc, dense_threshold=500)
+    r_sparse = coleus.run_sol103(m_lump_mpc, dense_threshold=0)
     assert r_sparse.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
     np.testing.assert_allclose(r_sparse.frequencies_hz, r_dense.frequencies_hz, rtol=1e-9, atol=1e-6)
 
@@ -437,7 +437,7 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
         suports=[(1, (1, 2, 3, 4, 5, 6))],
         eigrl=s.EigrlCard(nd=10),
     )
-    r_rbmg_sp = _nastran_rs.run_sol103(m_rbmg, dense_threshold=0)
+    r_rbmg_sp = coleus.run_sol103(m_rbmg, dense_threshold=0)
     assert r_rbmg_sp.rbmg_active and r_rbmg_sp.rbmg_passed
     assert r_rbmg_sp.rbmg_max_epsilon < 1e-10
     assert int(np.sum(r_rbmg_sp.is_rigid_body)) == 6
@@ -455,8 +455,8 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
         spcs=[(1, (1, 2, 3, 4, 5, 6))],
         eigrl=s.EigrlCard(nd=6),
     )
-    r_off_d = _nastran_rs.run_sol103(m_off, dense_threshold=500)
-    r_off_s = _nastran_rs.run_sol103(m_off, dense_threshold=0)
+    r_off_d = coleus.run_sol103(m_off, dense_threshold=500)
+    r_off_s = coleus.run_sol103(m_off, dense_threshold=0)
     assert r_off_s.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
     np.testing.assert_allclose(r_off_s.frequencies_hz, r_off_d.frequencies_hz, rtol=1e-9)
 
@@ -466,15 +466,15 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
         m_two.grids.append(s.Grid(100 + i, (i / 6.0, 2.0, 0.0)))
     for i in range(6):
         m_two.cbars.append(s.CBar(201 + i, 1, 100 + i, 101 + i, (0.0, 1.0, 0.0)))
-    r_two_d = _nastran_rs.run_sol103(m_two, dense_threshold=500)
-    r_two_s = _nastran_rs.run_sol103(m_two, dense_threshold=0)
+    r_two_d = coleus.run_sol103(m_two, dense_threshold=500)
+    r_two_s = coleus.run_sol103(m_two, dense_threshold=0)
     assert int(np.sum(r_two_s.is_rigid_body)) == 12
     np.testing.assert_allclose(r_two_s.frequencies_hz[12:], r_two_d.frequencies_hz[12:], rtol=1e-9)
 
     # 5. Planted massless mechanism -> USER FATAL MESSAGE 9137 on sparse path
     m_mech = make_beam(n_elem=6, L=1.0, coupmass=-1, eigrl=s.EigrlCard(nd=6))
     with pytest.raises(ValueError, match=r"USER FATAL MESSAGE 9137"):
-        _nastran_rs.run_sol103(m_mech, dense_threshold=0)
+        coleus.run_sol103(m_mech, dense_threshold=0)
 
     # 6. Uncoupled zero-row SPOINT on sparse path
     m_sp = make_beam(
@@ -483,9 +483,9 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
     m_sp.spoint_ids = [999]  # type: ignore[attr-defined]
     m_sp.autospc = False
     with pytest.raises(ValueError, match=r"USER FATAL MESSAGE 9137.*S999"):
-        _nastran_rs.run_sol103(m_sp, dense_threshold=0)
+        coleus.run_sol103(m_sp, dense_threshold=0)
     m_sp.autospc = True
-    r_sp = _nastran_rs.run_sol103(m_sp, dense_threshold=0)
+    r_sp = coleus.run_sol103(m_sp, dense_threshold=0)
     assert any(entry[0] == 999 for entry in r_sp.autospc_dofs)
 
     # 7. RBE2-like MPC-coupled torsional mechanism (free-free lumped beam with MPC tying R1 across ends)
@@ -497,7 +497,7 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
         eigrl=s.EigrlCard(nd=6),
     )
     with pytest.raises(ValueError, match=r"USER FATAL MESSAGE 9137"):
-        _nastran_rs.run_sol103(m_rbe_mech, dense_threshold=0)
+        coleus.run_sol103(m_rbe_mech, dense_threshold=0)
 
     # 8. Negative-lambda model (E < 0) stays on SPD Cholesky path via shift ladder & flags negative eigs
     m_neg = make_beam(
@@ -508,8 +508,8 @@ def test_p1_sparse_path_exit_gate_corner_cases_forced_dense_threshold_zero() -> 
         spcs=[(1, (1, 2, 3, 4, 5, 6))],
         eigrl=s.EigrlCard(nd=6),
     )
-    r_neg_d = _nastran_rs.run_sol103(m_neg, dense_threshold=500)
-    r_neg_s = _nastran_rs.run_sol103(m_neg, dense_threshold=0)
+    r_neg_d = coleus.run_sol103(m_neg, dense_threshold=500)
+    r_neg_s = coleus.run_sol103(m_neg, dense_threshold=0)
     assert r_neg_s.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
     assert np.all(r_neg_s.is_negative_eig)
     np.testing.assert_allclose(r_neg_s.eigenvalues, r_neg_d.eigenvalues, rtol=1e-8)
@@ -521,7 +521,7 @@ def test_p1_sparse_path_large_scale_2k_to_30k_dof_cbar_chains_and_grids() -> Non
     (pure sparse path, verifying analytical Euler–Bernoulli frequencies, residuals,
     M-orthogonality, and certified Sturm status).
     """
-    _nastran_rs = pytest.importorskip("_nastran_rs")
+    coleus = pytest.importorskip("coleus")
 
     # 1. 400-element cantilever beam chain (2,400 free DOFs, lumped mass -> m-set optimization!)
     L = 2.0
@@ -538,7 +538,7 @@ def test_p1_sparse_path_large_scale_2k_to_30k_dof_cbar_chains_and_grids() -> Non
         spcs=[(1, (1, 2, 3, 4, 5, 6))],
         eigrl=s.EigrlCard(nd=6),
     )
-    r_chain = _nastran_rs.run_sol103(m_chain)
+    r_chain = coleus.run_sol103(m_chain)
     assert r_chain.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
     assert "m-set" in r_chain.solver_used
     assert len(r_chain.frequencies_hz) == 6
@@ -591,7 +591,7 @@ def test_p1_sparse_path_large_scale_2k_to_30k_dof_cbar_chains_and_grids() -> Non
         eigrl=s.EigrlCard(nd=6),
         coupmass=-1,
     )
-    r_frame = _nastran_rs.run_sol103(m_frame)
+    r_frame = coleus.run_sol103(m_frame)
     assert r_frame.sturm_status in {"VERIFIED", "LOWER_CERTIFIED"}
     assert len(r_frame.frequencies_hz) == 6
     assert r_frame.frequencies_hz[0] > 0.0

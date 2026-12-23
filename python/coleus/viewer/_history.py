@@ -85,7 +85,7 @@ def as_python(settings: Settings, file: str) -> str:
     """Code that solves the model with these settings."""
     text = f"settings = {pprint.pformat(settings, width=100, sort_dicts=False)}\n"
     if file:
-        text += f"model = _nastran_rs.read_bdf_file({file!r})\nresults = model.solve(settings)\n"
+        text += f"model = coleus.read_bdf_file({file!r})\nresults = model.solve(settings)\n"
     return text
 
 

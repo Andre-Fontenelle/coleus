@@ -27,7 +27,7 @@ def test_p2_sparse_interior_v1_v2_band_matches_python_and_is_verified() -> None:
     """Interior frequency band V1 > 0 and [V1, V2] on the sparse multi-shift path
     must match the Python oracle to machine precision and report VERIFIED Sturm!
     """
-    _nastran_rs = pytest.importorskip("_nastran_rs")
+    coleus = pytest.importorskip("coleus")
 
     m_full = make_beam(
         n_elem=12,
@@ -56,7 +56,7 @@ def test_p2_sparse_interior_v1_v2_band_matches_python_and_is_verified() -> None:
         eigrl=s.EigrlCard(v1=v1, v2=v2, nd=None),
     )
     r_py_band = py_backend.solve(m_band)
-    r_rs_sparse = _nastran_rs.run_sol103(m_band, dense_threshold=0)
+    r_rs_sparse = coleus.run_sol103(m_band, dense_threshold=0)
 
     assert r_rs_sparse.sturm_status == "VERIFIED", r_rs_sparse.sturm_detail
     assert len(r_rs_sparse.frequencies_hz) == len(r_py_band.frequencies_hz) == 7
@@ -73,7 +73,7 @@ def test_p2_forced_multiplicity_12_degenerate_cluster_verified() -> None:
     solved with small MAXSET=4 (< 12) on the forced sparse path must recover ALL 12 modes
     of the fundamental bending cluster and certify VERIFIED via Sturm-triggered restarts.
     """
-    _nastran_rs = pytest.importorskip("_nastran_rs")
+    coleus = pytest.importorskip("coleus")
 
     L = 1.0
     b, h = 0.04, 0.02
@@ -114,8 +114,8 @@ def test_p2_forced_multiplicity_12_degenerate_cluster_verified() -> None:
         coupmass=1,
     )
 
-    r_dense = _nastran_rs.run_sol103(model, dense_threshold=500)
-    r_sparse = _nastran_rs.run_sol103(model, dense_threshold=0)
+    r_dense = coleus.run_sol103(model, dense_threshold=500)
+    r_sparse = coleus.run_sol103(model, dense_threshold=0)
 
     assert r_sparse.sturm_status == "VERIFIED", r_sparse.sturm_detail
     assert len(r_sparse.frequencies_hz) == 12
@@ -132,7 +132,7 @@ def test_p2_bdf_parser_multi_subcase_include_and_psi_grdpnt(tmp_path: Path) -> N
     continuations, INCLUDE + cycle detection, SPCADD/MPCADD, PARAM precedence),
     multi-SUBCASE EMA reuse, and exact Psi-transformed GRDPNT vs Python oracle!
     """
-    _nastran_rs = pytest.importorskip("_nastran_rs")
+    coleus = pytest.importorskip("coleus")
 
     mesh_inc = tmp_path / "beam_mesh.bdf"
     mesh_inc.write_text(
@@ -193,7 +193,7 @@ ENDDATA
 """
     )
 
-    subcases = _nastran_rs.run_bdf_file(str(main_bdf), dense_threshold=0)
+    subcases = coleus.run_bdf_file(str(main_bdf), dense_threshold=0)
     assert len(subcases) == 3
 
     sc1, sc2, sc3 = subcases
@@ -246,4 +246,4 @@ ENDDATA
     cyc_a.write_text("INCLUDE 'cyc_b.bdf'\n")
     cyc_b.write_text("INCLUDE 'cyc_a.bdf'\n")
     with pytest.raises(ValueError, match=r"Cyclic INCLUDE"):
-        _nastran_rs.run_bdf_file(str(cyc_a))
+        coleus.run_bdf_file(str(cyc_a))

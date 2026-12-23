@@ -20,10 +20,9 @@ import pytest
 
 pytestmark = pytest.mark.rust_only
 
-_nastran_rs = pytest.importorskip("_nastran_rs")
+coleus = pytest.importorskip("coleus")
 
-import nastran_viewer  # noqa: E402
-from nastran_viewer import _history, _server  # noqa: E402
+from coleus.viewer import _history, _server  # noqa: E402
 from tests.test_viewer import DECKS, get, post, wait_for_solve  # noqa: E402
 
 THIN = {"cards": {"PSHELL 11": {"T": 0.008}}}
@@ -61,7 +60,7 @@ class Page:
 
 @pytest.fixture
 def page() -> Iterator[Page]:
-    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
         yield Page(viewer)
 
 
@@ -122,7 +121,7 @@ def test_changes_can_be_taken_out(page) -> None:  # U5
     scope: dict[str, Any] = {}
     exec(text.splitlines()[0], scope)
     assert scope["settings"] == page.viewer.settings
-    results = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf").solve(page.viewer.settings)
+    results = coleus.read_bdf_file(DECKS / "viewer_shells.bdf").solve(page.viewer.settings)
     shown = page.solve()["subcases"]
     assert np.allclose(shown[0]["frequencies"], results[0].result.frequencies_hz)
 
@@ -221,10 +220,10 @@ def test_dropped_results_keep_frequencies_and_mac(page, monkeypatch) -> None:  #
 def test_results_are_the_nominal_solve_and_reading_the_file_again_drops_all(tmp_path: Path) -> None:  # U14, U3
     path = tmp_path / "deck.bdf"
     path.write_text((DECKS / "viewer_solids.bdf").read_text())
-    with nastran_viewer.show(_nastran_rs.run_bdf_file(str(path)), block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(coleus.run_bdf_file(str(path)), block=False, open_browser=False) as viewer:
         [run] = Page(viewer).model["runs"]
         assert run["nominal"] and run["shown"]
-    with nastran_viewer.show(path, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(path, block=False, open_browser=False) as viewer:
         page = Page(viewer)
         assert page.model["runs"] == []
         page.change({"modes": 2})
@@ -270,17 +269,17 @@ def test_pairs_use_each_mode_once() -> None:  # U14
 
 
 def test_names_of_subcases_and_title() -> None:  # U21
-    result = _nastran_rs.run_bdf_file(str(DECKS / "viewer_solids.bdf"))[0]
+    result = coleus.run_bdf_file(str(DECKS / "viewer_solids.bdf"))[0]
     assert result.result.title.endswith("DEFAULT")
-    with nastran_viewer.show([result, result], block=False, open_browser=False) as viewer:
+    with coleus.viewer.show([result, result], block=False, open_browser=False) as viewer:
         a, b = Page(viewer).info()["subcases"]
         assert "DEFAULT" not in a["title"] + a["name"] and a["name"] != b["name"]
-    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
         assert [s["name"] for s in Page(viewer).solve()["subcases"]] == ["1: K6ROT 100", "2: K6ROT 1E4", "3: Free"]
 
 
 def test_grdpnt_of_minus_one_can_be_set() -> None:  # U22
-    model = _nastran_rs.read_bdf_file(DECKS / "viewer_solids.bdf")
+    model = coleus.read_bdf_file(DECKS / "viewer_solids.bdf")
     model.validate({"grdpnt": -1})
     assert np.allclose(model.solve({"grdpnt": -1})[0].result.gpwg_cg, model.solve({"grdpnt": 0})[0].result.gpwg_cg)
     with pytest.raises(ValueError, match="0 or -1"):
@@ -292,7 +291,7 @@ def test_tapered_beam_says_that_its_values_are_averages() -> None:  # U23
     card = next(line for line in deck.splitlines() if line.startswith("PBEAM,2,"))
     tapered = f"{card}\n,,,,,,,,\n,YES,1.,2.-3,4.-7,2.-7,6.-8,4.-7"
     for text, expected in ((deck, None), (deck.replace(card, tapered), "averages over the length")):
-        values = dict(_nastran_rs.read_bdf_str(text).element_info(3)["property"]["values"])
+        values = dict(coleus.read_bdf_str(text).element_info(3)["property"]["values"])
         assert values.get("Tapered") == expected
         assert np.isclose(values["A"], 1.5e-3 if expected else 1e-3)
 
@@ -302,8 +301,8 @@ def test_tapered_beam_says_that_its_values_are_averages() -> None:  # U23
 def _start(*args: str) -> subprocess.Popen[str]:
     code = (
         "import signal, sys, runpy, webbrowser; signal.signal(signal.SIGINT, signal.default_int_handler);"
-        "webbrowser.open = lambda url: None; sys.argv = ['nastran_viewer', *sys.argv[1:]];"
-        "runpy.run_module('nastran_viewer', run_name='__main__')"
+        "webbrowser.open = lambda url: None; sys.argv = ['coleus.viewer', *sys.argv[1:]];"
+        "runpy.run_module('coleus.viewer', run_name='__main__')"
     )
     return subprocess.Popen([sys.executable, "-c", code, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=DECKS.parents[1])
 

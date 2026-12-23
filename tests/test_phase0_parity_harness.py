@@ -1,4 +1,4 @@
-"""Phase 0 parity harness & `_nastran_rs` abi3 / rust-numpy ABI verification tests."""
+"""Phase 0 parity harness & `coleus` abi3 / rust-numpy ABI verification tests."""
 from __future__ import annotations
 
 import numpy as np
@@ -75,17 +75,17 @@ def test_phase0_sturm_status_vocabulary() -> None:
 
 @pytest.mark.rust_only
 def test_phase0_rust_extension_abi3_and_numpy_roundtrip() -> None:
-    """Verify `_nastran_rs` compiled with `abi3-py310` and `rust-numpy` 0.30.0."""
-    _nastran_rs = pytest.importorskip("_nastran_rs")
+    """Verify `coleus` compiled with `abi3-py310` and `rust-numpy` 0.30.0."""
+    coleus = pytest.importorskip("coleus")
 
-    info = _nastran_rs.backend_info()
-    assert info["name"] == "_nastran_rs"
+    info = coleus.backend_info()
+    assert info["name"] == "coleus"
     assert info["abi"] == "abi3-py310"
     assert info["faer_version"] == "0.24.4"
     assert info["free_threaded_supported"] is False
 
     x = np.arange(12, dtype=np.float64).reshape(4, 3)
-    y = _nastran_rs.verify_numpy_abi3(x, 2.5)
+    y = coleus._core.verify_numpy_abi3(x, 2.5)
     assert y.dtype == np.float64
     assert y.shape == (4, 3)
     np.testing.assert_allclose(y, 2.5 * x)
@@ -93,9 +93,9 @@ def test_phase0_rust_extension_abi3_and_numpy_roundtrip() -> None:
 
 @pytest.mark.rust_only
 def test_phase0_rust_extension_spd_solve_smoke() -> None:
-    """Verify multi-RHS SPD solve through `_nastran_rs` (faer + py.detach + rust-numpy)."""
-    _nastran_rs = pytest.importorskip("_nastran_rs")
-    info = _nastran_rs.backend_info()
+    """Verify multi-RHS SPD solve through `coleus` (faer + py.detach + rust-numpy)."""
+    coleus = pytest.importorskip("coleus")
+    info = coleus.backend_info()
 
     # 1D tridiagonal SPD matrix (n=20) stored in lower-triangular CSC
     n = 20
@@ -123,7 +123,7 @@ def test_phase0_rust_extension_spd_solve_smoke() -> None:
         orderings.append("metis")
 
     for ord_name in orderings:
-        sol = _nastran_rs.solve_spd_smoke(
+        sol = coleus._core.solve_spd_smoke(
             n,
             np.asarray(col_ptr, dtype=np.uint32),
             np.asarray(row_idx, dtype=np.uint32),

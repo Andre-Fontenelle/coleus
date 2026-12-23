@@ -1,4 +1,4 @@
-//! Copies `web/vendor` to `OUT_DIR`, from where maturin places it inside the `nastran_viewer`
+//! Copies `web/vendor` to `OUT_DIR`, from where maturin places it inside the `coleus.viewer`
 //! package (see `include` in `pyproject.toml`). The repository keeps a single copy this way.
 
 use std::path::Path;

@@ -20,9 +20,8 @@ import pytest
 
 pytestmark = pytest.mark.rust_only
 
-_nastran_rs = pytest.importorskip("_nastran_rs")
+coleus = pytest.importorskip("coleus")
 
-import nastran_viewer  # noqa: E402
 
 DECKS = Path(__file__).parent / "decks"
 NONE = 0xFFFFFFFF
@@ -33,7 +32,7 @@ STIFFNESS_TYPES = {
 
 
 def solve(name: str) -> list:
-    return _nastran_rs.run_bdf_file(str(DECKS / f"viewer_{name}.bdf"))
+    return coleus.run_bdf_file(str(DECKS / f"viewer_{name}.bdf"))
 
 
 @pytest.fixture(scope="module")
@@ -257,12 +256,12 @@ def test_existing_mesh_format_is_unchanged(solved) -> None:
 # --- server ------------------------------------------------------------------------------------
 
 def test_mass_percent_does_not_depend_on_wtmass() -> None:
-    from nastran_viewer._server import _mass_percent
+    from coleus.viewer._server import _mass_percent
 
     deck = (DECKS / "viewer_shells.bdf").read_text()
     assert "WTMASS" not in deck
     scaled = deck.replace("BEGIN BULK", "BEGIN BULK\nPARAM,WTMASS,.00259", 1)
-    plain, other = (_nastran_rs.run_bdf_str(d)[0].result for d in (deck, scaled))
+    plain, other = (coleus.run_bdf_str(d)[0].result for d in (deck, scaled))
     assert (plain.wtmass, other.wtmass) == (1.0, 0.00259)
     assert np.allclose(_mass_percent(plain), _mass_percent(other), atol=1e-5)
     assert np.max(_mass_percent(plain)) > 1
@@ -271,7 +270,7 @@ def test_mass_percent_does_not_depend_on_wtmass() -> None:
 def test_mass_percent_without_inertia() -> None:
     from types import SimpleNamespace
 
-    from nastran_viewer._server import _mass_percent
+    from coleus.viewer._server import _mass_percent
 
     m0 = np.diag([2.0, 2.0, 2.0, 1e-17, 8.0, 8.0])
     row = _mass_percent(SimpleNamespace(wtmass=0.5, gpwg_m0=m0, effective_mass=np.array([[1, 0.5, 0, 0, 1, 4.0]])))
@@ -279,7 +278,7 @@ def test_mass_percent_without_inertia() -> None:
 
 
 def test_checks() -> None:
-    with nastran_viewer.show(solve("checks")[0].result, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(solve("checks")[0].result, block=False, open_browser=False) as viewer:
         checks = json.loads(get(viewer.url + "api/0/checks")[2])
     # Grids 50 (with a mass) and 51 are not connected to anything.
     assert checks["autospc"] == [["123456", [50, 51]]]
@@ -291,11 +290,11 @@ def test_checks() -> None:
 
 
 def test_inertia(solved) -> None:
-    from nastran_viewer._server import _inertia
+    from coleus.viewer._server import _inertia
 
     # Two different reference points, neither at the center of gravity, give the same tensor.
     deck = (DECKS / "viewer_shells.bdf").read_text()
-    moved = _nastran_rs.run_bdf_str(deck.replace("BEGIN BULK", "BEGIN BULK\nPARAM,GRDPNT,7", 1))[0].result
+    moved = coleus.run_bdf_str(deck.replace("BEGIN BULK", "BEGIN BULK\nPARAM,GRDPNT,7", 1))[0].result
     shells = solved["shells"][0].result
     assert not np.allclose(moved.gpwg_m0, shells.gpwg_m0)
     assert np.allclose(_inertia(moved), _inertia(shells), rtol=1e-9, atol=1e-6)
@@ -309,14 +308,14 @@ def test_inertia(solved) -> None:
     assert want[0, 1] < 0
     masses = "\n".join(["GRID,1,,1.,1.,1.", "GRID,2,,2.,3.,1.", "CONM2,3,1,,2.", "CONM2,4,2,,3.",
                         "PBAR,1,1,1.-4,1.-8,1.-8,1.-8", "MAT1,1,1.+9,,.3", "CBAR,5,1,1,2,0.,0.,1.", "EIGRL,1,,,1", "SPC1,1,123456,1"])
-    two = _nastran_rs.run_bdf_str(f"SOL 103\nCEND\nMETHOD = 1\nSPC = 1\nBEGIN BULK\n{masses}\nENDDATA\n")[0].result
+    two = coleus.run_bdf_str(f"SOL 103\nCEND\nMETHOD = 1\nSPC = 1\nBEGIN BULK\n{masses}\nENDDATA\n")[0].result
     assert np.allclose(_inertia(two), want)
 
 
 def test_checks_group_autospc_and_keep_other_warnings() -> None:
     from types import SimpleNamespace
 
-    from nastran_viewer._server import _checks
+    from coleus.viewer._server import _checks
 
     fixed = "USER WARNING (GPSP/AUTOSPC): Free (f-set) DOF G1:R1 (ratio 0.00e0 < EPZERO=1.0e-8) was auto-constrained into s-set."
     res = SimpleNamespace(
@@ -333,7 +332,7 @@ def test_checks_group_autospc_and_keep_other_warnings() -> None:
 
 def test_model_only_matches_the_solved_model(solved) -> None:
     for name, subcases in solved.items():
-        res, model = subcases[0].result, _nastran_rs.read_bdf_file(DECKS / f"viewer_{name}.bdf")
+        res, model = subcases[0].result, coleus.read_bdf_file(DECKS / f"viewer_{name}.bdf")
         assert model.viewer_mesh_bytes() == res.viewer_mesh_bytes()
         eid = int(res.element_ids[0])
         assert model.element_info(eid) == res.element_info(eid)
@@ -378,13 +377,13 @@ ENDDATA
 
 
 def test_model_only_of_an_unfinished_deck() -> None:
-    model = _nastran_rs.read_bdf_str(UNFINISHED)
+    model = coleus.read_bdf_str(UNFINISHED)
     assert (model.title, model.wtmass) == ("Unfinished", 0.5)
     assert model.skipped_cards == [("CQUAD8", 1), ("FORCE", 2)]
     mesh = mesh_of(model)
     assert mesh["elem_ids"].tolist() == [1, 2, 3, 4, 6]
     assert set(mesh["elem_ids"][mesh["tri_elem"]]) == {1, 2, 4}  # not the one without its grid
-    with nastran_viewer.show(model, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(model, block=False, open_browser=False) as viewer:
         info = json.loads(get(viewer.url + "api/info")[2])["subcases"]
         assert [(s["title"], s["solved"], s["frequencies"]) for s in info] == [("Unfinished", False, [])]
         checks = json.loads(get(viewer.url + "api/0/checks")[2])
@@ -419,7 +418,7 @@ def wait_for_solve(url: str) -> dict:
 
 
 def test_solve_from_the_page(solved) -> None:
-    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
         assert json.loads(get(viewer.url + "api/solve")[2]) == {"state": "idle"}
         # No other site can start it.
         assert post(viewer.url + "api/solve", Origin="http://evil.example")[0] == 403
@@ -436,7 +435,7 @@ def test_solve_from_the_page(solved) -> None:
 
 
 def test_solve_reports_errors_and_keeps_the_model() -> None:
-    with nastran_viewer.show(_nastran_rs.read_bdf_str(UNFINISHED), block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(coleus.read_bdf_str(UNFINISHED), block=False, open_browser=False) as viewer:
         post(viewer.url + "api/solve")
         status = wait_for_solve(viewer.url)
         assert status["state"] == "failed" and "FATAL" not in status["error"] and status["error"]
@@ -446,17 +445,17 @@ def test_solve_reports_errors_and_keeps_the_model() -> None:
 def test_model_solve_without_eigrl_and_cancelled() -> None:
     deck = (DECKS / "viewer_solids.bdf").read_text()
     deck = "\n".join(line for line in deck.splitlines() if not line.startswith(("EIGRL", "METHOD")))
-    model = _nastran_rs.read_bdf_str(deck)
+    model = coleus.read_bdf_str(deck)
     result = model.solve()[0].result
     assert result.n_modes == 10 and any("No EIGRL" in w for w in result.warnings)
-    token = _nastran_rs.CancellationToken()
+    token = coleus.CancellationToken()
     token.cancel()
-    with pytest.raises(_nastran_rs.SolveCancelled):
+    with pytest.raises(coleus.SolveCancelled):
         model.solve(cancel_token=token)
 
 
 def test_model_settings() -> None:
-    model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
+    model = coleus.read_bdf_file(DECKS / "viewer_shells.bdf")
     assert model.setup_error is None
     deck = model.settings
     assert len(set(deck["k6rot"])) > 1  # one value per subcase
@@ -484,7 +483,7 @@ def test_model_settings() -> None:
 def test_settings_and_solving_again(tmp_path) -> None:
     path = tmp_path / "deck.bdf"
     path.write_text((DECKS / "viewer_solids.bdf").read_text())
-    with nastran_viewer.show(path, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(path, block=False, open_browser=False) as viewer:
         def info() -> dict:
             return json.loads(get(viewer.url + "api/info")[2])
 
@@ -518,10 +517,10 @@ def test_settings_and_solving_again(tmp_path) -> None:
 
 
 def test_results_can_be_solved_again() -> None:
-    results = _nastran_rs.run_bdf_file(str(DECKS / "viewer_shells.bdf"), dense_threshold=0)
+    results = coleus.run_bdf_file(str(DECKS / "viewer_shells.bdf"), dense_threshold=0)
     some = [r.result for r in results[1:]]
-    model = _nastran_rs.model_of_results(some)
-    everything = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf").settings
+    model = coleus.model_of_results(some)
+    everything = coleus.read_bdf_file(DECKS / "viewer_shells.bdf").settings
     assert model.settings == {k: v[1:] for k, v in everything.items()}
     again = model.solve()
     assert [r.subcase_id for r in again] == [r.subcase_id for r in results[1:]]
@@ -532,7 +531,7 @@ def test_results_can_be_solved_again() -> None:
     assert again[0].result.solver_used != solve("shells")[1].result.solver_used
     other = solve("shells")[0].result
     with pytest.raises(ValueError, match="different runs"):
-        _nastran_rs.model_of_results([some[0], other])
+        coleus.model_of_results([some[0], other])
 
 
 def test_results_of_a_python_model_can_be_solved_again() -> None:
@@ -545,8 +544,8 @@ def test_results_of_a_python_model_can_be_solved_again() -> None:
         spcs=[(1, (1, 2, 3, 4, 5, 6))], mpcs=[s.MPCEquation(terms=[(7, 2, 1.0), (6, 2, -1.0)])],
         eigrl=s.EigrlCard(nd=6),
     )
-    result = _nastran_rs.run_sol103(beam)
-    again = _nastran_rs.model_of_results([result]).solve()
+    result = coleus.run_sol103(beam)
+    again = coleus.model_of_results([result]).solve()
     assert len(again) == 1 and again[0].result.title == result.title
     assert np.allclose(again[0].result.frequencies_hz, result.frequencies_hz, rtol=1e-9)
 
@@ -554,7 +553,7 @@ def test_results_of_a_python_model_can_be_solved_again() -> None:
 def test_settings_for_results_from_python() -> None:
     results = solve("solids")
     before = results[0].result.frequencies_hz.copy()
-    with nastran_viewer.show(results, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(results, block=False, open_browser=False) as viewer:
         def info() -> dict:
             return json.loads(get(viewer.url + "api/info")[2])
 
@@ -572,7 +571,7 @@ def test_settings_for_results_from_python() -> None:
     assert np.array_equal(results[0].result.frequencies_hz, before)
 
     mixed = [results[0], solve("shells")[0]]
-    with nastran_viewer.show(mixed, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(mixed, block=False, open_browser=False) as viewer:
         model = json.loads(get(viewer.url + "api/info")[2])["model"]
         assert "different runs" in model["error"] and not model["deck"]
         assert post(viewer.url + "api/settings", {"modes": 3})[0] == 400
@@ -615,8 +614,8 @@ def test_settings_for_results_from_python() -> None:
 def test_changed_values_are_like_editing_the_file(name, old, new, cards) -> None:
     deck = (DECKS / f"viewer_{name}.bdf").read_text()
     assert deck.count(old) == 1
-    model = _nastran_rs.read_bdf_str(deck)
-    file = _nastran_rs.read_bdf_str(deck.replace(old, new))
+    model = coleus.read_bdf_str(deck)
+    file = coleus.read_bdf_str(deck.replace(old, new))
     changed = {"cards": cards}
     for title in cards:
         assert model.card_values(title, changed) == file.card_values(title) != model.card_values(title)
@@ -631,7 +630,7 @@ def test_changed_values_are_like_editing_the_file(name, old, new, cards) -> None
 
 def test_every_value_of_every_card_can_be_set() -> None:
     for name in ("lines", "shells", "solids"):
-        model = _nastran_rs.read_bdf_file(DECKS / f"viewer_{name}.bdf")
+        model = coleus.read_bdf_file(DECKS / f"viewer_{name}.bdf")
         info, elements = model.viewer_info(), mesh_of(model)
         titles = [f"{info['types'][t]} {i}" for t, i in zip(elements["elem_type"], elements["elem_ids"], strict=True)]
         titles += [f"{card} {pid}" for card, pid in info["properties"]] + model.materials()
@@ -645,12 +644,12 @@ def test_every_value_of_every_card_can_be_set() -> None:
 
 
 def test_card_values() -> None:
-    model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
+    model = coleus.read_bdf_file(DECKS / "viewer_shells.bdf")
     assert model.cards_of("PCOMP 12") == ["PCOMP 12", "MAT8 2"]
     assert model.users_of(1) == ["PSHELL 11"]
     assert model.properties() == ["PSHELL 11", "PCOMP 12"]
     assert model.materials() == ["MAT1 1", "MAT8 2"]
-    assert _nastran_rs.read_bdf_file(DECKS / "viewer_lines.bdf").users_of(1) == ["CONROD 6", "PBAR 1"]
+    assert coleus.read_bdf_file(DECKS / "viewer_lines.bdf").users_of(1) == ["CONROD 6", "PBAR 1"]
     g = 7e10 / 2.66
     assert model.card_values("MAT1 1")[1] == ("G", None, pytest.approx(g), True, "number")
     to_mat8 = {"cards": {"PSHELL 11": {"MID1": 2}}}
@@ -695,13 +694,13 @@ def test_card_values() -> None:
 )
 def test_new_cards_are_like_those_in_a_file(name, element, old, new, added, cards) -> None:
     deck = (DECKS / f"viewer_{name}.bdf").read_text()
-    model = _nastran_rs.read_bdf_str(deck)
+    model = coleus.read_bdf_str(deck)
     if element is None:  # the first solid
         eid, pid = re.search(r"^CHEXA,(\d+),(\d+),", deck, re.MULTILINE).groups()
         assert pid != "50"
         element, old, new = f"CHEXA {eid}", f"CHEXA,{eid},{pid},", f"PSOLID,50,2\nCHEXA,{eid},50,"
     assert deck.count(old) == 1
-    file = _nastran_rs.read_bdf_str(deck.replace(old, new))
+    file = coleus.read_bdf_str(deck.replace(old, new))
     changes = {"added": added, "cards": cards | {element: {"PID": 50}}}
     assert model.incomplete(changes) == {}
     for title in added:
@@ -717,7 +716,7 @@ def test_new_cards_are_like_those_in_a_file(name, element, old, new, added, card
 
 
 def test_new_cards_must_be_complete_and_have_a_free_id() -> None:
-    model = _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
+    model = coleus.read_bdf_file(DECKS / "viewer_shells.bdf")
     kinds = ["PBAR", "PBEAM", "PROD", "PELAS", "PBUSH", "PSHELL", "PCOMP", "PSOLID"]
     added = {f"{card} {50 + i}": 2 for i, card in enumerate(kinds)} | {"MAT1 50": 0, "MAT8 51": 0}
     assert model.incomplete({"added": added}) == {
@@ -744,7 +743,7 @@ def test_new_cards_must_be_complete_and_have_a_free_id() -> None:
 
 
 def test_add_property_from_the_page() -> None:
-    with nastran_viewer.show(solve("shells"), block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(solve("shells"), block=False, open_browser=False) as viewer:
         def change(settings: dict) -> dict:
             status, answer = post(viewer.url + "api/settings", settings)
             assert status == 200, answer
@@ -780,18 +779,18 @@ def test_add_property_from_the_page() -> None:
 
 def test_assign_property_to_all_elements_of_another() -> None:
     deck = (DECKS / "viewer_shells.bdf").read_text()
-    model = _nastran_rs.read_bdf_str(deck)
+    model = coleus.read_bdf_str(deck)
     replaced = re.findall(r"^(CQUAD4|CTRIA3),(\d+),12,", deck, re.MULTILINE)
     cards = {f"{card} {eid}": {"PID": 11} for card, eid in replaced}
     assert len(cards) > 8 and {card for card, _ in replaced} == {"CQUAD4", "CTRIA3"}
-    file = _nastran_rs.read_bdf_str(re.sub(r"^(CQUAD4|CTRIA3),(\d+),12,", r"\1,\2,11,", deck, flags=re.MULTILINE))
+    file = coleus.read_bdf_str(re.sub(r"^(CQUAD4|CTRIA3),(\d+),12,", r"\1,\2,11,", deck, flags=re.MULTILINE))
     result, expected = model.solve({"cards": cards})[0].result, file.solve()[0].result
     assert np.allclose(result.frequencies_hz, expected.frequencies_hz, rtol=1e-9, atol=1e-3)
     assert {v["PID"] for v in model.values_of(list(cards)).values()} == {12}
     assert {v["PID"] for v in model.values_of(list(cards), {"cards": cards}).values()} == {11}
     with pytest.raises(KeyError):
         model.values_of(["CQUAD4 999"])
-    with nastran_viewer.show(model, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(model, block=False, open_browser=False) as viewer:
         shown = post(viewer.url + "api/settings", {"cards": cards})[1]["model"]
         assert sorted(shown["regrouped"]) == sorted([int(eid), "PSHELL 11"] for _, eid in replaced)
         back = {title: {"PID": 12} for title in cards}
@@ -799,7 +798,7 @@ def test_assign_property_to_all_elements_of_another() -> None:
 
 
 def test_sweep_with_a_new_material() -> None:
-    model = _nastran_rs.read_bdf_file(str(DECKS / "viewer_lines.bdf"))
+    model = coleus.read_bdf_file(str(DECKS / "viewer_lines.bdf"))
     settings = {"added": {"MAT1 50": 0}, "cards": {"PBAR 1": {"MID": 50}}}
     ranges = {"MAT1 50": {"E": (5e10, 2e11)}}
     with pytest.raises(ValueError, match="MAT1 50 has no"):
@@ -811,7 +810,7 @@ def test_sweep_with_a_new_material() -> None:
 
 
 def test_edit_property_from_the_page() -> None:
-    with nastran_viewer.show(solve("solids"), block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(solve("solids"), block=False, open_browser=False) as viewer:
         def info() -> dict:
             return json.loads(get(viewer.url + "api/info")[2])
 
@@ -843,7 +842,7 @@ def test_edit_property_from_the_page() -> None:
 
 
 def test_settings_change_the_mass_checks() -> None:
-    model = _nastran_rs.read_bdf_file(DECKS / "viewer_solids.bdf")
+    model = coleus.read_bdf_file(DECKS / "viewer_solids.bdf")
     before, after = model.checks(), model.checks({"wtmass": 7.0, "grdpnt": 1})
     assert (before["wtmass"], after["wtmass"]) == (model.settings["wtmass"][0], 7.0)
     # In input units and about the center of gravity, so neither changes these.
@@ -855,13 +854,13 @@ def test_show_takes_a_path(tmp_path) -> None:
     path = tmp_path / "plate.bdf"
     path.write_text("GRID,1,,0.,0.,0.\nGRID,2,,1.,0.,0.\nCONM2,1,1,,2.\n")
     for given in (path, str(path)):
-        with nastran_viewer.show(given, block=False, open_browser=False) as viewer:
+        with coleus.viewer.show(given, block=False, open_browser=False) as viewer:
             assert json.loads(get(viewer.url + "api/info")[2])["subcases"][0]["title"] == "plate.bdf"
     path.write_text("not a deck\n")
     with pytest.raises(ValueError, match="no GRID cards"):
-        nastran_viewer.show(path, block=False, open_browser=False)
+        coleus.viewer.show(path, block=False, open_browser=False)
     with pytest.raises(Exception, match="nowhere"):
-        nastran_viewer.show(tmp_path / "nowhere.bdf", block=False, open_browser=False)
+        coleus.viewer.show(tmp_path / "nowhere.bdf", block=False, open_browser=False)
 
 
 def get(url: str):
@@ -871,7 +870,7 @@ def get(url: str):
 
 def test_server_routes() -> None:
     subcases = solve("shells")
-    with nastran_viewer.show(subcases, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(subcases, block=False, open_browser=False) as viewer:
         base = viewer.url
         assert base.startswith("http://127.0.0.1:")
         page = get(base)[2].decode()
@@ -908,13 +907,13 @@ def test_server_routes() -> None:
 
 
 def test_show_accepts_results_and_rejects_the_rest(solved) -> None:
-    with nastran_viewer.show(solved["lines"][0].result, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(solved["lines"][0].result, block=False, open_browser=False) as viewer:
         assert len(json.loads(get(viewer.url + "api/info")[2])["subcases"]) == 1
     for bad in (None, 1, [1], [solved["lines"][0].result]):
         with pytest.raises(TypeError, match="show\\(\\) takes"):
-            nastran_viewer.show(bad, block=False, open_browser=False)
+            coleus.viewer.show(bad, block=False, open_browser=False)
     with pytest.raises(ValueError, match="no subcases"):
-        nastran_viewer.show([], block=False, open_browser=False)
+        coleus.viewer.show([], block=False, open_browser=False)
 
 
 @pytest.mark.skipif(os.name == "nt", reason="SIGINT cannot be sent to one process on Windows")
@@ -922,8 +921,8 @@ def test_show_blocks_until_ctrl_c() -> None:
     code = (
         # A background job starts with SIGINT ignored; restore what a terminal gives.
         "import signal; signal.signal(signal.SIGINT, signal.default_int_handler);"
-        "import _nastran_rs, nastran_viewer;"
-        f"nastran_viewer.show(_nastran_rs.run_bdf_file({str(DECKS / 'viewer_lines.bdf')!r}), open_browser=False);"
+        "import coleus;"
+        f"coleus.viewer.show(coleus.run_bdf_file({str(DECKS / 'viewer_lines.bdf')!r}), open_browser=False);"
         "print('returned')"
     )
     p = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True, cwd=DECKS.parents[1])
@@ -941,7 +940,7 @@ def test_show_blocks_until_ctrl_c() -> None:
 
 @pytest.fixture(scope="module")
 def shells() -> object:
-    return _nastran_rs.read_bdf_file(DECKS / "viewer_shells.bdf")
+    return coleus.read_bdf_file(DECKS / "viewer_shells.bdf")
 
 
 @pytest.fixture(scope="module")
@@ -976,7 +975,7 @@ def test_sweep_tables_and_results_equal_normal_solves(shells, sweep) -> None:
 
 def test_a_result_of_a_sweep_can_be_shown_and_solved_again_with_its_constraints(sweep) -> None:
     res = sweep.result(3, 0)
-    again = _nastran_rs.model_of_results([res]).solve()[0].result
+    again = coleus.model_of_results([res]).solve()[0].result
     np.testing.assert_allclose(again.frequencies_hz, res.frequencies_hz, rtol=1e-8)
 
 
@@ -1024,16 +1023,16 @@ def test_a_wrong_index_is_refused_and_a_sweep_can_be_cancelled(shells, sweep) ->
     for index in [(4, 0), (0, -4), (1,), (1, 1, 1)]:
         with pytest.raises(IndexError):
             sweep.result(*index)
-    token = _nastran_rs.CancellationToken()
+    token = coleus.CancellationToken()
     token.cancel()
-    with pytest.raises(_nastran_rs.SolveCancelled):
+    with pytest.raises(coleus.SolveCancelled):
         shells.sweep({"MAT1 1": {"E": (1e10, 1e11)}}, subcase=1, cancel_token=token)
-    with pytest.raises(_nastran_rs.SolveCancelled):
+    with pytest.raises(coleus.SolveCancelled):
         sweep.result(0, 0, cancel_token=token)
 
 
 def test_sweep_is_served_like_subcases_with_energies_on_request(sweep) -> None:
-    with nastran_viewer.show(sweep, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(sweep, block=False, open_browser=False) as viewer:
         info = json.loads(get(viewer.url + "api/info")[2])
         assert len(info["subcases"]) == 12 and {s["mesh"] for s in info["subcases"]} == {0}
         assert info["subcases"][4]["id"] == f"E{sweep.values[0][1]:.3g}-E1{sweep.values[1][1]:.3g}"
@@ -1057,10 +1056,10 @@ def test_sweep_is_served_like_subcases_with_energies_on_request(sweep) -> None:
 
 def test_a_saved_sweep_shows_the_same_without_energies(sweep, tmp_path: Path) -> None:
     folder = tmp_path / "new" / "sweep"
-    nastran_viewer.save_sweep(sweep, folder)
+    coleus.viewer.save_sweep(sweep, folder)
     with (
-        nastran_viewer.show(sweep, block=False, open_browser=False) as live,
-        nastran_viewer.show(folder, block=False, open_browser=False) as saved,
+        coleus.viewer.show(sweep, block=False, open_browser=False) as live,
+        coleus.viewer.show(folder, block=False, open_browser=False) as saved,
     ):
         a, b = (json.loads(get(v.url + "api/info")[2]) for v in (live, saved))
         assert a["sweep"].pop("energies") and not b["sweep"].pop("energies")
@@ -1073,16 +1072,16 @@ def test_a_saved_sweep_shows_the_same_without_energies(sweep, tmp_path: Path) ->
 
 def test_only_sweeps_are_saved_and_opened_from_folders(solved, tmp_path: Path) -> None:
     with pytest.raises(FileNotFoundError, match="save_sweep"):
-        nastran_viewer.show(tmp_path, block=False, open_browser=False)
-    with pytest.raises(TypeError, match="RustSweepResult"):
-        nastran_viewer.save_sweep(solved["lines"], tmp_path)
+        coleus.viewer.show(tmp_path, block=False, open_browser=False)
+    with pytest.raises(TypeError, match="SweepResult"):
+        coleus.viewer.save_sweep(solved["lines"], tmp_path)
     (tmp_path / "sweep.json").write_text('{"version": 1}')
     with pytest.raises(ValueError, match="another version"):
-        nastran_viewer.show(tmp_path, block=False, open_browser=False)
+        coleus.viewer.show(tmp_path, block=False, open_browser=False)
 
 
 def test_a_normal_result_has_no_sweep(solved) -> None:
-    with nastran_viewer.show(solved["lines"][0].result, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(solved["lines"][0].result, block=False, open_browser=False) as viewer:
         assert json.loads(get(viewer.url + "api/info")[2])["sweep"] is None
 
 
@@ -1140,7 +1139,7 @@ WITHOUT_MASS = UNSTABLE.replace(".33,2700.", ".33").replace("GRID,1,,0.,0.,0.", 
 # when loaded again. Cause: the title of the property was looked up among those that are defined.
 def test_undefined_property_can_be_assigned_solved_and_reset() -> None:
     deck = (DECKS / "viewer_shells.bdf").read_text().replace("CQUAD4,101,11,", "CQUAD4,101,99,")
-    with nastran_viewer.show(_nastran_rs.read_bdf_str(deck), block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(coleus.read_bdf_str(deck), block=False, open_browser=False) as viewer:
         assert post(viewer.url + "api/settings", {"cards": {"CQUAD4 101": {"PID": 11}}})[0] == 200
         post(viewer.url + "api/solve")
         assert wait_for_solve(viewer.url) == {"state": "done"}
@@ -1167,8 +1166,8 @@ def test_internal_error_after_a_change_is_reported(monkeypatch) -> None:
     def broken(*_: object) -> None:
         raise RuntimeError("no such luck")
 
-    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
-        monkeypatch.setattr("nastran_viewer._server._info", broken)
+    with coleus.viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+        monkeypatch.setattr("coleus.viewer._server._info", broken)
         try:
             status, answer = post(viewer.url + "api/settings", {"modes": 3})
         except http.client.RemoteDisconnected:
@@ -1183,7 +1182,7 @@ def test_requests_of_an_outdated_page_are_refused() -> None:
             return post(url, body)[0] == 409
         return (get_error(url) or (200,))[0] == 409
 
-    with nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False) as viewer:
         api = viewer.url + "api/"
         assert json.loads(get(api + "info")[2])["revision"] == [0, 0]
         assert post(api + "settings?revision=0,0", {"modes": 3})[1]["revision"] == [1, 0]
@@ -1204,7 +1203,7 @@ def test_requests_of_an_outdated_page_are_refused() -> None:
 # V7, medium; reviewers' A9. After a property was assigned to solids, the mesh still had the faces between the groups of
 # before, until the next solve: on their own the groups were open boxes, or nothing at all for an element inside.
 def test_assigning_a_solid_updates_the_faces_between_groups() -> None:
-    with nastran_viewer.show(_nastran_rs.read_bdf_str(CUBE), block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(coleus.read_bdf_str(CUBE), block=False, open_browser=False) as viewer:
         def faces() -> dict[int, int]:
             buf, tables = get(viewer.url + "api/0/mesh")[2], json.loads(get(viewer.url + "api/0/tables")[2])
             mesh = mesh_of(type("Shown", (), {"viewer_mesh_bytes": lambda _: buf, "viewer_info": lambda _: tables})())
@@ -1238,7 +1237,7 @@ def test_assigning_a_solid_updates_the_faces_between_groups() -> None:
 def test_material_with_a_blank_constant_is_edited_like_the_file(old, new, values) -> None:
     deck = (DECKS / "viewer_shells.bdf").read_text()
     assert deck.count("7.+10,,.33") == 1
-    model, file = (_nastran_rs.read_bdf_str(deck.replace("7.+10,,.33", card)) for card in (old, new))
+    model, file = (coleus.read_bdf_str(deck.replace("7.+10,,.33", card)) for card in (old, new))
     changed = {"cards": {"MAT1 1": values}}
     after, expected = (m.solve(*s)[2].result.frequencies_hz for m, s in ((model, (changed,)), (file, ())))
     np.testing.assert_allclose(after, expected, rtol=1e-9, atol=1e-3)
@@ -1248,7 +1247,7 @@ def test_material_with_a_blank_constant_is_edited_like_the_file(old, new, values
 # V8, for the fix, written after it. What the other edits of such a card do.
 def test_edits_of_the_blank_constant_and_of_g() -> None:
     deck = (DECKS / "viewer_shells.bdf").read_text()
-    model = _nastran_rs.read_bdf_str(deck.replace("7.+10,,.33", "7.+10,2.7+10,"))
+    model = coleus.read_bdf_str(deck.replace("7.+10,,.33", "7.+10,2.7+10,"))
 
     def values(**edit: float | None) -> list[float | None]:
         found = {v[0]: v[1:3] for v in model.card_values("MAT1 1", {"cards": {"MAT1 1": edit}} if edit else None)}
@@ -1275,7 +1274,7 @@ def test_edits_of_the_blank_constant_and_of_g() -> None:
 )
 def test_sweep_keeps_the_constants_that_are_not_varied(card, vary) -> None:
     deck = (DECKS / "viewer_shells.bdf").read_text()
-    model = _nastran_rs.read_bdf_str(deck.replace("7.+10,,.33", card))
+    model = coleus.read_bdf_str(deck.replace("7.+10,,.33", card))
     start = dict(model.element_info(101)["materials"][0]["values"])
     sweep = model.sweep({"MAT1 1": vary}, points=3, spacing="linear", subcase=3, settings={"modes": 9})
     last = (2,) * len(vary)
@@ -1283,7 +1282,7 @@ def test_sweep_keeps_the_constants_that_are_not_varied(card, vary) -> None:
     got = dict(sweep.element_info(101, *last)["materials"][0]["values"])
     assert got == pytest.approx(want)
     # The same as a deck with all three on the card, and as solving the point again.
-    full = _nastran_rs.read_bdf_str(deck.replace("7.+10,,.33", f"{want['E']:.9e},{want['G']:.9e},{want['NU']:.9f}"))
+    full = coleus.read_bdf_str(deck.replace("7.+10,,.33", f"{want['E']:.9e},{want['G']:.9e},{want['NU']:.9f}"))
     expected = full.solve({"modes": 9})[2].result.frequencies_hz[6:]
     for f in (sweep.frequencies_hz[last], sweep.result(*last).frequencies_hz, model.solve(sweep.settings(*last))[2].result.frequencies_hz):
         np.testing.assert_allclose(f[6:], expected, rtol=1e-3 if f is sweep.frequencies_hz[last] else 1e-6)
@@ -1292,9 +1291,9 @@ def test_sweep_keeps_the_constants_that_are_not_varied(card, vary) -> None:
 # V9, medium; reviewers' A11. A mode with a negative eigenvalue came to the page as one at 0 Hz, and the model checks
 # said "No problems found.", though the flag of the solver is the one sign that the model is wrong.
 def test_unstable_modes_are_reported() -> None:
-    results = _nastran_rs.run_bdf_str(UNSTABLE)
+    results = coleus.run_bdf_str(UNSTABLE)
     assert results[0].result.is_negative_eig.tolist() == [True, False, False]
-    with nastran_viewer.show(results, block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(results, block=False, open_browser=False) as viewer:
         checks = json.loads(get(viewer.url + "api/0/checks")[2])
         assert [w for w in checks["warnings"] if "unstable" in w], checks["warnings"]
         assert json.loads(get(viewer.url + "api/info")[2])["subcases"][0].get("unstable") == [True, False, False]
@@ -1304,7 +1303,7 @@ def test_unstable_modes_are_reported() -> None:
 # start a solve, against its documentation. Trigger: any open page, as browsers keep their connections. Cause: only
 # the socket for new connections was closed.
 def test_closed_viewer_does_not_answer_on_open_connections() -> None:
-    viewer = nastran_viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False)
+    viewer = coleus.viewer.show(DECKS / "viewer_shells.bdf", block=False, open_browser=False)
     host = viewer.url.split("/")[2]
     connections = [http.client.HTTPConnection(host, timeout=30) for _ in range(2)]
     for c in connections:
@@ -1330,7 +1329,7 @@ def test_closed_viewer_does_not_answer_on_open_connections() -> None:
 def test_only_the_last_point_wanted_is_computed() -> None:
     import threading
 
-    from nastran_viewer._sweep import Sweep
+    from coleus.viewer._sweep import Sweep
 
     class Lock:
         """Tells how many threads have come to it."""
@@ -1361,7 +1360,7 @@ def test_only_the_last_point_wanted_is_computed() -> None:
     def want(index: int) -> None:
         try:
             got[index] = sweep.result(index)
-        except _nastran_rs.SolveCancelled:
+        except coleus.SolveCancelled:
             got[index] = None
 
     threads = [threading.Thread(target=want, args=(i,)) for i in range(5)]
@@ -1379,18 +1378,18 @@ def test_only_the_last_point_wanted_is_computed() -> None:
 # The solver does not support MID4, so a user could not get rid of what it complained about either.
 def test_mid4_can_be_seen_and_made_blank() -> None:
     deck = (DECKS / "viewer_shells.bdf").read_text()
-    model = _nastran_rs.read_bdf_str(deck.replace("PSHELL,11,1,.01,1,,1", "PSHELL,11,1,.01,1,,1,,\n,,,1"))
+    model = coleus.read_bdf_str(deck.replace("PSHELL,11,1,.01,1,,1", "PSHELL,11,1,.01,1,,1,,\n,,,1"))
     assert dict(model.element_info(101)["property"]["values"])["MID4"] == 1
     assert {v[0]: v[1] for v in model.card_values("PSHELL 11")}.get("MID4") == 1
     with pytest.raises(Exception, match="MID4"):
         model.solve()
     result = model.solve({"cards": {"PSHELL 11": {"MID4": None}}})[0].result
-    np.testing.assert_allclose(result.frequencies_hz, _nastran_rs.read_bdf_str(deck).solve()[0].result.frequencies_hz)
+    np.testing.assert_allclose(result.frequencies_hz, coleus.read_bdf_str(deck).solve()[0].result.frequencies_hz)
 
 
 # V18, low; reviewers' F3 + A19. The checks gave a model without mass a center of gravity at 0, 0, 0. Trigger: a deck
 # without densities. Cause: that is what the solver has for "none", and the viewer passed it on.
 def test_model_without_mass_has_no_center_of_gravity() -> None:
-    with nastran_viewer.show(_nastran_rs.read_bdf_str(WITHOUT_MASS), block=False, open_browser=False) as viewer:
+    with coleus.viewer.show(coleus.read_bdf_str(WITHOUT_MASS), block=False, open_browser=False) as viewer:
         checks = json.loads(get(viewer.url + "api/0/checks")[2])
     assert (checks["mass"], checks["cg"]) == (0, None)

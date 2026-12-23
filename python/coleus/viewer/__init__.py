@@ -1,16 +1,16 @@
 """Browser viewer for .bdf models and SOL 103 results of the Rust solver.
 
-    import _nastran_rs, nastran_viewer
-    nastran_viewer.show("wing.bdf")                             # the model only, not solved
-    nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))   # with its modes
+    import coleus
+    coleus.viewer.show("wing.bdf")                             # the model only, not solved
+    coleus.viewer.show(coleus.run_bdf_file("wing.bdf"))   # with its modes
 
 A sweep over material properties can also be kept in a folder, to show it again later:
 
-    model = _nastran_rs.read_bdf_file("wing.bdf")
+    model = coleus.read_bdf_file("wing.bdf")
     sweep = model.sweep({"MAT1 1": {"E": (7e9, 7e11)}})
-    nastran_viewer.show(sweep)
-    nastran_viewer.save_sweep(sweep, "wing_sweep")
-    nastran_viewer.show("wing_sweep")
+    coleus.viewer.show(sweep)
+    coleus.viewer.save_sweep(sweep, "wing_sweep")
+    coleus.viewer.show("wing_sweep")
 """
 from __future__ import annotations
 
@@ -34,7 +34,7 @@ class Viewer:
         self._server = server
         self._closed = threading.Event()
         self._thread = threading.Thread(
-            target=server.serve_forever, kwargs={"poll_interval": 0.1}, name="nastran-viewer", daemon=True
+            target=server.serve_forever, kwargs={"poll_interval": 0.1}, name="coleus-viewer", daemon=True
         )
         self._thread.start()
 
@@ -44,7 +44,7 @@ class Viewer:
 
     @property
     def settings(self) -> dict[str, Any]:
-        """The changes made in the page so far, for `RustModel.solve` or `RustModel.sweep`. A copy."""
+        """The changes made in the page so far, for `Model.solve` or `Model.sweep`. A copy."""
         return copy.deepcopy(self._server.solver.settings)
 
     def close(self) -> None:
@@ -70,13 +70,13 @@ class Viewer:
         self.close()
 
     def __repr__(self) -> str:
-        return f"<nastran_viewer.Viewer {'closed' if self._closed.is_set() else self.url}>"
+        return f"<coleus.viewer.Viewer {'closed' if self._closed.is_set() else self.url}>"
 
 
 def _sweep(results: object) -> Sweep | None:
-    import _nastran_rs
+    from .. import _core
 
-    if isinstance(results, _nastran_rs.RustSweepResult):
+    if isinstance(results, _core.SweepResult):
         return Sweep.of(results)
     if isinstance(results, (str, os.PathLike)) and Path(results).is_dir():
         return Sweep.load(Path(results))
@@ -84,20 +84,20 @@ def _sweep(results: object) -> Sweep | None:
 
 
 def _subcases(results: object) -> list[Subcase]:
-    import _nastran_rs
+    from .. import _core
 
     if isinstance(results, (str, os.PathLike)):
         path = Path(results)
-        return [Subcase(1, "", _nastran_rs.read_bdf_file(path), path.name)]
-    if isinstance(results, (_nastran_rs.RustSol103Result, _nastran_rs.RustModel)):
+        return [Subcase(1, "", _core.read_bdf_file(path), path.name)]
+    if isinstance(results, (_core.Sol103Result, _core.Model)):
         return [Subcase(1, "", results)]
-    if isinstance(results, _nastran_rs.RustSubcaseResult):
+    if isinstance(results, _core.SubcaseResult):
         results = [results]
     if not isinstance(results, (list, tuple)) or not all(
-        isinstance(r, _nastran_rs.RustSubcaseResult) for r in results
+        isinstance(r, _core.SubcaseResult) for r in results
     ):
         raise TypeError(
-            "show() takes the path of a .bdf file or saved sweep, a RustSol103Result, a RustSweepResult, "
+            "show() takes the path of a .bdf file or saved sweep, a Sol103Result, a SweepResult, "
             "or the list returned by run_bdf_file / run_bdf_str; "
             f"got {type(results).__name__}"
         )
@@ -109,9 +109,9 @@ def _subcases(results: object) -> list[Subcase]:
 def show(results: object, *, block: bool = True, open_browser: bool = True) -> Viewer | None:
     """Show a model or SOL 103 results in the browser, served from a free port on 127.0.0.1.
 
-    `results` is one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. Given the
-    path of a .bdf file, or a `RustModel` from `read_bdf_file` / `read_bdf_str`, it shows the model
-    without solving it, which can then be done from the page. A `RustSweepResult`, or a folder from
+    `results` is one `Sol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. Given the
+    path of a .bdf file, or a `Model` from `read_bdf_file` / `read_bdf_str`, it shows the model
+    without solving it, which can then be done from the page. A `SweepResult`, or a folder from
     `save_sweep`, opens with charts of its frequencies.
     By default this blocks until Ctrl-C. With `block=False` it returns a `Viewer` with `.url`
     and `.close()`; the viewer also stops when the Python process ends.
@@ -122,11 +122,11 @@ def show(results: object, *, block: bool = True, open_browser: bool = True) -> V
 
 
 def save_sweep(sweep: object, folder: str | os.PathLike[str]) -> None:
-    """Save what the viewer shows of a `RustSweepResult`, for `show(folder)`: frequencies and mode
+    """Save what the viewer shows of a `SweepResult`, for `show(folder)`: frequencies and mode
     shapes, but not strain energies or other results."""
     found = _sweep(sweep)
     if found is None or found.live is None:
-        raise TypeError(f"save_sweep() takes a RustSweepResult; got {type(sweep).__name__}")
+        raise TypeError(f"save_sweep() takes a SweepResult; got {type(sweep).__name__}")
     found.save(Path(folder))
 
 

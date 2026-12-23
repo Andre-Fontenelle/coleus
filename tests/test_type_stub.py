@@ -1,4 +1,4 @@
-"""Keep the hand-written `_nastran_rs.pyi` in step with the compiled extension."""
+"""Keep the hand-written `_core.pyi` in step with the compiled extension."""
 from __future__ import annotations
 
 import ast
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-STUB = Path(__file__).resolve().parent.parent / "_nastran_rs.pyi"
+STUB = Path(__file__).resolve().parent.parent / "python" / "coleus" / "_core.pyi"
 
 # A signature is a list of (name, kind, default); a property is the string "property".
 Signature = list[tuple[str, str, object]]
@@ -69,7 +69,18 @@ def _runtime_api(module: object) -> dict[str, object]:
 @pytest.mark.rust_only
 def test_stub_matches_extension() -> None:
     """Names, property/method kinds, parameters and defaults agree (types are not checked)."""
-    stub, runtime = _stub_api(), _runtime_api(pytest.importorskip("_nastran_rs"))
-    assert sorted(runtime.keys() - stub.keys()) == [], "missing from _nastran_rs.pyi"
-    assert sorted(stub.keys() - runtime.keys()) == [], "in _nastran_rs.pyi but not in the extension"
+    stub, runtime = _stub_api(), _runtime_api(pytest.importorskip("coleus._core"))
+    assert sorted(runtime.keys() - stub.keys()) == [], "missing from _core.pyi"
+    assert sorted(stub.keys() - runtime.keys()) == [], "in _core.pyi but not in the extension"
     assert {k: v for k, v in stub.items() if v != runtime[k]} == {}, "signature differs from the extension"
+
+
+@pytest.mark.rust_only
+def test_package_exports_the_public_api_of_the_extension() -> None:
+    coleus = pytest.importorskip("coleus")
+    internal = {"verify_numpy_abi3", "solve_spd_smoke"}
+    assert set(_runtime_api(coleus._core)) & set(vars(coleus._core)) - internal == set(coleus.__all__) - {"io", "viewer"}
+    for name in coleus.__all__:
+        obj = getattr(coleus, name)
+        if isinstance(obj, type):
+            assert obj.__module__ == "coleus"

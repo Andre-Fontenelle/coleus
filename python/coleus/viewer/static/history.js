@@ -56,7 +56,7 @@ export async function step(back) {
   }
 }
 
-/** Copies the changes as Python code for `RustModel.solve`. Saves them if the browser does not let the page copy. */
+/** Copies the changes as Python code for `Model.solve`. Saves them if the browser does not let the page copy. */
 export async function copyChanges() {
   const blob = fetch("/api/changes").then((r) => r.text()).then((text) => new Blob([text], { type: "text/plain" }));
   const copy = $("copy-changes");
@@ -178,7 +178,7 @@ export function showHistory() {
     $("run-shown").classList.toggle("changed", !run.nominal);
   }
   if ($("history").hidden) return;
-  const copy = el("button", { type: "button", id: "copy-changes", title: "Copy the changes as Python code, for RustModel.solve", onclick: copyChanges, disabled: !changes.length }, el("span", { textContent: "Copy" }));
+  const copy = el("button", { type: "button", id: "copy-changes", title: "Copy the changes as Python code, for Model.solve", onclick: copyChanges, disabled: !changes.length }, el("span", { textContent: "Copy" }));
   $("history-list").replaceChildren(
     el("h2", { textContent: "Changes from the file" }),
     el("div", { className: "tools" },

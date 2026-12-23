@@ -9,7 +9,7 @@ inspection, and serves the interactive Three.js + HTML5 frontend from `web/`.
 
 Backends (`SolveRequest.backend`):
   * "python" (default): the NumPy/SciPy reference in `sol103_beam.py`, educational payload.
-  * "rust": the compiled `_nastran_rs` core. Every Rust solve is serialized through ONE
+  * "rust": the compiled `coleus` core. Every Rust solve is serialized through ONE
     worker lock (`RUST_SOLVE_LOCK`); each solve owns its own per-call rayon pool, so no
     `threadpoolctl` juggling is needed. Models with <= 500 g-set DOFs run in Diagnostic mode
     (Rust eigen-solution + the `sol103_beam.py` intermediate-matrix inspector, cross-checked);
@@ -47,11 +47,11 @@ import uvicorn
 import sol103_beam as sol
 
 try:  # optional compiled Rust core (maturin develop)
-    import _nastran_rs  # type: ignore[import-not-found]
+    import coleus  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover - exercised only without the extension
-    _nastran_rs = None
+    coleus = None
 
-RUST_AVAILABLE = _nastran_rs is not None
+RUST_AVAILABLE = coleus is not None
 #: g-set size up to which Rust requests default to Diagnostic (educational) mode.
 DIAGNOSTIC_MAX_DOFS = 500
 #: Python educational backend element limit (UI maximum).
@@ -1745,7 +1745,7 @@ def get_presets() -> Dict[str, Any]:
 
 @app.get("/api/backends")
 def get_backends() -> Dict[str, Any]:
-    info = dict(_nastran_rs.backend_info()) if RUST_AVAILABLE else None
+    info = dict(coleus.backend_info()) if RUST_AVAILABLE else None
     return {
         "python": True,
         "rust": RUST_AVAILABLE,
@@ -1790,7 +1790,7 @@ def _require_rust() -> None:
     if not RUST_AVAILABLE:
         raise HTTPException(
             status_code=503,
-            detail="Rust backend (_nastran_rs) is not installed; run `maturin develop --release`.",
+            detail="Rust backend (coleus) is not installed; run `maturin develop --release`.",
         )
 
 
@@ -1896,7 +1896,7 @@ def _solve_rust(req: SolveRequest) -> Dict[str, Any]:
     model, b_vis, h_vis = build_nastran_model(req)
     if mode == "diagnostic":
         rust_res = _rust_solve_locked(
-            _nastran_rs.run_sol103, model, dense_threshold=req.dense_threshold, diagnostic=True
+            coleus.run_sol103, model, dense_threshold=req.dense_threshold, diagnostic=True
         )
         # The educational inspector (KGG, GM, KFF, GO, L, D, ...) comes from the dense Python
         # oracle; the Rust eigen-solution is reported alongside and cross-checked.
@@ -1909,7 +1909,7 @@ def _solve_rust(req: SolveRequest) -> Dict[str, Any]:
         payload["rust"] = _rust_summary(run_id, rust_res, {"solve_mode": "diagnostic"})
         payload["dual_check"] = _dual_mode_check(py_res, rust_res)
         return payload
-    rust_res = _rust_solve_locked(_nastran_rs.run_sol103, model, dense_threshold=req.dense_threshold)
+    rust_res = _rust_solve_locked(coleus.run_sol103, model, dense_threshold=req.dense_threshold)
     run_id = _cache_rust_run({"result": rust_res, "subcase_id": 1})
     return _rust_summary(run_id, rust_res)
 
@@ -1943,7 +1943,7 @@ def download_rust_run(run_id: str, fmt: str) -> FileResponse:
         raise HTTPException(status_code=404, detail=f"Unknown format {fmt!r}; use one of {DOWNLOAD_FORMATS}.")
     entry = _get_rust_run(run_id)
     res, sid = entry["result"], int(entry.get("subcase_id", 1))
-    tmp = Path(tempfile.mkdtemp(prefix="nastran_rs_"))
+    tmp = Path(tempfile.mkdtemp(prefix="coleus_"))
     cleanup = BackgroundTask(shutil.rmtree, tmp, ignore_errors=True)
     try:
         out = tmp / f"sol103_{run_id}.{fmt}"
@@ -1959,9 +1959,8 @@ def download_rust_run(run_id: str, fmt: str) -> FileResponse:
                 for f in res.write_npy(npy_dir):
                     zf.write(f, arcname=Path(f).name)
         else:
-            import nastran_io
 
-            nastran_io.write_hdf5([(sid, res)], out)
+            coleus.io.write_hdf5([(sid, res)], out)
     except Exception:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
@@ -1989,7 +1988,7 @@ class RustJob:
         self.fraction = 0.0
         self.error: Optional[str] = None
         self.runs: List[Dict[str, Any]] = []
-        self.token = _nastran_rs.CancellationToken()
+        self.token = coleus.CancellationToken()
         self.created = time.time()
         self.lock = threading.Lock()
         self.thread = threading.Thread(target=self._run, name=f"rust-job-{self.id}", daemon=True)
@@ -2004,10 +2003,10 @@ class RustJob:
         try:
             with RUST_SOLVE_LOCK:
                 if self.token.cancelled:
-                    raise _nastran_rs.SolveCancelled("cancelled while queued")
+                    raise coleus.SolveCancelled("cancelled while queued")
                 with self.lock:
                     self.status = "running"
-                subcases = _nastran_rs.run_bdf_str(
+                subcases = coleus.run_bdf_str(
                     self.req.bdf,
                     dense_threshold=self.req.dense_threshold,
                     num_threads=self.req.num_threads,
@@ -2022,7 +2021,7 @@ class RustJob:
                 self.runs = runs
                 self.status = "done"
                 self.fraction = 1.0
-        except _nastran_rs.SolveCancelled as exc:
+        except coleus.SolveCancelled as exc:
             with self.lock:
                 self.status = "cancelled"
                 self.error = str(exc)

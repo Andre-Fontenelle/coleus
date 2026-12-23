@@ -1,4 +1,4 @@
-"""Local HTTP server behind `nastran_viewer.show`."""
+"""Local HTTP server behind `coleus.viewer.show`."""
 from __future__ import annotations
 
 import contextlib
@@ -20,7 +20,7 @@ from ._history import ELEMENTS_OF, FAMILY, FAMILY_OF, Modes, Run, as_python, dif
 STATIC = Path(__file__).parent / "static"
 # The wheel carries its own copy; a source checkout uses the one in the repository.
 VENDOR = next(
-    (d for d in (STATIC / "vendor", STATIC.parents[1] / "web" / "vendor") if d.is_dir()), STATIC / "vendor"
+    (d for d in (STATIC / "vendor", STATIC.parents[3] / "web" / "vendor") if d.is_dir()), STATIC / "vendor"
 )
 CONTENT_TYPES = {
     ".html": "text/html; charset=utf-8",
@@ -32,7 +32,7 @@ CONTENT_TYPES = {
 class Subcase(NamedTuple):
     id: int | str
     label: str
-    result: Any  # a RustSol103Result, or a RustModel, which has no modes
+    result: Any  # a Sol103Result, or a Model, which has no modes
     file: str = ""
 
 
@@ -77,11 +77,11 @@ class Solver:
         # None if the results being shown are from different runs or a sweep.
         self.model: Any = None if server.sweep else server.subcases[0].result
         if self.model is not None and _is_solved(self.model):
-            import _nastran_rs
+            from .. import _core
 
             self.solved_with = {}
             try:
-                self.model = _nastran_rs.model_of_results([s.result for s in server.subcases])
+                self.model = _core.model_of_results([s.result for s in server.subcases])
             except ValueError:
                 self.model = None
             else:
@@ -316,7 +316,7 @@ class Solver:
 
     def start(self) -> None:
         """Does nothing if a solve is running, or if the results are up to date."""
-        import _nastran_rs
+        from .. import _core
 
         with self._lock:
             if self._closed or self.model is None or self._token is not None or self.solved_with == self.settings:
@@ -326,7 +326,7 @@ class Solver:
                 self._show_run(known)
                 self.status = {"state": "done"}
                 return
-            self._token = _nastran_rs.CancellationToken()
+            self._token = _core.CancellationToken()
             self.status = {"state": "running", "fraction": 0.0}
             args = (self.model, self.settings, self.changes, self._token)
             threading.Thread(target=self._run, args=args, name="nastran-solve", daemon=True).start()
@@ -393,7 +393,7 @@ class Solver:
 
     def reload(self) -> None:
         """Read the file again, and drop the results and changed settings."""
-        import _nastran_rs
+        from .. import _core
 
         with self._lock:
             if self._token is not None:
@@ -401,7 +401,7 @@ class Solver:
             if self.model is None or self.model.path is None:
                 raise ValueError("there is no file to read again")
             path = self.model.path
-            self.model = _nastran_rs.read_bdf_file(path)
+            self.model = _core.read_bdf_file(path)
             self._server.subcases = [Subcase(1, "", self.model, path.name)]
             self.settings, self.edited, self.incomplete, self.solved_with = {}, [], {}, None
             self.changes, self._past, self._future, self.runs = [], [], [], []
@@ -410,7 +410,7 @@ class Solver:
             self._list_cards()
 
     def _run(self, model: Any, settings: dict[str, Any], changes: list[dict[str, Any]], token: Any) -> None:
-        import _nastran_rs
+        from .. import _core
 
         def progress(step: int, phase: str, detail: str, fraction: float) -> None:
             self.status = {"state": "running", "fraction": fraction}
@@ -419,7 +419,7 @@ class Solver:
         try:
             subcases = solved_subcases(model.solve(settings, progress=progress, cancel_token=token))
             status = {"state": "done"}
-        except _nastran_rs.SolveCancelled:
+        except _core.SolveCancelled:
             status = {"state": "cancelled"}
         except Exception as e:  # shown in the page
             status = {"state": "failed", "error": _plain(str(e))}

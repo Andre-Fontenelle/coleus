@@ -21,7 +21,7 @@ REQUIRED_ABI_TAG = "cp310-abi3"
 
 VIEWER_FILES = ("__init__.py", "_server.py", "static/index.html", "static/vendor/three.module.min.js")
 # Vendored third-party files, by directory: each needs its license text next to it.
-VENDORED_LICENSES = {"nastran_viewer/static/vendor/": "nastran_viewer/static/vendor/LICENSE-three.txt"}
+VENDORED_LICENSES = {"coleus/viewer/static/vendor/": "coleus/viewer/static/vendor/LICENSE-three.txt"}
 
 
 def audit_wheel(wheel_path: Path) -> list[str]:
@@ -54,8 +54,8 @@ def audit_wheel(wheel_path: Path) -> list[str]:
                     )
 
         for name in VIEWER_FILES:
-            if f"nastran_viewer/{name}" not in names:
-                errors.append(f"Wheel missing nastran_viewer/{name}")
+            if f"coleus/viewer/{name}" not in names:
+                errors.append(f"Wheel missing coleus/viewer/{name}")
         for directory, license_file in VENDORED_LICENSES.items():
             if any(n.startswith(directory) for n in names) and (
                 license_file not in names or b"Permission is hereby granted" not in zf.read(license_file)

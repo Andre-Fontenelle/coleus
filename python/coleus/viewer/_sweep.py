@@ -20,7 +20,7 @@ VERSION = 2
 
 
 def _describe(sweep: Any) -> dict[str, Any]:
-    """All about a `RustSweepResult` that is not in the large arrays, as saved in sweep.json."""
+    """All about a `SweepResult` that is not in the large arrays, as saved in sweep.json."""
     info = sweep.viewer_info()
     frequencies, errors, tracks, rigid = sweep.frequencies_hz, sweep.frequency_errors, sweep.tracks, sweep.is_rigid_body
     mac, full, verified = sweep.track_mac, sweep.is_full_solve, sweep.is_verified
@@ -53,7 +53,7 @@ def _describe(sweep: Any) -> dict[str, Any]:
 
 
 class SweepPoint:
-    """The parts of a `RustSol103Result` that the viewer uses."""
+    """The parts of a `Sol103Result` that the viewer uses."""
 
     def __init__(self, sweep: Sweep, index: int) -> None:
         self._sweep, self._index = sweep, index
@@ -101,7 +101,7 @@ class Sweep:
 
     @classmethod
     def of(cls, sweep: Any) -> Sweep:
-        """From a `RustSweepResult`."""
+        """From a `SweepResult`."""
         return cls(_describe(sweep), sweep.viewer_basis(), sweep.viewer_coefficients(), sweep.viewer_mesh_bytes(), sweep)
 
     @classmethod
@@ -134,7 +134,7 @@ class Sweep:
         """The normal result of a point. Only the latest is kept, as they are large."""
         if self.live is None:
             raise ValueError("a saved sweep has no strain energies")
-        import _nastran_rs
+        from .. import _core
 
         self._wanted = index
         running = self._running
@@ -144,8 +144,8 @@ class Sweep:
             if (known := self.known_result(index)) is not None:
                 return known
             if self._wanted != index:  # it moved on while this was waiting
-                raise _nastran_rs.SolveCancelled("another point is wanted")
-            token = _nastran_rs.CancellationToken()
+                raise _core.SolveCancelled("another point is wanted")
+            token = _core.CancellationToken()
             self._running = (index, token)
             try:
                 result = self.live.result(*self.position(index), cancel_token=token)

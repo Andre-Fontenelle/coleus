@@ -1,4 +1,4 @@
-//! PyO3 + rust-numpy thin Python extension frontend (`_nastran_rs`).
+//! PyO3 + rust-numpy thin Python extension frontend (`coleus._core`).
 //!
 //! Built with `abi3-py310` for standard CPython 3.10+.
 //! Free-threaded builds (`3.13t` / `3.14t`) are explicitly unsupported until `abi3t`
@@ -26,7 +26,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyBytes, PyDict, PyList, PyTuple};
 
 create_exception!(
-    _nastran_rs,
+    coleus,
     SolveCancelled,
     PyException,
     "Raised when a solve stops at a phase boundary because its CancellationToken was cancelled."
@@ -85,7 +85,7 @@ fn card_to_py<'py>(py: Python<'py>, card: &Card) -> PyResult<Bound<'py, PyDict>>
 }
 
 /// Python-visible SOL 103 result object satisfying the `Sol103ResultView` protocol.
-#[pyclass(name = "RustSol103Result")]
+#[pyclass(name = "Sol103Result", module = "coleus")]
 pub struct PySol103Result {
     inner: Sol103Result,
 }
@@ -489,8 +489,8 @@ fn element_info_to_py<'py>(py: Python<'py>, handle: &ViewerHandle, eid: u32) -> 
     Ok(d)
 }
 
-/// Model that can be solved, from a `.bdf` file or from results, for `nastran_viewer.show`.
-#[pyclass(name = "RustModel", module = "_nastran_rs", frozen)]
+/// Model that can be solved, from a `.bdf` file or from results, for `coleus.viewer.show`.
+#[pyclass(name = "Model", module = "coleus", frozen)]
 pub struct PyModel {
     title: String,
     warnings: Vec<String>,
@@ -702,13 +702,13 @@ impl PyModel {
         self.skipped.clone()
     }
 
-    /// See `RustSol103Result.viewer_info`. With `settings` as for `solve`, it is worked out anew.
+    /// See `Sol103Result.viewer_info`. With `settings` as for `solve`, it is worked out anew.
     #[pyo3(signature = (settings = None))]
     fn viewer_info<'py>(&self, py: Python<'py>, settings: Option<&Bound<'py, PyDict>>) -> PyResult<Bound<'py, PyDict>> {
         viewer_info_to_py(py, self.display_data(py, settings)?)
     }
 
-    /// See `RustSol103Result.viewer_mesh_bytes`. With `settings` as for `solve`, it is worked out anew.
+    /// See `Sol103Result.viewer_mesh_bytes`. With `settings` as for `solve`, it is worked out anew.
     #[pyo3(signature = (settings = None))]
     fn viewer_mesh_bytes<'py>(&self, py: Python<'py>, settings: Option<&Bound<'py, PyDict>>) -> PyResult<Bound<'py, PyBytes>> {
         let data = self.display_data(py, settings)?;
@@ -920,7 +920,7 @@ fn per_property<T: Clone + for<'a, 'py> FromPyObject<'a, 'py>>(given: &Bound<'_,
     if all.len() == n { Ok(all) } else { Err(PyValueError::new_err(format!("{what} Got {} for {n} properties.", all.len()))) }
 }
 
-/// The values to solve for, from the arguments of `RustModel.sweep`.
+/// The values to solve for, from the arguments of `Model.sweep`.
 fn axes_from(
     model: &Model,
     vary: &Bound<'_, PyDict>,
@@ -985,9 +985,9 @@ fn axes_from(
     Ok(out)
 }
 
-/// Modes for a grid of values of one or two material properties, from `RustModel.sweep`.
+/// Modes for a grid of values of one or two material properties, from `Model.sweep`.
 /// Arrays have one axis per property, in the order given, and then one for the modes.
-#[pyclass(name = "RustSweepResult", module = "_nastran_rs", frozen)]
+#[pyclass(name = "SweepResult", module = "coleus", frozen)]
 pub struct PySweepResult {
     inner: SweepResult,
     /// As given to `sweep`.
@@ -1127,7 +1127,7 @@ impl PySweepResult {
         self.array(py, &[], false, |p| vec![p.modes.certified()])
     }
 
-    /// `settings` with which `RustModel.solve` solves a point fully.
+    /// `settings` with which `Model.solve` solves a point fully.
     #[pyo3(signature = (*index))]
     fn settings<'py>(&self, py: Python<'py>, index: &Bound<'py, PyTuple>) -> PyResult<Bound<'py, PyDict>> {
         let point = self.point(index)?;
@@ -1168,12 +1168,12 @@ impl PySweepResult {
         Ok(PySol103Result { inner })
     }
 
-    /// See `RustSol103Result.viewer_info`.
+    /// See `Sol103Result.viewer_info`.
     fn viewer_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         viewer_info_to_py(py, py.detach(|| self.handle().data()).map_err(map_nastran_err)?)
     }
 
-    /// See `RustSol103Result.viewer_mesh_bytes`.
+    /// See `Sol103Result.viewer_mesh_bytes`.
     fn viewer_mesh_bytes<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let buf = py.detach(|| self.handle().data().map(|d| d.pack())).map_err(map_nastran_err)?;
         Ok(PyBytes::new(py, &buf))
@@ -1205,7 +1205,7 @@ impl PySweepResult {
 
     fn __repr__(&self) -> String {
         let axes: Vec<String> = self.inner.axes.iter().map(|a| format!("{} values of {}", a.values.len(), a.property)).collect();
-        format!("<RustSweepResult: {}; {} of {} points solved fully>", axes.join(" x "), self.inner.n_full_solves, self.inner.points.len())
+        format!("<SweepResult: {}; {} of {} points solved fully>", axes.join(" x "), self.inner.n_full_solves, self.inner.points.len())
     }
 }
 
@@ -1216,7 +1216,7 @@ impl PySweepResult {
 }
 
 /// Read the model of a `.bdf` file without solving it. It can be a deck for any
-/// solution: errors in its constraints and solution settings only matter to `RustModel.solve`.
+/// solution: errors in its constraints and solution settings only matter to `Model.solve`.
 #[pyfunction]
 fn read_bdf_file(py: Python<'_>, path: std::path::PathBuf) -> PyResult<PyModel> {
     py.detach(|| PyModel::new(nastran_bdf::parse_bdf_file_model(&path)?, Some(path))).map_err(map_nastran_err)
@@ -1234,7 +1234,7 @@ fn read_bdf_str(py: Python<'_>, content: String, base_dir: Option<std::path::Pat
 
 /// Python handle on a Rust [`CancellationToken`]. Cancelling is cooperative: the solve stops
 /// at the next phase boundary (an in-flight factorization or Lanczos block step is atomic).
-#[pyclass(name = "CancellationToken", module = "_nastran_rs", frozen)]
+#[pyclass(name = "CancellationToken", module = "coleus", frozen)]
 #[derive(Clone, Default)]
 pub struct PyCancellationToken {
     inner: CancellationToken,
@@ -1376,7 +1376,7 @@ fn model_of_results(results: Vec<PyRef<'_, PySol103Result>>) -> PyResult<PyModel
     })
 }
 
-/// Write several solved subcases (`RustSubcaseResult` list) into one `.op2` file.
+/// Write several solved subcases (`SubcaseResult` list) into one `.op2` file.
 #[pyfunction]
 fn write_op2_subcases(
     py: Python<'_>,
@@ -1591,8 +1591,8 @@ fn extract_model_from_py(py_model: &Bound<'_, PyAny>) -> PyResult<Model> {
     Ok(model)
 }
 
-/// Solved subcase wrapper returned by `_nastran_rs.run_bdf_file` / `run_bdf_str`.
-#[pyclass(name = "RustSubcaseResult")]
+/// Solved subcase wrapper returned by `coleus.run_bdf_file` / `run_bdf_str`.
+#[pyclass(name = "SubcaseResult", module = "coleus")]
 pub struct PySubcaseResult {
     subcase_id: u32,
     label: String,
@@ -1734,11 +1734,11 @@ fn run_bdf_str(
     wrap_subcases(py, solved)
 }
 
-/// Return build and capability metadata for `_nastran_rs`.
+/// Return build and capability metadata for `coleus`.
 #[pyfunction]
 fn backend_info(py: Python<'_>) -> PyResult<Py<PyDict>> {
     let info = PyDict::new(py);
-    info.set_item("name", "_nastran_rs")?;
+    info.set_item("name", "coleus")?;
     info.set_item("version", env!("CARGO_PKG_VERSION"))?;
     info.set_item("faer_version", "0.24.4")?;
     info.set_item("abi", "abi3-py310")?;
@@ -1822,7 +1822,7 @@ fn solve_spd_smoke<'py>(
 }
 
 #[pymodule]
-fn _nastran_rs(m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PySol103Result>()?;
     m.add_class::<PySubcaseResult>()?;
     m.add_class::<PyCancellationToken>()?;

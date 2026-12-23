@@ -1,8 +1,8 @@
-"""Python-side I/O helpers for Rust SOL 103 results (`_nastran_rs`).
+"""Python-side I/O helpers for Rust SOL 103 results.
 
 The Rust core writes `.f06`, NPY, the flat binary container and `.op2` itself
-(`RustSol103Result.write_f06/write_npy/write_binary/write_op2`, plus
-`_nastran_rs.write_op2_subcases`). HDF5 is written here with `h5py` so the core wheel
+(`Sol103Result.write_f06/write_npy/write_binary/write_op2`, plus
+`coleus.write_op2_subcases`). HDF5 is written here with `h5py` so the core wheel
 never links libhdf5; this module also reads the flat binary container back into NumPy.
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import numpy as np
 FLAT_BINARY_MAGIC = b"NRS103FB"
 _FLAT_DTYPES = {1: np.dtype("<f8"), 2: np.dtype("<u4"), 3: np.dtype("<i8"), 4: np.dtype("bool")}
 
-# Arrays stored per subcase in HDF5 (attribute name on RustSol103Result -> dataset name).
+# Arrays stored per subcase in HDF5 (attribute name on Sol103Result -> dataset name).
 _HDF5_ARRAYS: Tuple[str, ...] = (
     "eigenvalues",
     "radians",
@@ -77,7 +77,7 @@ def read_flat_binary(path: Union[str, Path]) -> Dict[str, np.ndarray]:
 
 
 def _as_pairs(results: Any) -> Sequence[Tuple[int, Any]]:
-    """Accept a single RustSol103Result, a list of RustSubcaseResult, or (id, result) pairs."""
+    """Accept a single Sol103Result, a list of SubcaseResult, or (id, result) pairs."""
     if hasattr(results, "eigenvalues"):
         return [(1, results)]
     pairs = []
@@ -101,7 +101,7 @@ def write_hdf5(results: Any, path: Union[str, Path], *, compression: str | None 
 
     path = Path(path)
     with h5py.File(path, "w") as h5:
-        h5.attrs["format"] = "nastran-rs SOL 103 results"
+        h5.attrs["format"] = "coleus SOL 103 results"
         h5.attrs["version"] = 1
         for sid, res in _as_pairs(results):
             grp = h5.create_group(f"subcase_{sid}")
@@ -135,7 +135,7 @@ def read_hdf5(path: Union[str, Path]) -> Dict[int, Dict[str, Any]]:
 
 
 def read_npy_dir(path: Union[str, Path], names: Iterable[str] | None = None) -> Mapping[str, np.ndarray]:
-    """Load the `.npy` files written by `RustSol103Result.write_npy` (memory-mapped)."""
+    """Load the `.npy` files written by `Sol103Result.write_npy` (memory-mapped)."""
     path = Path(path)
     files = sorted(path.glob("*.npy")) if names is None else [path / f"{n}.npy" for n in names]
     return {f.stem: np.load(f, mmap_mode="r") for f in files}

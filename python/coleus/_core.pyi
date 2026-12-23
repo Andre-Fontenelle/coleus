@@ -1,4 +1,4 @@
-"""Type stub for the compiled extension built from `rust/crates/nastran-py/src/lib.rs`.
+"""Type stub for the compiled extension `coleus._core`, built from `rust/crates/nastran-py/src/lib.rs`.
 
 Written by hand: update it together with the Rust bindings. `tests/test_type_stub.py` compares
 names and signatures with the installed extension, but cannot check the types.
@@ -29,7 +29,7 @@ class CancellationToken:
     def cancelled(self) -> bool: ...
 
 @final
-class RustSol103Result:
+class Sol103Result:
     """SOL 103 result satisfying the `Sol103ResultView` protocol."""
 
     @property
@@ -157,7 +157,7 @@ class RustSol103Result:
         """Write a single-subcase `.op2` (`LAMA`, `OUGV1`, `OQG1`; 32-bit) to `path`."""
 
 @final
-class RustSubcaseResult:
+class SubcaseResult:
     """Solved subcase returned by `run_bdf_file` / `run_bdf_str`."""
 
     @property
@@ -169,7 +169,7 @@ class RustSubcaseResult:
     @property
     def psi_transformed_grdpnt(self) -> bool: ...
     @property
-    def result(self) -> RustSol103Result: ...
+    def result(self) -> Sol103Result: ...
 
 def run_sol103(
     py_model: Any,
@@ -182,7 +182,7 @@ def run_sol103(
     max_sturm_probes: int = 24,
     progress: _Progress | None = None,
     cancel_token: CancellationToken | None = None,
-) -> RustSol103Result:
+) -> Sol103Result:
     """Run the full 12-step Rust SOL 103 pipeline on a Python `NastranModel`."""
 
 def run_bdf_file(
@@ -195,7 +195,7 @@ def run_bdf_file(
     max_sturm_probes: int = 24,
     progress: _Progress | None = None,
     cancel_token: CancellationToken | None = None,
-) -> list[RustSubcaseResult]:
+) -> list[SubcaseResult]:
     """Parse and solve a NASTRAN `.bdf` file (multi-SUBCASE, INCLUDE, small/large/free-field)."""
 
 def run_bdf_str(
@@ -209,12 +209,12 @@ def run_bdf_str(
     max_sturm_probes: int = 24,
     progress: _Progress | None = None,
     cancel_token: CancellationToken | None = None,
-) -> list[RustSubcaseResult]:
+) -> list[SubcaseResult]:
     """Parse and solve an in-memory `.bdf` string (`base_dir` resolves relative `INCLUDE`)."""
 
 @final
-class RustModel:
-    """Model of a `.bdf` file that was read but not solved, for `nastran_viewer.show`."""
+class Model:
+    """Model of a `.bdf` file that was read but not solved, for `coleus.viewer.show`."""
 
     @property
     def title(self) -> str:
@@ -271,7 +271,7 @@ class RustModel:
         *,
         progress: _Progress | None = None,
         cancel_token: CancellationToken | None = None,
-    ) -> list[RustSubcaseResult]:
+    ) -> list[SubcaseResult]:
         """Solve the deck as it was read for its modes; the 10 lowest if it has no `EIGRL`.
         `settings` replaces values of the deck in all subcases. Its `cards` replaces values on
         element, property and material cards, as in `{"MAT1 1": {"E": 7e10}}`; `None` makes one blank.
@@ -289,7 +289,7 @@ class RustModel:
         subcase: int | None = None,
         progress: _Progress | None = None,
         cancel_token: CancellationToken | None = None,
-    ) -> RustSweepResult:
+    ) -> SweepResult:
         """Find the modes for a grid of values of one or two material properties, with far fewer full
         solves than points.
 
@@ -302,8 +302,8 @@ class RustModel:
         are several."""
 
 @final
-class RustSweepResult:
-    """Modes for a grid of values of one or two material properties, from `RustModel.sweep`.
+class SweepResult:
+    """Modes for a grid of values of one or two material properties, from `Model.sweep`.
     Arrays have one axis per property, in the order given, and then one for the modes."""
 
     @property
@@ -349,13 +349,13 @@ class RustSweepResult:
     def is_verified(self) -> NDArray[np.bool_]:
         """Which points are proven to lack no mode. Only full solves can be."""
     def settings(self, *index: int) -> dict[str, Any]:
-        """`settings` with which `RustModel.solve` solves a point fully."""
+        """`settings` with which `Model.solve` solves a point fully."""
     def result(
         self,
         *index: int,
         progress: _Progress | None = None,
         cancel_token: CancellationToken | None = None,
-    ) -> RustSol103Result:
+    ) -> Sol103Result:
         """The normal result of a point, with forces, stresses and all else. The modes that the
         sweep found are refined to the accuracy of a normal solve. Worked out anew in every call."""
     def viewer_info(self) -> dict[str, Any]:
@@ -369,17 +369,17 @@ class RustSweepResult:
     def viewer_coefficients(self) -> NDArray[np.float64]:
         """Mode shapes in terms of `viewer_basis`, with the basis as the last axis."""
 
-def read_bdf_file(path: _StrPath) -> RustModel:
+def read_bdf_file(path: _StrPath) -> Model:
     """Read the model of a `.bdf` file for any solution. It does not have to be ready to solve."""
 
-def read_bdf_str(content: str, *, base_dir: _StrPath | None = None) -> RustModel:
+def read_bdf_str(content: str, *, base_dir: _StrPath | None = None) -> Model:
     """Read the model of an in-memory `.bdf` string (`base_dir` resolves relative `INCLUDE`)."""
 
-def model_of_results(results: Sequence[RustSol103Result]) -> RustModel:
+def model_of_results(results: Sequence[Sol103Result]) -> Model:
     """Model that `results` were solved from, with only their subcases, to solve it again with other
     settings and the same solver options. `ValueError` if they are from different runs."""
 
-def write_op2_subcases(path: _StrPath, subcases: Sequence[RustSubcaseResult]) -> None:
+def write_op2_subcases(path: _StrPath, subcases: Sequence[SubcaseResult]) -> None:
     """Write several solved subcases into one `.op2` file."""
 
 def backend_info() -> dict[str, Any]:

@@ -1,15 +1,15 @@
-# nastran-rs
+# coleus
 
-A Rust-accelerated **NASTRAN SOL 103 (Real Eigenvalues / Normal Modes)** solver with Python bindings (`_nastran_rs`), a memory-mapped BDF parser, and multi-format result exporters.
+A Rust-accelerated **NASTRAN SOL 103 (Real Eigenvalues / Normal Modes)** solver with Python bindings (`coleus`), a memory-mapped BDF parser, and multi-format result exporters.
 
 ## Overview
 
-`nastran-rs` implements the full 12-step NASTRAN SOL 103 pipeline (input & USET partitioning, element matrices, GPWG mass properties, MPC/rigid-element elimination, GPSP/AUTOSPC & SPC elimination, Guyan reduction, SUPORT/RBMG checks, dense or sparse multi-shift Lanczos eigensolver with Sturm sequence verification, modal normalization, SDR1 back-expansion, SDR2 forces/stresses/effective mass, and OFP output) in Rust, powered by [`faer`](https://crates.io/crates/faer) and vendored Apache-2.0 METIS ordering.
+`coleus` implements the full 12-step NASTRAN SOL 103 pipeline (input & USET partitioning, element matrices, GPWG mass properties, MPC/rigid-element elimination, GPSP/AUTOSPC & SPC elimination, Guyan reduction, SUPORT/RBMG checks, dense or sparse multi-shift Lanczos eigensolver with Sturm sequence verification, modal normalization, SDR1 back-expansion, SDR2 forces/stresses/effective mass, and OFP output) in Rust, powered by [`faer`](https://crates.io/crates/faer) and vendored Apache-2.0 METIS ordering.
 
 The repository contains:
 
-- **`_nastran_rs`** (`rust/crates/nastran-py`): compiled PyO3 + `rust-numpy` Python extension (`abi3-py310` for CPython 3.10+).
-- **`nastran_io.py`**: companion Python I/O helpers for HDF5 export/import (`h5py`) and zero-copy memory-mapped readers for the flat binary container and `.npy` directories.
+- **`coleus`** (`python/coleus`): the Python package. Its compiled part, `coleus._core` (`rust/crates/nastran-py`), is a PyO3 + `rust-numpy` extension (`abi3-py310` for CPython 3.10+).
+- **`coleus.io`**: Python I/O helpers for HDF5 export/import (`h5py`) and zero-copy memory-mapped readers for the flat binary container and `.npy` directories.
 - **`nastran-cli`** (`rust/crates/nastran-cli`): standalone native command-line runner.
 - **`sol103_beam.py`** & **`server.py`**: NumPy/SciPy reference implementation and interactive FastAPI + Three.js web explorer.
 
@@ -24,7 +24,7 @@ The repository contains:
 | **C toolchain** | Required to build vendored METIS (`metis-sys`): Xcode Command Line Tools on macOS, `gcc` / `build-essential` on Linux, or MSVC Build Tools on Windows |
 | **Python build tool** | `maturin>=1.8,<2.0` |
 | **Python runtime deps** | `numpy>=1.26`, `scipy>=1.12` |
-| **Optional deps** | `h5py>=3.10` (for HDF5 output via `nastran_io.py`), `pyNastran` (for reading `.op2` files in Python) |
+| **Optional deps** | `h5py>=3.10` (for HDF5 output via `coleus.io`), `pyNastran` (for reading `.op2` files in Python) |
 
 ---
 
@@ -41,11 +41,11 @@ python -m pip install --upgrade pip
 
 ### Option 1: Development install with `maturin` (recommended for local work)
 
-Install `maturin` and runtime dependencies, then compile and install `_nastran_rs` directly into the active virtual environment:
+Install `maturin` and runtime dependencies, then compile and install `coleus` directly into the active virtual environment:
 
 ```bash
 python -m pip install "maturin>=1.8,<2.0" "numpy>=1.26" "scipy>=1.12"
-# Optional: add h5py for HDF5 export via nastran_io.py
+# Optional: add h5py for HDF5 export via coleus.io
 python -m pip install "h5py>=3.10"
 
 maturin develop --release
@@ -79,41 +79,43 @@ python -m pip install ".[dev]"
 ### Verify the Installation
 
 ```bash
-python -c "import _nastran_rs; print(_nastran_rs.backend_info())"
+python -c "import coleus; print(coleus.backend_info())"
 ```
 
-Expected output includes `_nastran_rs`, version, `abi3-py310`, `metis_enabled: True`, and the built-in Rust output formats (`['f06', 'npy', 'binary', 'op2']`).
+Expected output includes `coleus`, version, `abi3-py310`, `metis_enabled: True`, and the built-in Rust output formats (`['f06', 'npy', 'binary', 'op2']`).
 
-### Note on Importing `nastran_io`
+### Package Layout
 
-Installing the wheel registers the compiled **`_nastran_rs`** extension module globally in your Python environment. The companion **`nastran_io.py`** helper module (used for HDF5 export and reading back flat binary / `.npy` directories) lives at the repository root. Run Python from the repository root or add the repository root to `PYTHONPATH` when importing `nastran_io`:
+Everything is in one package:
 
-```bash
-PYTHONPATH=/path/to/nastran-solver2 python your_script.py
-```
+- **`coleus`**: read and solve decks (`run_bdf_file`, `read_bdf_file`, ...).
+- **`coleus.io`**: HDF5 export and import, and readers for the flat binary and `.npy` output.
+- **`coleus.viewer`**: the interactive viewer.
+
+`coleus._core` is the compiled extension. Use it through `coleus`, as its contents can change.
 
 ---
 
 ## Reading a `.bdf` File and Solving SOL 103 in Python
 
-The `_nastran_rs` module provides two entry points for NASTRAN BDF decks:
+The `coleus` module provides two entry points for NASTRAN BDF decks:
 
-- **`_nastran_rs.run_bdf_file(path, ...)`** — parses a `.bdf` / `.dat` file from disk (`path: str`, e.g. `str(Path(...))`) using memory-mapped I/O (`memmap2`), resolving relative `INCLUDE` directives automatically.
-- **`_nastran_rs.run_bdf_str(content, base_dir=None, ...)`** — parses an in-memory BDF string (pass `base_dir` if the deck contains relative `INCLUDE` lines).
+- **`coleus.run_bdf_file(path, ...)`** — parses a `.bdf` / `.dat` file from disk (`path: str`, e.g. `str(Path(...))`) using memory-mapped I/O (`memmap2`), resolving relative `INCLUDE` directives automatically.
+- **`coleus.run_bdf_str(content, base_dir=None, ...)`** — parses an in-memory BDF string (pass `base_dir` if the deck contains relative `INCLUDE` lines).
 
-Both functions release the Python GIL during parsing and solving, support small-field (8-char), large-field (16-char `*`), and free-field (`,`) Bulk Data cards, and return a `list[RustSubcaseResult]` (one entry per `SUBCASE`, or a single subcase if the deck has no explicit `SUBCASE` blocks).
+Both functions release the Python GIL during parsing and solving, support small-field (8-char), large-field (16-char `*`), and free-field (`,`) Bulk Data cards, and return a `list[SubcaseResult]` (one entry per `SUBCASE`, or a single subcase if the deck has no explicit `SUBCASE` blocks).
 
 ### Minimal Example
 
 ```python
 from pathlib import Path
-import _nastran_rs
+import coleus
 
 # 1. Read and solve a .bdf file on disk
-subcases = _nastran_rs.run_bdf_file("model.bdf")
+subcases = coleus.run_bdf_file("model.bdf")
 
 # Or solve an in-memory BDF string:
-# subcases = _nastran_rs.run_bdf_str(bdf_text, base_dir=".")
+# subcases = coleus.run_bdf_str(bdf_text, base_dir=".")
 
 for sc in subcases:
     res = sc.result
@@ -140,7 +142,7 @@ Both `run_bdf_file` and `run_bdf_str` accept optional keyword arguments:
 | `strict_coord_singularity` | `False` | Treat singular coordinate-system / rigid-element edge cases as fatal errors instead of warnings. |
 | `max_sturm_probes` | `24` | Maximum number of Sturm sequence verification probes during multi-shift Lanczos. |
 | `progress` | `None` | Optional callback `progress(step: int, phase: str, detail: str, fraction: float)`. |
-| `cancel_token` | `None` | Optional `_nastran_rs.CancellationToken` for cooperative cancellation. |
+| `cancel_token` | `None` | Optional `coleus.CancellationToken` for cooperative cancellation. |
 
 ### Progress Callbacks and Cancellation
 
@@ -148,9 +150,9 @@ The solver runs on a Rust worker thread with the GIL released. Progress callback
 
 ```python
 import threading
-import _nastran_rs
+import coleus
 
-token = _nastran_rs.CancellationToken()
+token = coleus.CancellationToken()
 
 def on_progress(step: int, phase: str, detail: str, fraction: float) -> None:
     print(f"[{fraction * 100:5.1f}%] Step {step:2d} ({phase}): {detail}")
@@ -160,13 +162,13 @@ timer = threading.Timer(60.0, token.cancel)
 timer.start()
 
 try:
-    subcases = _nastran_rs.run_bdf_file(
+    subcases = coleus.run_bdf_file(
         "large_model.bdf",
         num_threads=8,
         progress=on_progress,
         cancel_token=token,
     )
-except _nastran_rs.SolveCancelled:
+except coleus.SolveCancelled:
     print("Solve was cancelled.")
 finally:
     timer.cancel()
@@ -174,32 +176,31 @@ finally:
 
 ### Programmatic Model Solving (`run_sol103`)
 
-If you construct a `NastranModel` in Python using `sol103_beam.py` (instead of reading a `.bdf` file), you can solve it directly with `_nastran_rs.run_sol103(py_model, ...)`, which returns a single `RustSol103Result` (same result API as `sc.result` below).
+If you construct a `NastranModel` in Python using `sol103_beam.py` (instead of reading a `.bdf` file), you can solve it directly with `coleus.run_sol103(py_model, ...)`, which returns a single `Sol103Result` (same result API as `sc.result` below).
 
 ---
 
 ## Extracting SOL 103 Results in All Available Formats
 
-`nastran-rs` supports **7 result extraction formats** covering direct NumPy post-processing, classic NASTRAN toolchains, zero-copy memory mapping, archival HDF5 storage, and 3D WebGL/Three.js visualization:
+`coleus` supports **7 result extraction formats** covering direct NumPy post-processing, classic NASTRAN toolchains, zero-copy memory mapping, archival HDF5 storage, and 3D WebGL/Three.js visualization:
 
 | Format | Precision | Multi-Subcase | Element Forces / Stresses | How to Extract / Write | How to Read Back |
 | :--- | :--- | :---: | :---: | :--- | :--- |
-| **1. In-memory NumPy arrays** | `float64` | Per `sc.result` | Yes (`dict[eid, ndarray]`) | Properties on `RustSol103Result` | Direct NumPy arrays |
+| **1. In-memory NumPy arrays** | `float64` | Per `sc.result` | Yes (`dict[eid, ndarray]`) | Properties on `Sol103Result` | Direct NumPy arrays |
 | **2. NASTRAN `.f06` text** | Formatted text | One file / subcase | Summary only | `res.write_f06(path)` / `res.f06_text` | Any text editor / parser |
-| **3. NASTRAN `.op2` binary** | `float32` | Single or multi-subcase | No (`LAMA`, `OUGV1`, `OQG1`) | `res.write_op2(path)` / `_nastran_rs.write_op2_subcases(path, subcases)` | `pyNastran.op2.op2.OP2` or NASTRAN post-processors |
-| **4. NumPy `.npy` directory** | `float64` | One dir / subcase | Yes (CSR-flattened `oef_*`, `oes_*`) | `res.write_npy(dir_path)` | `np.load(..., mmap_mode="r")` / `nastran_io.read_npy_dir` |
-| **5. Flat binary (`NRS103FB`)** | `float64` | One file / subcase | Yes (CSR-flattened `oef_*`, `oes_*`) | `res.write_binary(path)` | `nastran_io.read_flat_binary` (memory-mapped) |
-| **6. HDF5 (`.h5`)** | `float64` | Single or multi-subcase | Yes (`/element_forces/<eid>`, `/element_stresses/<eid>`) | `nastran_io.write_hdf5(subcases, path)` | `nastran_io.read_hdf5` / `h5py.File` |
+| **3. NASTRAN `.op2` binary** | `float32` | Single or multi-subcase | No (`LAMA`, `OUGV1`, `OQG1`) | `res.write_op2(path)` / `coleus.write_op2_subcases(path, subcases)` | `pyNastran.op2.op2.OP2` or NASTRAN post-processors |
+| **4. NumPy `.npy` directory** | `float64` | One dir / subcase | Yes (CSR-flattened `oef_*`, `oes_*`) | `res.write_npy(dir_path)` | `np.load(..., mmap_mode="r")` / `coleus.io.read_npy_dir` |
+| **5. Flat binary (`NRS103FB`)** | `float64` | One file / subcase | Yes (CSR-flattened `oef_*`, `oes_*`) | `res.write_binary(path)` | `coleus.io.read_flat_binary` (memory-mapped) |
+| **6. HDF5 (`.h5`)** | `float64` | Single or multi-subcase | Yes (`/element_forces/<eid>`, `/element_stresses/<eid>`) | `coleus.io.write_hdf5(subcases, path)` | `coleus.io.read_hdf5` / `h5py.File` |
 | **7. Packed 3D viz buffers** | `float32` | Per `sc.result` | N/A (geometry & mode displacements) | `res.mesh_bytes()` / `res.mode_bytes(mode)` | `struct` + `np.frombuffer` / Three.js `Float32Array` |
 
 Below is a complete guide to every format. All examples assume you have solved a BDF file:
 
 ```python
-import _nastran_rs
-import nastran_io
+import coleus
 import numpy as np
 
-subcases = _nastran_rs.run_bdf_file("model.bdf")
+subcases = coleus.run_bdf_file("model.bdf")
 sc = subcases[0]
 res = sc.result
 ```
@@ -208,15 +209,15 @@ res = sc.result
 
 ### 1. In-Memory NumPy Arrays & Python Attributes
 
-Every `RustSubcaseResult` exposes:
+Every `SubcaseResult` exposes:
 
 - `sc.subcase_id: int` — NASTRAN `SUBCASE` ID
 - `sc.label: str` — `LABEL` string from Case Control
 - `sc.ema_reused: bool` — `True` if stiffness/mass assembly (`K_nn`, `M_nn`) was reused from a prior subcase with identical `(MPC, COUPMASS, WTMASS)`
 - `sc.psi_transformed_grdpnt: bool` — `True` if `GRDPNT` was shifted via the exact $\Psi$ transform
-- `sc.result: RustSol103Result` — the full SOL 103 result object
+- `sc.result: Sol103Result` — the full SOL 103 result object
 
-#### `RustSol103Result` Attribute Reference
+#### `Sol103Result` Attribute Reference
 
 | Category | Attribute | Type / Shape | Description |
 | :--- | :--- | :--- | :--- |
@@ -302,7 +303,7 @@ print(subcases[0].result.f06_text)
 
 ### 3. NASTRAN `.op2` Binary File (MSC 32-bit, pyNastran-Compatible)
 
-`_nastran_rs` writes standard 32-bit little-endian Fortran-unformatted `.op2` files containing:
+`coleus` writes standard 32-bit little-endian Fortran-unformatted `.op2` files containing:
 
 - **`LAMA`** — real eigenvalue summary table (`mode`, `extraction_order`, `eigenvalues`, `radians`, `cycles`, `generalized_mass`, `generalized_stiffness`)
 - **`OUGV1`** — real eigenvectors for every `GRID` (`T1..R3`) and `SPOINT` in each grid's output (`CD`) frame
@@ -317,7 +318,7 @@ print(subcases[0].result.f06_text)
 subcases[0].result.write_op2("single_subcase.op2", subcase_id=subcases[0].subcase_id)
 
 # All subcases combined into one .op2 file
-_nastran_rs.write_op2_subcases("all_subcases.op2", subcases)
+coleus.write_op2_subcases("all_subcases.op2", subcases)
 ```
 
 #### Reading `.op2` Back with `pyNastran`
@@ -350,7 +351,7 @@ spc_sc1 = op2.spc_forces[1]         # shape: (n_modes, n_points, 6)
 
 ```python
 import numpy as np
-import nastran_io
+import coleus
 
 # Write one .npy file per result array
 written_paths = res.write_npy("out_npy")
@@ -360,7 +361,7 @@ freqs = np.load("out_npy/frequencies_hz.npy", mmap_mode="r")
 phi_g = np.load("out_npy/phi_g.npy", mmap_mode="r")  # shape (n_g_dofs, n_modes), F-order
 
 # Or load the entire directory as memory-mapped read-only arrays
-arrays = nastran_io.read_npy_dir("out_npy")
+arrays = coleus.io.read_npy_dir("out_npy")
 
 # Unpack element forces (OEF1) for element index k
 n_modes = len(arrays["eigenvalues"])
@@ -376,16 +377,16 @@ for k, eid in enumerate(eids):
 
 ### 5. Flat Self-Describing Binary Container (`NRS103FB`)
 
-`res.write_binary(path)` packs the exact same 22 arrays as the `.npy` writer into a single compact, self-describing, 8-byte-aligned little-endian file (`magic = b"NRS103FB"`, `version = 1`). This avoids creating dozens of files while still allowing zero-copy `mmap` reads into NumPy via `nastran_io.read_flat_binary`:
+`res.write_binary(path)` packs the exact same 22 arrays as the `.npy` writer into a single compact, self-describing, 8-byte-aligned little-endian file (`magic = b"NRS103FB"`, `version = 1`). This avoids creating dozens of files while still allowing zero-copy `mmap` reads into NumPy via `coleus.io.read_flat_binary`:
 
 ```python
-import nastran_io
+import coleus
 
 # Write single flat binary file (per subcase)
 res.write_binary("subcase_1.bin")
 
 # Zero-copy memory-mapped read back into NumPy arrays
-data = nastran_io.read_flat_binary("subcase_1.bin")
+data = coleus.io.read_flat_binary("subcase_1.bin")
 print("Frequencies (Hz):", data["frequencies_hz"])
 print("phi_g shape & F-order:", data["phi_g"].shape, data["phi_g"].flags.f_contiguous)
 
@@ -400,17 +401,17 @@ for k, eid in enumerate(data["oes_eids"]):
 
 ### 6. HDF5 (`.h5`, Multi-Subcase, Compressed, Double Precision)
 
-HDF5 output is implemented on the Python side in `nastran_io.py` using `h5py` (so the core Rust wheel never links `libhdf5`). Install `h5py` via `pip install ".[io]"` or `pip install h5py`.
+HDF5 output is implemented on the Python side in `coleus.io` using `h5py` (so the core Rust wheel never links `libhdf5`). Install `h5py` via `pip install ".[io]"` or `pip install h5py`.
 
-`nastran_io.write_hdf5` accepts:
-- a `list[RustSubcaseResult]` directly from `run_bdf_file` / `run_bdf_str`,
-- a single `RustSol103Result` (stored under `/subcase_1`), or
-- any iterable of `(subcase_id, RustSol103Result)` pairs.
+`coleus.io.write_hdf5` accepts:
+- a `list[SubcaseResult]` directly from `run_bdf_file` / `run_bdf_str`,
+- a single `Sol103Result` (stored under `/subcase_1`), or
+- any iterable of `(subcase_id, Sol103Result)` pairs.
 
 **HDF5 Hierarchy:**
 ```text
 results.h5
-├── attrs: format="nastran-rs SOL 103 results", version=1
+├── attrs: format="coleus SOL 103 results", version=1
 └── /subcase_<id>
     ├── attrs: title, sturm_status, sturm_detail, solver_used, shift_used,
     │          max_m_ortho_err, total_mass_input_units, n_modes, n_g_dofs
@@ -424,13 +425,13 @@ results.h5
 
 ```python
 import h5py
-import nastran_io
+import coleus
 
 # Write all subcases with gzip compression (applied to datasets with >= 1024 elements)
-nastran_io.write_hdf5(subcases, "results.h5", compression="gzip")
+coleus.io.write_hdf5(subcases, "results.h5", compression="gzip")
 
 # Read everything back into plain Python dicts + NumPy arrays
-loaded = nastran_io.read_hdf5("results.h5")
+loaded = coleus.io.read_hdf5("results.h5")
 sc1 = loaded[1]
 print(sc1["title"], sc1["sturm_status"], sc1["frequencies_hz"])
 print("Element forces keys:", list(sc1["element_forces"].keys()))
@@ -445,7 +446,7 @@ with h5py.File("results.h5", "r") as f:
 
 ### 7. Packed 3D Visualization Binary Buffers (`mesh_bytes` / `mode_bytes`)
 
-For interactive 3D rendering (used by the Three.js frontend in `web/`), `RustSol103Result` exports flat little-endian binary buffers directly from Rust without JSON conversion:
+For interactive 3D rendering (used by the Three.js frontend in `web/`), `Sol103Result` exports flat little-endian binary buffers directly from Rust without JSON conversion:
 
 - **`res.mesh_bytes() -> bytes`**:
   - 20-byte header: 5 little-endian `uint32` values `[magic ("NRVM"), version (1), n_nodes, n_line_idx, n_tri_idx]`
@@ -477,24 +478,24 @@ deformed_positions = positions + 0.1 * mode0_disp
 
 ---
 
-## Interactive Viewer (`nastran_viewer`)
+## Interactive Viewer (`coleus.viewer`)
 
 The wheel includes a browser-based viewer for `.bdf` models and for the Rust solver's results. It needs no extra packages and works offline.
 
 ```python
-import _nastran_rs, nastran_viewer
+import coleus
 
-nastran_viewer.show("wing.bdf")                             # the model only, without solving it
-nastran_viewer.show(_nastran_rs.run_bdf_file("wing.bdf"))   # with its modes; both block until Ctrl-C
+coleus.viewer.show("wing.bdf")                       # the model only, without solving it
+coleus.viewer.show(coleus.run_bdf_file("wing.bdf"))  # with its modes; both block until Ctrl-C
 
-viewer = nastran_viewer.show(results, block=False)          # returns at once
+viewer = coleus.viewer.show(results, block=False)    # returns at once
 print(viewer.url)
 viewer.close()
 ```
 
-`show` takes the path of a `.bdf` file, one `RustSol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
+`show` takes the path of a `.bdf` file, one `Sol103Result`, or the list from `run_bdf_file` / `run_bdf_str`. It serves on a free port of `127.0.0.1` and opens the browser (`open_browser=False` to skip that).
 
-Given a `.bdf` file, the viewer shows the model without anything that needs modes. The deck can be for any solution and does not have to be ready to run. The model checks list undefined grids, properties and materials, unconnected grids, and the cards that are not shown, along with the mass properties. For a model in memory, pass `_nastran_rs.read_bdf_str(text)`.
+Given a `.bdf` file, the viewer shows the model without anything that needs modes. The deck can be for any solution and does not have to be ready to run. The model checks list undefined grids, properties and materials, unconnected grids, and the cards that are not shown, along with the mass properties. For a model in memory, pass `coleus.read_bdf_str(text)`.
 
 The **Solve** and **Solve settings** buttons are there until the model is solved. These commands (Cmd+K) do the same and more. For results passed in from Python, they solve the same subcases again with the same solver options, and the results in Python stay as they are:
 
@@ -505,25 +506,25 @@ The **Solve** and **Solve settings** buttons are there until the model is solved
 - **Assign property** gives a property to all elements of another one, or to those with the IDs you type, such as `1-50, 77`. For a single element, choose it as the `PID` in **Edit element**, or click the property ID in the panel of the selected element. The material IDs there can be changed the same way, for that element only or for all with its property. The "Edit" button beside a card in that panel, or on the row of a property under Groups, lists its values.
 - **Undo last change** (Cmd+Z) and **Redo** (Cmd+Shift+Z) go through the changes one by one.
 - **Changes and solves** opens a panel with every difference from the file, each with a reset, and every solve so far. "Modified: 3 changes" under the title opens it too. Click a solve to go back to its settings and results. The nominal solve, with the values of the file, has a green frame. The modes of the solve on screen are listed beside the most similar ones of the nominal solve, with the change in frequency and the MAC. Without a nominal solve, they are compared with the first one. While the panel is open and the colors are set to **Nodal line**, the model has the nodal line of every solve, each in a color of its own that the list and the legend show too. Each solve takes part with the mode that is most like the one on screen, and has no line if none is (MAC below 0.5). At most nine lines are drawn, with the nominal solve and the latest ones first. The viewer keeps up to 2 GB of results; beyond that, the oldest solves keep their frequencies and MAC but have to be solved again to be shown.
-- **Copy changes** copies the changes as Python code. `viewer.settings` has them too, for `RustModel.solve`.
+- **Copy changes** copies the changes as Python code. `viewer.settings` has them too, for `Model.solve`.
 - **Reload file** reads the file again after you edit it, and drops the changes and all solves, after asking. It is only there for a model opened from a file.
 
-From Python, `_nastran_rs.read_bdf_file("wing.bdf").solve({"modes": 20, "cards": {"MAT1 1": {"E": 7e10}}})` does the same.
+From Python, `coleus.read_bdf_file("wing.bdf").solve({"modes": 20, "cards": {"MAT1 1": {"E": 7e10}}})` does the same.
 
-`python -m nastran_viewer wing.bdf` solves a deck and shows it, or shows only the model if it cannot be solved. `--no-solve` skips the solve. Given a folder from `save_sweep`, it opens that sweep.
+`python -m coleus.viewer wing.bdf` solves a deck and shows it, or shows only the model if it cannot be solved. `--no-solve` skips the solve. Given a folder from `save_sweep`, it opens that sweep.
 
 ### Material sweeps
 
 To see how the modes change with one or two material properties, give their ranges. Far fewer full solves than points are needed:
 
 ```python
-model = _nastran_rs.read_bdf_file("wing.bdf")
+model = coleus.read_bdf_file("wing.bdf")
 sweep = model.sweep({"MAT1 1": {"E": (7e9, 7e11), "G": (2.6e9, 2.6e11)}}, points=9)
 
 sweep.frequencies_hz                               # (9, 9, number of modes)
 result = sweep.result(4, 7)                        # the normal result of one point
-nastran_viewer.show(sweep)                         # frequencies, sensitivities and mode shapes
-nastran_viewer.save_sweep(sweep, "wing_sweep")     # to open again with show("wing_sweep")
+coleus.viewer.show(sweep)                         # frequencies, sensitivities and mode shapes
+coleus.viewer.save_sweep(sweep, "wing_sweep")     # to open again with show("wing_sweep")
 ```
 
 See [docs/reduced_basis_sweep.md](docs/reduced_basis_sweep.md) for the options, method, accuracy and limits.
@@ -558,8 +559,7 @@ The script below creates a multi-subcase SOL 103 `.bdf` file, solves it from Pyt
 
 ```python
 from pathlib import Path
-import _nastran_rs
-import nastran_io
+import coleus
 
 DECK = """SOL 103
 CEND
@@ -600,7 +600,7 @@ bdf_path = out_dir / "beam.bdf"
 bdf_path.write_text(DECK)
 
 # Read and solve the .bdf file
-subcases = _nastran_rs.run_bdf_file(str(bdf_path))
+subcases = coleus.run_bdf_file(str(bdf_path))
 
 # 1. In-memory NumPy access
 for sc in subcases:
@@ -621,10 +621,10 @@ for sc in subcases:
     (out_dir / f"mode0_sc{sc.subcase_id}.f32").write_bytes(r.mode_bytes(0))
 
 # 3. Multi-subcase .op2 binary file
-_nastran_rs.write_op2_subcases(out_dir / "beam.op2", subcases)
+coleus.write_op2_subcases(out_dir / "beam.op2", subcases)
 
 # 6. Multi-subcase HDF5 file (requires h5py)
-nastran_io.write_hdf5(subcases, out_dir / "beam.h5", compression="gzip")
+coleus.io.write_hdf5(subcases, out_dir / "beam.h5", compression="gzip")
 ```
 
 ---

@@ -1,4 +1,4 @@
-"""`python -m nastran_viewer <deck or saved sweep>`"""
+"""`python -m coleus.viewer <deck or saved sweep>`"""
 import argparse
 import sys
 from pathlib import Path
@@ -9,7 +9,7 @@ from ._server import _plain
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        prog="python -m nastran_viewer",
+        prog="python -m coleus.viewer",
         description="Solve a deck for its modes and show them in the browser, or show a saved sweep.",
         epilog="A deck that cannot be solved is shown as a model, with its problems.",
     )
@@ -22,10 +22,10 @@ def main() -> None:
     results: object = path
     try:
         if path.is_file() and not args.no_solve:
-            import _nastran_rs
+            from .. import _core
 
             try:
-                results = _nastran_rs.run_bdf_file(str(path))
+                results = _core.run_bdf_file(str(path))
             except (ValueError, RuntimeError) as e:
                 print(f"Not solved: {_plain(str(e))}\nShowing the model only.", file=sys.stderr)
         show(results)

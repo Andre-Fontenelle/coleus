@@ -3,7 +3,7 @@ requires = ["maturin>=1.12.1,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "nastran-rs"
+name = "coleus"
 version = "0.1.0"
 description = "Commercial-grade NASTRAN SOL 103 core solver in Rust with Python bindings"
 readme = "README.md"
@@ -37,24 +37,22 @@ dev = [
     "h5py>=3.10",
     "playwright>=1.66",
 ]
-# HDF5 output is written on the Python side (nastran_io.write_hdf5) via h5py.
+# HDF5 output is written on the Python side (coleus.io.write_hdf5) via h5py.
 io = [
     "h5py>=3.10",
 ]
 
 [tool.maturin]
 manifest-path = "rust/crates/nastran-py/Cargo.toml"
-module-name = "_nastran_rs"
+module-name = "coleus._core"
+python-source = "python"
 bindings = "pyo3"
 features = ["pyo3/extension-module", "pyo3/abi3-py310"]
 strip = true
-python-packages = ["nastran_viewer"]
 # Three.js for the viewer: build.rs copies it from web/vendor, its only location in the repo.
 include = [
-    { path = "vendor/*", from = "out-dir", to = "nastran_viewer/static/" },
+    { path = "vendor/*", from = "out-dir", to = "coleus/viewer/static/" },
     { path = "web/vendor/*", format = "sdist" },
-    # maturin adds the type stub to wheels by itself, but not to the sdist they can be built from.
-    { path = "_nastran_rs.pyi", format = "sdist" },
 ]
 
 [tool.pytest.ini_options]

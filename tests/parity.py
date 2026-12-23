@@ -182,7 +182,7 @@ class PythonSol103Backend:
 
 
 class RustSol103Backend:
-    """Adapter wired to the compiled Rust `_nastran_rs.run_sol103` extension."""
+    """Adapter wired to the compiled Rust `coleus.run_sol103` extension."""
 
     name = "rust"
 
@@ -193,11 +193,11 @@ class RustSol103Backend:
         import pytest
 
         try:
-            import _nastran_rs  # type: ignore[import-not-found]
+            import coleus  # type: ignore[import-not-found]
         except ImportError as exc:
-            pytest.skip(f"_nastran_rs extension not installed: {exc}")
+            pytest.skip(f"coleus extension not installed: {exc}")
 
-        return _nastran_rs.run_sol103(model, dense_threshold=self.dense_threshold)
+        return coleus.run_sol103(model, dense_threshold=self.dense_threshold)
 
 
 def max_principal_angle_rad(

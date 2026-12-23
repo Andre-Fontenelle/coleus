@@ -1,4 +1,4 @@
-r"""Phase 4 `server.py` integration with the Rust core (`_nastran_rs`).
+r"""Phase 4 `server.py` integration with the Rust core (`coleus`).
 
 1. Backend selector: Python stays the default; Rust <= 500 DOFs runs Diagnostic mode
    (educational inspector + Rust eigen-solution, cross-checked); larger models run
@@ -26,7 +26,7 @@ import sol103_beam as sol
 
 pytestmark = pytest.mark.rust_only
 
-_nastran_rs = pytest.importorskip("_nastran_rs")
+coleus = pytest.importorskip("coleus")
 fastapi_testclient = pytest.importorskip("fastapi.testclient")
 
 import server  # noqa: E402
@@ -147,7 +147,7 @@ def test_p4_rust_solves_are_serialized_through_one_worker_lock(monkeypatch) -> N
     active = 0
     peak = 0
     guard = threading.Lock()
-    real = _nastran_rs.run_sol103
+    real = coleus.run_sol103
 
     def instrumented(*args, **kwargs):
         nonlocal active, peak
@@ -163,9 +163,9 @@ def test_p4_rust_solves_are_serialized_through_one_worker_lock(monkeypatch) -> N
 
     class Proxy:
         def __getattr__(self, name):
-            return instrumented if name == "run_sol103" else getattr(_nastran_rs, name)
+            return instrumented if name == "run_sol103" else getattr(coleus, name)
 
-    monkeypatch.setattr(server, "_nastran_rs", Proxy())
+    monkeypatch.setattr(server, "coleus", Proxy())
     codes = []
 
     def fire():
@@ -249,11 +249,10 @@ def test_p4_downloads_in_every_format(tmp_path) -> None:
         assert "phi_g.npy" in zf.namelist()
     npz = np.load(tmp_path / "x.npz")
     np.testing.assert_array_equal(npz["phi_g"], res.phi_g)
-    import nastran_io
 
-    np.testing.assert_array_equal(nastran_io.read_flat_binary(tmp_path / "x.bin")["eigenvalues"], res.eigenvalues)
+    np.testing.assert_array_equal(coleus.io.read_flat_binary(tmp_path / "x.bin")["eigenvalues"], res.eigenvalues)
     pytest.importorskip("h5py")
-    np.testing.assert_array_equal(nastran_io.read_hdf5(tmp_path / "x.h5")[1]["phi_g"], res.phi_g)
+    np.testing.assert_array_equal(coleus.io.read_hdf5(tmp_path / "x.h5")[1]["phi_g"], res.phi_g)
     assert (tmp_path / "x.op2").read_bytes()[:12] == struct.pack("<3i", 4, 3, 4)
     assert client.get(f"/api/rust/runs/{data['run_id']}/download/xls").status_code == 404
 
@@ -269,8 +268,8 @@ def test_p4_dual_mode_300_to_700_dof_shared_invariants(n_elem: int) -> None:
     assert 300 <= 6 * (n_elem + 1) <= 700
 
     py = sol.run_sol103(model)
-    dense = _nastran_rs.run_sol103(model, dense_threshold=1_000_000, diagnostic=True)
-    sparse = _nastran_rs.run_sol103(model, dense_threshold=0)
+    dense = coleus.run_sol103(model, dense_threshold=1_000_000, diagnostic=True)
+    sparse = coleus.run_sol103(model, dense_threshold=0)
     assert "Lanczos" in sparse.solver_used and "Lanczos" not in dense.solver_used
 
     lam_p = np.asarray(py.read.eigenvalues)

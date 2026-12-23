@@ -1,6 +1,6 @@
 # Phase 5 release packaging (RUST_SOL103_IMPLEMENTATION_PLAN.md §5, Phase 5).
 #
-# Builds, audits and tests the core wheel `nastran-rs` (pure Rust + vendored Apache-2.0
+# Builds, audits and tests the core wheel `coleus` (pure Rust + vendored Apache-2.0
 # METIS, `abi3-py310`, so one wheel per platform covers CPython 3.10+), plus an sdist.
 #
 # Wheels are uploaded as workflow artifacts only. Nothing here publishes to PyPI or creates
@@ -88,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --force-reinstall --no-deps dist/*.whl
-          python -c "import _nastran_rs; print('_nastran_rs', _nastran_rs.__file__)"
+          python -c "import coleus; print('coleus', coleus.__file__)"
           python -m pytest -q --backend=both
 
       - uses: actions/upload-artifact@v4

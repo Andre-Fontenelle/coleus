@@ -1,17 +1,17 @@
 # Reduced-basis sweeps over material properties
 
-`RustModel.sweep` finds the modes for a grid of values of one or two material properties, using a
+`Model.sweep` finds the modes for a grid of values of one or two material properties, using a
 few full solves instead of one per point.
 
 ```python
-import _nastran_rs, nastran_viewer
+import coleus
 
-model = _nastran_rs.read_bdf_file("wing.bdf")
+model = coleus.read_bdf_file("wing.bdf")
 sweep = model.sweep({"MAT1 1": {"E": (7e9, 7e11), "G": (2.6e9, 2.6e11)}}, points=9)
 
 sweep.frequencies_hz                  # (9, 9, number of modes)
-result = sweep.result(4, 7)           # the normal RustSol103Result of a point
-nastran_viewer.show(sweep)            # charts of all points, with the mode shapes in 3D
+result = sweep.result(4, 7)           # the normal Sol103Result of a point
+coleus.viewer.show(sweep)            # charts of all points, with the mode shapes in 3D
 ```
 
 - **Properties**: any one or two numbers on `MAT1` or `MAT8` cards, of the same material or not:
@@ -24,8 +24,8 @@ nastran_viewer.show(sweep)            # charts of all points, with the mode shap
 - **`settings`** are those of `solve`, such as `{"modes": 30}`. **`subcase`** picks one if the deck
   has several.
 
-`nastran_viewer.save_sweep(sweep, folder)` keeps what the page shows, without strain energies and
-other results. `nastran_viewer.show(folder)` or `python -m nastran_viewer folder` opens it again.
+`coleus.viewer.save_sweep(sweep, folder)` keeps what the page shows, without strain energies and
+other results. `coleus.viewer.show(folder)` or `python -m coleus.viewer folder` opens it again.
 
 Code: `rust/crates/nastran-sol103/src/sweep.rs`; tests: `rust/crates/nastran-cli/tests/material_sweep.rs`
 and `tests/test_viewer.py`.

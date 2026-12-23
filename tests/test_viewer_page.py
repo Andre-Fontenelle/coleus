@@ -15,10 +15,9 @@ import pytest
 
 pytestmark = pytest.mark.rust_only
 
-_nastran_rs = pytest.importorskip("_nastran_rs")
+coleus = pytest.importorskip("coleus")
 playwright = pytest.importorskip("playwright.sync_api", reason="the tests of the viewer's page need Playwright")
 
-import nastran_viewer  # noqa: E402
 from tests.test_viewer import CUBE, DECKS, UNFINISHED, UNSTABLE, WITHOUT_MASS, get, post, wait_for_solve  # noqa: E402
 
 NONE = 0xFFFFFFFF
@@ -56,7 +55,7 @@ def show(browser) -> Iterator[Callable[..., Page]]:
 
     def open_page(results: object = None, *, beside: Page = None) -> Page:
         if beside is None:
-            viewers.append(nastran_viewer.show(results, block=False, open_browser=False))
+            viewers.append(coleus.viewer.show(results, block=False, open_browser=False))
         url = viewers[-1].url
         contexts.append(browser.new_context(viewport={"width": 1100, "height": 700}, reduced_motion="reduce"))
         page = contexts[-1].new_page()
@@ -154,7 +153,7 @@ def info(page: Page) -> dict[str, Any]:
 # --- what the panel shows -----------------------------------------------------------------------
 
 def shells_sweep(**options: Any) -> object:
-    model = _nastran_rs.read_bdf_str(SHELLS)
+    model = coleus.read_bdf_str(SHELLS)
     return model.sweep({"MAT1 1": {"E": (2e10, 2e11)}}, **{"points": 3, "subcase": 1, **options})
 
 
@@ -176,7 +175,7 @@ def test_element_panel_follows_the_point_of_a_sweep(show) -> None:
 # property of the other run, and nothing else on the page shows that value.
 def test_element_panel_follows_the_subcase(show) -> None:
     thick = SHELLS.replace("PSHELL,11,1,.01", "PSHELL,11,1,.05")
-    runs = [_nastran_rs.run_bdf_str(deck)[0] for deck in (SHELLS, thick)]
+    runs = [coleus.run_bdf_str(deck)[0] for deck in (SHELLS, thick)]
     page = show(runs)
     select(page, "CQUAD4 #101")
     assert panel(page)["PSHELL #11 T"] == "0.01"
@@ -225,7 +224,7 @@ def test_long_ids_are_shown_in_full(show) -> None:
     ]:
         assert deck.count(old) == 1
         deck = deck.replace(old, new)
-    page = show(_nastran_rs.read_bdf_str(deck))
+    page = show(coleus.read_bdf_str(deck))
     select(page, "RBE3 #21")
     assert panel(page)["Element REFGRID"] == "12345678"
     select(page, "CBAR #1")
@@ -238,7 +237,7 @@ def test_long_ids_are_shown_in_full(show) -> None:
 # was solved, not if there is a mode.
 def test_elements_can_be_selected_without_modes(show) -> None:
     deck = SHELLS.replace("EIGRL,1,,,4", "EIGRL,1,.001,.002")
-    results = _nastran_rs.run_bdf_str(deck)[:1]
+    results = coleus.run_bdf_str(deck)[:1]
     assert results[0].result.n_modes == 0
     page = show(results)
     select(page, "CQUAD4 #101")
@@ -258,7 +257,7 @@ def set_value(page: Page, command: str, card: str, name: str, value: str) -> Non
 # frequencies with the new mode shapes, and said nothing. Cause: modes are asked for by number, whatever results the
 # server has by then.
 def test_page_notices_that_another_one_solved(show) -> None:
-    first = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    first = show(coleus.run_bdf_str(SHELLS)[:1])
     second = show(beside=first)
     choose(second, "Solve settings", "Mass factor (WTMASS)")
     enter(second, "4")
@@ -278,7 +277,7 @@ def test_page_notices_that_another_one_solved(show) -> None:
 # on one viewer, or one that was opened again while the old one is still there. The next solve was then of another
 # model than intended. Cause: a page sends all settings it knows of, and these replace those on the server.
 def test_edit_does_not_discard_that_of_another_page(show) -> None:
-    first = show(_nastran_rs.read_bdf_str(SHELLS))
+    first = show(coleus.read_bdf_str(SHELLS))
     second = show(beside=first)
     set_value(second, "Edit property", "PSHELL #11", "T", ".07")
     set_value(first, "Edit material", "MAT1 #1", "RHO", "2800")
@@ -295,7 +294,7 @@ def test_edit_does_not_discard_that_of_another_page(show) -> None:
 # V4, for the fix: this passed before it too. The server has new results up to 300 ms before the page that solved
 # hears of it. What the page asks for in that time is out of date, which is not worth an error.
 def test_own_solve_never_gives_an_error(show) -> None:
-    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    page = show(coleus.run_bdf_str(SHELLS)[:1])
     set_value(page, "Edit material", "MAT1 #1", "E", "28e10")
     close_palette(page)
     # Tell the page that the solve is still running, until it is let go.
@@ -333,7 +332,7 @@ def set_value_while_solving(page: Page) -> None:
 # the next edit also from the server. The window is short; here the mesh is kept back to be in it. Cause: `showModel`
 # put the state from before the wait over the one from the edit.
 def test_edit_while_results_are_loaded_is_kept(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page = show(coleus.read_bdf_str(SHELLS))
     page.evaluate("""() => {
         const { fetch } = window;
         window.held = [];
@@ -399,7 +398,7 @@ def test_going_to_an_id_works_after_a_reload_of_an_animated_model(show, tmp_path
 # the old property. Trigger: assign a property to an element inside a block, and hide the rest: nothing was drawn,
 # though the list said that the group has 1 element. Cause: the faces were only worked out again by the next solve.
 def test_reassigned_solid_is_drawn_when_the_others_are_hidden(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(CUBE))
+    page = show(coleus.read_bdf_str(CUBE))
     page.locator("input[name=grouping][value=property]").check(force=True)
     select(page, "CHEXA #14")
     assert panel(page)["Not drawn"] == "inside the model"
@@ -432,7 +431,7 @@ def test_reassigned_solid_is_drawn_when_the_others_are_hidden(show) -> None:
 # V8, medium; reviewers' A10. The list of values of a MAT1 with a blank NU showed NU as if it were on the card, and G,
 # which is on it, as "auto", which is the opposite of the file.
 def test_the_blank_constant_of_a_material_is_the_one_marked_auto(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS.replace("MAT1,1,7.+10,,.33", "MAT1,1,7.+10,2.7+10,")))
+    page = show(coleus.read_bdf_str(SHELLS.replace("MAT1,1,7.+10,,.33", "MAT1,1,7.+10,2.7+10,")))
     choose(page, "Edit material", "MAT1 #1")
     page.locator("#commands .title", has_text=re.compile("^NU$")).wait_for()
     rows = dict(page.evaluate("[...document.querySelectorAll('#commands [role=option]')].filter((r) => r.children.length > 1).map((r) => [...r.children].slice(0, 2).map((c) => c.textContent))"))
@@ -442,7 +441,7 @@ def test_the_blank_constant_of_a_material_is_the_one_marked_auto(show) -> None:
 # V8, for the fix: this passed before it too. A copy has all three constants, whichever of them was blank.
 @pytest.mark.parametrize("card", ["7.+10,2.7+10,", ",2.7+10,.3"])
 def test_copy_of_a_material_keeps_the_blank_constant(show, card) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS.replace("MAT1,1,7.+10,,.33", f"MAT1,1,{card}")))
+    page = show(coleus.read_bdf_str(SHELLS.replace("MAT1,1,7.+10,,.33", f"MAT1,1,{card}")))
     choose(page, "Add material", "Copy MAT1 #1")
     enter(page, "7")
     copy = info(page)["model"]["settings"]["cards"]["MAT1 7"]
@@ -454,7 +453,7 @@ def test_copy_of_a_material_keeps_the_blank_constant(show, card) -> None:
 # V17, low; reviewers' A15. MID4 of a PSHELL was dropped without notice when the property was copied. The original is
 # refused by the solver, as it does not support MID4, while the copy was solved as if there were no coupling.
 def test_copy_of_a_shell_property_keeps_mid4(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS.replace("PSHELL,11,1,.01,1,,1", "PSHELL,11,1,.01,1,,1,,\n,,,1")))
+    page = show(coleus.read_bdf_str(SHELLS.replace("PSHELL,11,1,.01,1,,1", "PSHELL,11,1,.01,1,,1,,\n,,,1")))
     choose(page, "Add property", "Copy PSHELL #11")
     enter(page, "20")
     assert info(page)["model"]["settings"]["cards"]["PSHELL 20"].get("MID4") == 1
@@ -463,7 +462,7 @@ def test_copy_of_a_shell_property_keeps_mid4(show) -> None:
 # V18, low; reviewers' F3 + A19. For a model without mass, the checks gave a center of gravity at 0, 0, 0, and it was
 # drawn there on the model.
 def test_no_center_of_gravity_without_mass(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(WITHOUT_MASS))
+    page = show(coleus.read_bdf_str(WITHOUT_MASS))
     choose(page, "Model checks")
     settled(page)
     text = page.locator("#checks-list").inner_text()
@@ -478,7 +477,7 @@ def test_no_center_of_gravity_without_mass(show) -> None:
 # "No strain energy" for all elements, so that nothing told that the model is unstable. Trigger: a negative
 # stiffness. Cause: the page did not get the flag that the solver sets.
 def test_unstable_modes_are_marked(show) -> None:
-    page = show(_nastran_rs.run_bdf_str(UNSTABLE))
+    page = show(coleus.run_bdf_str(UNSTABLE))
     texts = {
         "sidebar": page.locator("#mode-text").text_content(),
         "list": page.locator("#mode option").first.text_content(),
@@ -500,7 +499,7 @@ def test_unstable_modes_are_marked(show) -> None:
 # V9, medium; reviewers' A11. In a sweep, one unstable mode broke the bars of all modes in the Sensitivity tab: they
 # take the logarithm of the frequency, so that it had "NaN %" and the widths of all bars were NaN too.
 def test_sensitivities_with_an_unstable_mode(show) -> None:
-    model = _nastran_rs.read_bdf_str(UNSTABLE)
+    model = coleus.read_bdf_str(UNSTABLE)
     page = show(model.sweep({"MAT1 1": {"E": (6e10, 8e10)}}, points=3))
     assert state(page, "info.subcases[1].frequencies[0]") == 0
     page.locator("input[name=sweep-side][value=sensitivity]").check(force=True)
@@ -519,7 +518,7 @@ def test_sensitivities_with_an_unstable_mode(show) -> None:
 # cut off at the left: a mode at 0.73 Hz was on an axis from "65012" to "99404". Cause: with fewer than two round
 # values in the range, its ends were written out as they are.
 def test_ticks_of_a_narrow_frequency_range_fit(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS).sweep({"MAT1 1": {"E": (6e10, 8e10)}}, points=3, subcase=1, settings={"modes": 1}))
+    page = show(coleus.read_bdf_str(SHELLS).sweep({"MAT1 1": {"E": (6e10, 8e10)}}, points=3, subcase=1, settings={"modes": 1}))
     ticks = page.evaluate("""[...document.querySelectorAll("#sweep .plot")[0].querySelectorAll("text[text-anchor=end]")]
         .map((t) => [t.textContent, t.getBBox().x])""")
     f = [f for s in state(page, "info.subcases") for f in s["frequencies"]]
@@ -556,7 +555,7 @@ PIXEL = """async ([what, eid]) => {
 @pytest.mark.parametrize("what", ["copy", "gif"])
 @pytest.mark.parametrize("color", ["energy", "3"])
 def test_selection_does_not_change_the_colors_of_results_in_pictures(show, what, color) -> None:
-    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    page = show(coleus.run_bdf_str(SHELLS)[:1])
     page.select_option("#color", color)
     settled(page)
     select(page, "CQUAD4 #101")
@@ -569,7 +568,7 @@ def test_selection_does_not_change_the_colors_of_results_in_pictures(show, what,
 # V11, for the fix: this passed before it too. Among group colors the selection cannot be taken for a value, so a
 # picture keeps it, and so does the screen in any case.
 def test_selection_stays_on_the_screen_and_in_pictures_of_groups(show) -> None:
-    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    page = show(coleus.run_bdf_str(SHELLS)[:1])
     select(page, "CQUAD4 #101")
     marked = page.evaluate(PIXEL, ["copy", 101])
     page.click("#info button[aria-label='Clear selection']")
@@ -592,7 +591,7 @@ def refuse(route: Any) -> None:
 # drawn. The panel then gave the energy of the old mode as that of the new one, and a GIF got the wrong name.
 # Cause: the mode was changed before it was loaded, and not changed back.
 def test_page_goes_back_to_the_mode_that_is_drawn(show) -> None:
-    page = show(_nastran_rs.run_bdf_str(SHELLS)[2:])
+    page = show(coleus.run_bdf_str(SHELLS)[2:])
     page.select_option("#mode", "7")
     page.select_option("#color", "energy")
     settled(page)
@@ -611,7 +610,7 @@ def test_page_goes_back_to_the_mode_that_is_drawn(show) -> None:
 # V12, medium; reviewers' F2 + A18. The same for a subcase, and for a point of a sweep.
 @pytest.mark.parametrize("kind", ["subcase", "point"])
 def test_page_goes_back_to_the_subcase_that_is_drawn(show, kind) -> None:
-    page = show(shells_sweep() if kind == "point" else _nastran_rs.run_bdf_str(SHELLS))
+    page = show(shells_sweep() if kind == "point" else coleus.run_bdf_str(SHELLS))
     select(page, "CQUAD4 #101")
     before = state(page, "subcase"), page.locator("#mode-text").text_content(), panel(page)
     page.route(re.compile("/mode/"), refuse)
@@ -632,7 +631,7 @@ def test_page_goes_back_to_the_subcase_that_is_drawn(show, kind) -> None:
 # running.", though it was, which sends the user looking in the wrong place. Trigger: an error in the page itself, here
 # from an answer without what the page expects. Cause: a failed connection was told by the type of the error alone.
 def test_errors_of_the_page_are_not_taken_for_a_lost_server(show) -> None:
-    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    page = show(coleus.run_bdf_str(SHELLS)[:1])
     logged = []
     page.on("console", lambda m: logged.append(m.text) if m.type == "error" else None)
     page.evaluate("nastranViewer.state.meshes.clear()")
@@ -646,9 +645,9 @@ def test_errors_of_the_page_are_not_taken_for_a_lost_server(show) -> None:
 # V19, for the fix: this passed before it too. A server that is gone is still reported as such, also if it goes
 # while an answer is on its way.
 def test_a_lost_server_is_reported(show, monkeypatch) -> None:
-    from nastran_viewer._server import _Handler
+    from coleus.viewer._server import _Handler
 
-    page = show(_nastran_rs.run_bdf_str(SHELLS)[:1])
+    page = show(coleus.run_bdf_str(SHELLS)[:1])
     page.route(re.compile("/mode/"), lambda route: route.abort())
     page.click("#next-mode")
     settled(page)
@@ -687,7 +686,7 @@ def set_thickness(page: Page, value: str) -> None:
 # --- changes: U2, U3, U4, U5 ----------------------------------------------------------------------
 
 def test_changes_are_announced_listed_and_undone(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page = show(coleus.read_bdf_str(SHELLS))
     modified = page.locator("#modified")
     assert modified.is_hidden()
     set_thickness(page, ".02")
@@ -717,7 +716,7 @@ def test_changes_are_announced_listed_and_undone(show) -> None:
 
 
 def test_only_the_edited_card_is_called_changed(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page = show(coleus.read_bdf_str(SHELLS))
     choose(page, "Edit material", "MAT1 #1", "E")
     enter(page, "8.+10")
     close_palette(page)
@@ -726,7 +725,7 @@ def test_only_the_edited_card_is_called_changed(show) -> None:
 
 
 def test_assigning_says_how_many_elements_change(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page = show(coleus.read_bdf_str(SHELLS))
     of = page.evaluate("""() => { const { mesh: m } = nastranViewer.state; return Array.from(m.elem_ids, (id, e) => [id, m.properties[m.elem_prop[e]]?.[1]]); }""")
     have = sum(pid == 11 for _, pid in of)
     other = sum(pid == 12 for _, pid in of)
@@ -752,7 +751,7 @@ def test_reading_the_file_again_asks_first(show, tmp_path: Path) -> None:
 
 
 def test_changes_are_copied_as_python(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page = show(coleus.read_bdf_str(SHELLS))
     set_thickness(page, ".02")
     text = page.evaluate("""() => new Promise((resolve) => {
         navigator.clipboard.write = async ([item]) => resolve(await (await item.getType("text/plain")).text());
@@ -770,7 +769,7 @@ def test_changes_are_copied_as_python(show) -> None:
 # --- solves: U6, U14 ------------------------------------------------------------------------------
 
 def test_solve_and_its_settings_have_buttons_until_solved(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page = show(coleus.read_bdf_str(SHELLS))
     page.click("#solve-settings")
     choose(page, "Number of modes (ND)")
     enter(page, "2")
@@ -784,13 +783,13 @@ def test_solve_and_its_settings_have_buttons_until_solved(show) -> None:
 
 
 def test_deck_that_cannot_be_solved_says_why(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(UNFINISHED))
+    page = show(coleus.read_bdf_str(UNFINISHED))
     assert info(page)["model"]["error"] in page.locator("#not-solvable").inner_text()
     assert page.locator("#solve").is_hidden() and page.locator("#solve-settings").is_hidden()
 
 
 def test_clicking_a_solve_goes_back_to_it(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page = show(coleus.read_bdf_str(SHELLS))
     solve(page)
     first = page.locator("#mode-text").inner_text()
     set_thickness(page, ".02")
@@ -823,7 +822,7 @@ def test_clicking_a_solve_goes_back_to_it(show) -> None:
 # --- editing: U7, U8 ------------------------------------------------------------------------------
 
 def test_card_headings_lead_to_their_values(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page = show(coleus.read_bdf_str(SHELLS))
     select(page, "CQUAD4 #101")
     number = page.evaluate("nastranViewer.state.groups.property.groups.find((g) => g.name === 'PSHELL #11').count")
     assert page.locator("#info .users").first.inner_text() == f"used by {number} elements"
@@ -879,7 +878,7 @@ def test_pictures_say_what_they_show(show, tmp_path: Path) -> None:
 # --- groups and layout: U10, U11 ------------------------------------------------------------------
 
 def test_a_group_stands_out_while_it_is_pointed_at(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(SHELLS))
+    page = show(coleus.read_bdf_str(SHELLS))
     page.locator("input[name=grouping][value=property]").check(force=True)
     alphas = """() => {
         const { view, state } = nastranViewer, { groups, of } = state.groups.property, data = view.uniforms.uElem.value.image.data;
@@ -906,7 +905,7 @@ def test_a_group_stands_out_while_it_is_pointed_at(show) -> None:
 
 @pytest.mark.parametrize("size", [(900, 600), (700, 500), (600, 700)])
 def test_narrow_windows_leave_room_for_the_model(show, size) -> None:
-    page = show(_nastran_rs.run_bdf_str(SHELLS))
+    page = show(coleus.run_bdf_str(SHELLS))
     page.set_viewport_size({"width": size[0], "height": size[1]})
     choose(page, "Mode overview")
     settled(page)
@@ -939,7 +938,7 @@ def test_mode_and_track_are_told_apart(show) -> None:
 
 def test_problems_are_counted_and_link_to_their_elements(show) -> None:
     deck = "\n".join(line for line in CUBE.splitlines() if not line.startswith(("PSOLID", "MAT1")))
-    page = show(_nastran_rs.read_bdf_str(deck))
+    page = show(coleus.read_bdf_str(deck))
     warnings = json.loads(get(page.url + "api/0/checks")[2])["warnings"]
     more = [int(m[1]) for w in warnings if (m := re.match(r"(\d+) more elements", w))]
     assert more
@@ -953,7 +952,7 @@ def test_problems_are_counted_and_link_to_their_elements(show) -> None:
 
 
 def test_saved_sweep_says_why_there_are_no_values(show, tmp_path: Path) -> None:
-    nastran_viewer.save_sweep(shells_sweep(), tmp_path / "sweep")
+    coleus.viewer.save_sweep(shells_sweep(), tmp_path / "sweep")
     page = show(tmp_path / "sweep")
     select(page, "CQUAD4 #101")
     assert "saved sweep has no element values" in page.locator("#info").inner_text()
@@ -1002,7 +1001,7 @@ NODAL = """async () => {
 
 
 def test_nodal_line_is_drawn_where_the_displacement_is_zero(show) -> None:
-    page = show(_nastran_rs.run_bdf_str(_plate()))
+    page = show(coleus.run_bdf_str(_plate()))
     page.evaluate("nastranViewer.view.view([0, 0, 1], true)")
     page.select_option("#color", "2")
     page.locator("input[name=style][value=nodal]").check(force=True)
@@ -1069,7 +1068,7 @@ def test_solves_have_nodal_lines_of_their_own_while_they_are_listed(show) -> Non
     # A band across the plate has a property of its own, so that a change there moves the line of the third mode.
     deck = _plate(8).replace("PSHELL,1,1,.01,1", "PSHELL,1,1,.01,1\nPSHELL,2,1,.01,1")
     deck = re.sub(r"CQUAD4,(\d+),1,", lambda m: f"CQUAD4,{m[1]},{2 if int(m[1]) % 8 in (5, 6, 7, 0) else 1},", deck)
-    page = show(_nastran_rs.read_bdf_str(deck))
+    page = show(coleus.read_bdf_str(deck))
     solve(page)
     for thickness in (".02", ".005"):
         choose(page, "Edit property", "PSHELL #2", "T")
@@ -1120,7 +1119,7 @@ def test_solves_have_nodal_lines_of_their_own_while_they_are_listed(show) -> Non
 
 
 def test_solves_without_a_similar_mode_have_no_nodal_line(show) -> None:
-    page = show(_nastran_rs.read_bdf_str(_plate()))
+    page = show(coleus.read_bdf_str(_plate()))
     solve(page)
     choose(page, "Solve settings", "Number of modes (ND)")
     enter(page, "1")

@@ -1,9 +1,9 @@
-r"""Phase 4 output formats, progress and cancellation (`_nastran_rs`).
+r"""Phase 4 output formats, progress and cancellation (`coleus`).
 
 1. `.op2` written by Rust (`LAMA`, `OUGV1`, `OQG1`; multi-subcase, GRID + SPOINT) read back
    with pyNastran and compared value-by-value (single precision, as Nastran writes it).
-2. NPY directory, flat binary container (`nastran_io.read_flat_binary`) and HDF5
-   (`nastran_io.write_hdf5`, h5py) round-trip the in-memory result exactly.
+2. NPY directory, flat binary container (`coleus.io.read_flat_binary`) and HDF5
+   (`coleus.io.write_hdf5`, h5py) round-trip the in-memory result exactly.
 3. `.f06` file: eigenvalue summary + complete eigenvector table.
 4. Phase-boundary progress callbacks (run on the calling thread, GIL released between
    polls) and cooperative cancellation via `CancellationToken`, a raising callback, or a
@@ -17,11 +17,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-import nastran_io
 
 pytestmark = pytest.mark.rust_only
 
-_nastran_rs = pytest.importorskip("_nastran_rs")
+coleus = pytest.importorskip("coleus")
 
 DECK = """SOL 103
 CEND
@@ -61,7 +60,7 @@ ENDDATA
 
 @pytest.fixture(scope="module")
 def subcases():
-    scs = _nastran_rs.run_bdf_str(DECK)
+    scs = coleus.run_bdf_str(DECK)
     assert [sc.subcase_id for sc in scs] == [1, 2]
     return scs
 
@@ -85,7 +84,7 @@ def _pynastran_op2():
 def test_p4_op2_round_trips_through_pynastran(subcases, tmp_path: Path) -> None:
     OP2 = _pynastran_op2()
     path = tmp_path / "rust.op2"
-    _nastran_rs.write_op2_subcases(path, subcases)
+    coleus.write_op2_subcases(path, subcases)
     op2 = OP2(debug=False, log=None)
     op2.read_op2(str(path), build_dataframe=False)
 
@@ -150,10 +149,10 @@ def test_p4_npy_flat_binary_and_hdf5_round_trip_exactly(subcases, tmp_path: Path
 
     written = res.write_npy(tmp_path / "npy")
     assert len(written) >= len(names)
-    npy = nastran_io.read_npy_dir(tmp_path / "npy")
+    npy = coleus.io.read_npy_dir(tmp_path / "npy")
     assert np.load(tmp_path / "npy" / "phi_g.npy", mmap_mode="r").flags.f_contiguous
     res.write_binary(tmp_path / "r.bin")
-    flat = nastran_io.read_flat_binary(tmp_path / "r.bin")
+    flat = coleus.io.read_flat_binary(tmp_path / "r.bin")
     assert set(npy) == set(flat)
     for name, want in names.items():
         np.testing.assert_array_equal(npy[name], want, err_msg=f"npy {name}")
@@ -167,8 +166,8 @@ def test_p4_npy_flat_binary_and_hdf5_round_trip_exactly(subcases, tmp_path: Path
             blk = flat[f"{prefix}_values"][flat[f"{prefix}_offsets"][k] : flat[f"{prefix}_offsets"][k + 1]]
             np.testing.assert_array_equal(blk.reshape(res.n_modes, -1).T, table[int(eid)])
 
-    nastran_io.write_hdf5(subcases, tmp_path / "r.h5")
-    h5 = nastran_io.read_hdf5(tmp_path / "r.h5")
+    coleus.io.write_hdf5(subcases, tmp_path / "r.h5")
+    h5 = coleus.io.read_hdf5(tmp_path / "r.h5")
     assert sorted(h5) == [1, 2]
     for sc in subcases:
         d = h5[sc.subcase_id]
@@ -203,7 +202,7 @@ def test_p4_progress_callback_reports_every_step_on_the_calling_thread() -> None
         assert threading.get_ident() == caller
         events.append((step, phase, detail, fraction))
 
-    scs = _nastran_rs.run_bdf_str(DECK, progress=progress)
+    scs = coleus.run_bdf_str(DECK, progress=progress)
     assert len(scs) == 2
     assert {e[0] for e in events} >= set(range(1, 13))
     fr = [e[3] for e in events]
@@ -217,7 +216,7 @@ def test_p4_cancellation_via_token_callback_error_and_precancelled_token() -> No
     # (a) Token cancelled from the progress callback at Step 6. Python callbacks are delivered
     # asynchronously (the calling thread polls every <= 50 ms), so the worker may already be a
     # few phase boundaries further on; it must still stop before finishing the run.
-    tok = _nastran_rs.CancellationToken()
+    tok = coleus.CancellationToken()
     seen = []
 
     def cancel_at_6(step, phase, detail, fraction):
@@ -225,8 +224,8 @@ def test_p4_cancellation_via_token_callback_error_and_precancelled_token() -> No
         if step == 6:
             tok.cancel()
 
-    with pytest.raises(_nastran_rs.SolveCancelled):
-        _nastran_rs.run_bdf_str(deck, progress=cancel_at_6, cancel_token=tok)
+    with pytest.raises(coleus.SolveCancelled):
+        coleus.run_bdf_str(deck, progress=cancel_at_6, cancel_token=tok)
     assert tok.cancelled and 6 in seen
 
     # (b) A raising callback cancels the solve and its exception propagates unchanged.
@@ -238,13 +237,13 @@ def test_p4_cancellation_via_token_callback_error_and_precancelled_token() -> No
             raise Boom("stop here")
 
     with pytest.raises(Boom, match="stop here"):
-        _nastran_rs.run_bdf_str(deck, progress=boom)
+        coleus.run_bdf_str(deck, progress=boom)
 
     # (c) Pre-cancelled token: nothing runs.
-    tok2 = _nastran_rs.CancellationToken()
+    tok2 = coleus.CancellationToken()
     tok2.cancel()
-    with pytest.raises(_nastran_rs.SolveCancelled):
-        _nastran_rs.run_bdf_str(deck, cancel_token=tok2)
+    with pytest.raises(coleus.SolveCancelled):
+        coleus.run_bdf_str(deck, cancel_token=tok2)
 
 
 def test_p4_cancel_from_another_thread_and_gil_is_released() -> None:
@@ -272,7 +271,7 @@ def test_p4_cancel_from_another_thread_and_gil_is_released() -> None:
     lines.append("ENDDATA")
     deck = "\n".join(lines) + "\n"
 
-    tok = _nastran_rs.CancellationToken()
+    tok = coleus.CancellationToken()
     started = threading.Event()
     outcome = {}
 
@@ -281,7 +280,7 @@ def test_p4_cancel_from_another_thread_and_gil_is_released() -> None:
 
     def worker():
         try:
-            outcome["result"] = _nastran_rs.run_bdf_str(deck, dense_threshold=0, progress=progress, cancel_token=tok)
+            outcome["result"] = coleus.run_bdf_str(deck, dense_threshold=0, progress=progress, cancel_token=tok)
         except BaseException as exc:  # noqa: BLE001
             outcome["error"] = exc
 
@@ -295,4 +294,4 @@ def test_p4_cancel_from_another_thread_and_gil_is_released() -> None:
     t.join(120)
     assert not t.is_alive()
     assert ticks > 0
-    assert isinstance(outcome.get("error"), _nastran_rs.SolveCancelled), outcome
+    assert isinstance(outcome.get("error"), coleus.SolveCancelled), outcome

@@ -2,7 +2,7 @@
 //! binary container, and MSC-style 32-bit `.op2` (`LAMA` + `OUGV1` + `OQG1`).
 //!
 //! HDF5 is deliberately not written here: it is produced on the Python side via `h5py`
-//! (see `nastran_io.py`) so the core wheel never links libhdf5.
+//! (see `python/coleus/io.py`) so the core wheel never links libhdf5.
 
 pub mod flatbin;
 pub mod npy;

@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "PyO3 + rust-numpy thin Python extension frontend (_nastran_rs)."
+description = "PyO3 + rust-numpy thin Python extension frontend (coleus._core)."
 
 [lib]
-name = "_nastran_rs"
+name = "_core"
 crate-type = ["cdylib", "rlib"]
 
 [features]

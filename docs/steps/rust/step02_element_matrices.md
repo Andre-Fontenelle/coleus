@@ -67,28 +67,14 @@ Implemented in [`shell.rs`](../../../rust/crates/nastran-elements/src/shell.rs):
 - **Composites (`PCOMP` + `MAT8`) & `PSHELL` `MID2`**: Integrates ply-by-ply stiffness and through-thickness mass moments $(\mu_0, \mu_1, \mu_2)$ so unsymmetric laminates and `ZOFFS` couple translational and rotational inertia; `PSHELL` bending stress recovery uses `MID2` when specified.
 - **Anisotropic shells (`MAT2`)**: $G$ is used as given for `MID1`, `MID2` and plies. It may have zero stiffness in some directions, but not negative. As `MID3`, `G11`, `G12` and `G22` are the transverse shear moduli $[\tau_{zx}, \tau_{yz}]$, and the other terms must be zero.
 - **Laminate transverse shear**: `laminate_shear` takes the shear stress through the plies from equilibrium, $S_i(z) = \int_z Q_{ii} z\,dz$ about the neutral plane, and the stiffness from its energy, $F_{ij} = \int \frac{S_i S_j}{(EI)_i (EI)_j} (G^{-1})_{ij}\,dz$. Plies carry shear in series, so a soft core governs. A single material gives $\frac{5}{6} G t$.
-- **Kirchhoff transverse-shear limit**: When `PSHELL` leaves `MID3` blank (or a `PCOMP` ply lacks `G1Z`/`G2Z`, or is of `MAT2`, which has no transverse shear moduli), transverse shear uses calibrated rigid-shear penalties (preventing both shear locking on `CTRIA3` and round-off amplification on fine `CQUAD4` plates).
+- **Residual bending flexibility (`CQUAD4`)**: `q4_shear_stiffness` puts MacNeal's correction in series with the transverse shear, $(K_s^{-1} + Z)^{-1}$, on the four MITC4 tying modes. The average shear along each direction gets $L^2 / 12 D$ (on a rectangle). The difference between opposite edges, which carries twist, gets `TWIST_SHARE` = 0.025 of it, with the side across in place of $L$. One element then bends as a cantilever beam, and coarse meshes match MSC ([comparison](../../msc_sol103_comparison.md)).
+- **Kirchhoff transverse-shear limit**: When `PSHELL` leaves `MID3` blank (or a `PCOMP` ply lacks `G1Z`/`G2Z`, or is of `MAT2`, which has no transverse shear moduli), the section is rigid in shear. `CQUAD4` keeps only the residual bending flexibility, and `CTRIA3` the thin limit of its stabilization. This prevents both shear locking on `CTRIA3` and round-off amplification on fine `CQUAD4` plates.
 
 ```rust
-// rust/crates/nastran-elements/src/shell.rs
-match sec.ds {
-    Some(g) => {
-        let f = match stenberg_h2 {
-            Some(h2) => sec.t * sec.t / (sec.t * sec.t + MITC3_STENBERG_ALPHA * h2),
-            None => 1.0,
-        };
-        for i in 0..2 {
-            for j in 0..2 {
-                ds.set(i, j, f * g[i][j]);
-            }
-        }
-    }
-    None => {
-        let dmax = sec.d[0][0].max(sec.d[1][1]).max(1e-300);
-        let pen = 1e3 * 12.0 * dmax / area.max(1e-300);
-        ds.set(0, 0, pen);
-        ds.set(1, 1, pen);
-    }
+// rust/crates/nastran-elements/src/shell.rs, q4_shear_stiffness
+if d_natural > 0.0 {
+    z[dir] = 1.0 / (3.0 * area * d_natural);
+    z[2 + dir] = 3.0 * TWIST_SHARE * side2(1 - dir) / side2(dir) * z[dir];
 }
 ```
 

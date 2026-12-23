@@ -5,6 +5,10 @@
 **Scope:** eight public SOL 103 decks with published MSC Nastran `.f06` outputs
 **Update, 2026-12-23:** two composite decks added (AGARD wing and ESP plate), run on `6502b4f` plus the uncommitted MAT2/MAT9 work. Findings 5 to 7 are new. The fixes for findings 5 and 6 are now in the source, see "After the two fixes".
 
+**Update, 2026-12-23 (second set):** 37 more MSC runs and 6 Simcenter/NX runs, on `c81da9e`. See "Second reference set".
+
+**Update, 2026-12-23 (`CQUAD4` bending):** findings 3 and 8 are fixed in the source. See "After the residual bending fix" for the current numbers; the tables before it are kept as history.
+
 ## Summary
 
 - The four truss, bar and beam decks match MSC to every digit printed in the `.f06`.
@@ -13,7 +17,7 @@
 - A shell model with one `CQUAD4` per bending span is 12.4% high on its first mode. The audit fixes did not change this. MacNeal's published correction reduces it to 0.4%.
 - With that correction, all ten flexible rod modes come within 0.15% of MSC.
 - The AGARD wing is 0% to 4.5% high and the thick ESP composite plate up to 75% high. Three missing `CQUAD4`/`PCOMP` terms explain nearly all of it (findings 5 to 7).
-- With all three in a scratch build, the ESP plate and the bolted deck match MSC within 0.03%, and the wing within 1.1%. **The first two are now in the source** (laminate shear, curvature modes). The third, residual bending flexibility, is not.
+- With all three in a scratch build, the ESP plate and the bolted deck match MSC within 0.03%, and the wing within 1.1%. **The first two are now in the source** (laminate shear, curvature modes). The third, residual bending flexibility, is now in too, in a better form: see "After the residual bending fix".
 
 ## Reference decks
 
@@ -115,7 +119,7 @@ Audit round 2 did not address this. The same masses and the same shift are still
 
 **Proposed fix:** ignore rounding-level masses when computing `lam_diag_max`, and add a regression test with a tiny rotational mass. A temporary copy that ignored masses below `1e-20` of the largest one solved both models with no manual shift, with a `VERIFIED` count and the same frequencies. The largest remaining ratio was still 1.1e22, so the cutoff needs care: rotational and translational masses have different units.
 
-### 2. Thin-skin modes are missing the bending correction (open)
+### 2. Thin-skin modes are missing the bending correction (mostly fixed; mode 8 open)
 
 Rigid rod modes 8 to 10 are local ripples in the 12-micron skin (`PSHELL` 10011). "Corrected" uses the residual bending flexibility in finding 3. Values are in Hz.
 
@@ -131,7 +135,7 @@ Without the correction, modes 8 to 10 do not pair with MSC by shape. Mode 8 is s
 
 Drilling stiffness was first suspected, because `K6ROT = 1` also lowers these modes (226.4, 276.9 and 280.0 Hz). With the correction in place, `K6ROT = 1` makes both rod models worse: rigid rod mode 8 drops to 176.9 Hz and flexible rod mode 10 is lost. These results give no reason to change the default drilling stiffness.
 
-### 3. Coarse `CQUAD4` bending is stiffer than MSC (formulation difference)
+### 3. Coarse `CQUAD4` bending is stiffer than MSC (fixed)
 
 The bolted deck has one quad across each bending span. The mass matrix matches MSC, so the difference is in stiffness.
 
@@ -267,15 +271,153 @@ A distorted mesh of the same plate also converges.
 
 The results with all three terms came from a temporary copy of the solver.
 
+## Second reference set
+
+Added 2026-12-23, solver at `c81da9e`. The files and a repeatable harness are in `local_models/reference/` (ignored by git). `_harness/cases.json` lists every deck and any edit made to it.
+
+```bash
+.venv/bin/python local_models/reference/_harness/run.py istar pcrm9
+```
+
+With no names it runs all 49 cases, including the shell decks of the first set. Set `CLI` to compare another build.
+
+Errors are absolute frequency errors against the `.f06`. Modes are paired by shape where the `.f06` prints shapes, otherwise by order. Rigid body modes are left out. "Corrected" is the test described in finding 8.
+
+| Case | Source | MSC version | Features | Modes | Median | Max | Corrected, max |
+|---|---|---|---|---|---|---|---|
+| `istar` | [Zenodo 7017137](https://zenodo.org/records/7017137), CC-BY | 2018.2.1 | DLR composite wing, 1,574 `PCOMP`, `RBE3` | 15 | 2.81% | 9.41% | 1.01% |
+| `pcrm9` | [Zenodo 6390714](https://zenodo.org/records/6390714), CC-BY | 2020 | Transport wing, `CQUAD4`, `CBEAM`, `RBE2`, `RBE3` | 30 | 0.14% | 12.22% | 13.55% |
+| `bscw` | [NASA AePW-2](https://nescacademy.nasa.gov/workshops/AePW2/public/BSCW/analystsInfo) | 2012.1 | 8 `CQUAD4`, `CELAS1`, `CONM2` | 20 | 5.34% | 26.87% | 30.87% |
+| `esp_wing` | EngineeringSketchPad | 2021.3 | 1,112 `CTRIA3`, `PCOMP` | 10 | 0.09% | 0.33% | 0.33% |
+| `pazy_delft_flex`, `_rigid` | [AePW3-LDWG](https://github.com/UM-A2SRL/AePW3-LDWG) | 2021.1 | Pazy wing, Delft version | 10 each | 0.05%, 0.07% | 0.61%, 5.83% | 0.51%, 5.87% |
+| `pazy_noskin_flex`, `_rigid` | AePW3-LDWG | 2017.1 | Pazy wing without skin | 10 each | 0.05%, 0.06% | 0.53%, 5.35% | 0.41%, 5.44% |
+| `mirror_v3`, `_v4` | [VehiclesAero](https://github.com/Joeli20/VehiclesAero) | 2019 FP1 | 52,938 and 44,329 grids | 5 each | 0.19%, 0.52% | 0.39%, 0.56% | Not run |
+| `placa2_vib`, `placa2`, `placa3_a`, `_b`, `_int` | [EUE](https://github.com/Yhnhex/EUE) | 2022.1 | Satellite trays, `CBUSH`, `RBE2` | 10 each | 2.59% to 7.10% | 7.32% to 9.48% | 2.13% to 9.93% |
+| `bandeja_inf` *, `bandeja_sup` * | EUE | 2022.1 | Trays with stiffeners | 10 each | 4.85%, 3.71% | 6.48%, 5.38% | 3.56%, 0.88% |
+| `microsat` * | EUE | 2022.1 | Full satellite, 3,951 grids | 10 | 2.85% | 7.37% | 1.86% |
+| `microsat100` * | EUE | 2022.1 | Same, first 100 modes, effective mass | 100 | 4.40% | 17.96% | 6.77% |
+| `viga2d` | EUE | 2022.1 | Shell tube | 10 | 0.02% | 0.81% | 0.10% |
+| `viga1d` *, `ejemplo22` * | EUE | 2022.1 | `CBAR`; `ejemplo22` is free-free | 10, 4 | 0.02%, 0.71% | 0.04%, 2.20% | - |
+| `viga2beam` | EUE | 2022.1 | `CBAR`, `RBE2`, `CONM2` | 10 | 0.00% | 0.00% | - |
+| `stiff_plate_I`, `_II` | [SPAD](https://github.com/zhaowei0566/SPAD), MIT | 2012.2 | `CTRIA3` plate with stiffener | 10 each | 0.23%, 0.24% | 0.35%, 0.39% | 0.35% (I) |
+| `kit_plate` | [KIT workbook 1](https://www.scc.kit.edu/scc/sw/msc/Nas102/prob01.pdf) | Not stated | 40 `CQUAD4` cantilever, `COUPMASS` | 5 | 1.27% | 2.02% | 2.03% |
+| `boom`, `boom455` | [RoboticArm](https://github.com/LorenzoSekules/RoboticArm) | 2022.2 | `CBEAM`, `COUPMASS`, effective mass | 10 each | 0.03% | 0.11%, 0.12% | - |
+| `blade000`, `025`, `050`, `100` | [DoubletLatticeMethod](https://github.com/kuhoon/DoubletLatticeMethod) | 2018.1 | `CBEAM`, `CONM1`, effective mass | 12 each | 0.00% | 0.00% | - |
+| `flutter103wing` | DoubletLatticeMethod | 2018.1 | `CBEAM`, `CONM2`, `RBE2` | 10 | 0.00% | 0.00% | - |
+| `tbeamode` | [NastranIOConvert](https://github.com/raiots/NastranIOConvert) | 2018.0 | `CBAR` | 10 | 0.00% | 0.00% | - |
+| `sixbar` | VehiclesAero | 2019 FP1 | `CROD` | 8 | 0.00% | 0.00% | - |
+| `ha144ds` | pyNastran | Not printed | MSC's HA144D aircraft, rigid body modes | 18 | 0.00% | 0.00% | - |
+| `cofe_noreduction` | NASTRAN_CoFE | 2018.2 | `CBAR`, `GRDSET` | 10 | 0.00% | 0.00% | - |
+
+\* Contains sections translated with approximate `J` and shear factors (`TUBE`, `BOX`, `I`, `I1`), so part of the error may come from the translation.
+
+The Simcenter/NX runs are a separate check, not MSC: `nx_pyyeti1`, `nx_pyyeti2`, `nx_bertin_anti` and `nx_bertin_sym` match to 0.00%, `nx_mae` within 0.09% and `nx_rover` within 0.63%.
+
+**Deck translations.** The harness rewrites cards the parser lacks, in a copy: `PBARL`, `PBEAML`, `CONM1` (only when it is an exact rigid mass), `EIGR` and `GRDSET`. For the boom, frequencies extrapolate to a shear factor near 6/7 instead of the 0.9 used, which accounts for its residual.
+
+**Licences.** Except where the table says otherwise, GitHub reports no standard licence for these repositories. Keep the files out of git.
+
+### 8. The coarse `CQUAD4` bending error is common (finding 3 confirmed, fixed)
+
+The first set had few decks that exposed this. Here it is the main error on ISTAR and on all the satellite decks, always on the high side.
+
+The text below describes the first test, before the fix. In a scratch copy, MacNeal's residual bending flexibility was put in series with the transverse shear of every `CQUAD4`, without the twist limit of equation 27. The mean error went from +4.1% to -0.5% on ISTAR, +3.2% to -0.9% on the satellite and +7.4% to -1.9% on `placa2`. The results are now mostly low, which is expected without the twist limit. It is not a finished fix: `bscw` and `placa3_a` get worse at their maximum.
+
+### 9. Drilling stiffness is weaker than MSC's (new, open)
+
+Mode 3 of `bscw` is in-plane rotation held only by drilling stiffness: it scales with the square root of `K6ROT`, and the neighbouring modes do not move. At `K6ROT = 100` the solver gives 107.8 Hz and MSC 126.9 Hz, so MSC's drilling stiffness is about 1.39 times ours on this mesh. One deck is not enough to fix the formula. Raising `K6ROT` to 139 on `mirror_v4` changes its modes by under 0.1%, so this does not explain that deck's -0.5%.
+
+### 10. Effective mass fractions use a different denominator
+
+These are the first MSC effective mass references. MSC divides by the mass left after constrained DOFs are removed (`A-SET RIGID BODY MASS MATRIX`). Dividing the solver's effective mass by total mass gives lower fractions: for `blade000` the ratio is 0.9241, which equals 0.879091 / 0.951292. After that scaling the four-digit fractions agree on `blade000` and `blade050`, and within 0.004 on `boom`. On the satellite the totals over 100 modes agree within 0.001, but single modes differ because close modes change order.
+
+### 11. Input that MSC accepts and the parser does not
+
+| Input | Decks | Effect here |
+|---|---|---|
+| `CONM2` or rigid element sharing an ID with another element | `bscw`, `ha144ds`, `pazy_delft_rigid` | Fatal 2101, duplicate element ID |
+| `AUTOSPC(NOPRINT)` with no `=` | `bscw` | Fatal 2101 |
+| Large-field `GRID` with the `*` in column 8 | `esp_wing` | Card skipped with a warning |
+
+### Not explained
+
+- `pazy_*_rigid` mode 8 is 5.4% to 5.8% low, with or without the correction. It is the same symptom as rigid rod mode 8 in finding 2, now on two more models.
+- `pcrm9` is within 0.3% up to mode 21, except mode 18 at -0.7%, then up to 12% off. Its `.f06` has no shapes, so some of those modes may be paired wrongly.
+- Both mirrors are 0.1% to 0.6% low.
+
+### Found but not used
+
+- Yhnhex/EUE `ejemplo2_m0`: massless bar with an undefined rotation. The solver stops with fatal 9137, which looks right.
+- DoubletLatticeMethod "coupled" blades: `CONM1` matrices that `CONM2` cannot represent. Needs real `CONM1` support.
+- SPAD 2019 plates: preloaded modes, which need differential stiffness.
+- Matran semispan wing: the main deck with the constraints is not published.
+- AePW3-LDWG Technion "Skin1" models: same first frequencies as the flexible and rigid rods above.
+- [HIRENASD](https://c3.ndc.nasa.gov/dashlink/resources/489): listed with a deck and `.f06`, but the site did not respond.
+
+## After the residual bending fix
+
+`CQUAD4` now has the residual bending flexibility in series with its transverse shear (`q4_shear_stiffness` in `shell.rs`). Median and maximum absolute error, in percent, old solver against new:
+
+| Case | Before, median / max | After, median / max |
+|---|---|---|
+| `istar` | 2.81 / 9.41 | 0.43 / 0.79 |
+| `placa2_vib` | 5.90 / 7.32 | 0.00 / 0.04 |
+| `placa2` | 7.10 / 9.48 | 0.16 / 0.22 |
+| `placa3_a` | 2.59 / 7.90 | 0.00 / 0.03 |
+| `placa3_b` | 6.29 / 8.26 | 0.00 / 0.29 |
+| `placa3_int` | 5.14 / 8.78 | 0.03 / 0.05 |
+| `bandeja_inf` | 4.85 / 6.48 | 0.20 / 0.48 |
+| `bandeja_sup` | 3.71 / 5.38 | 0.22 / 0.49 |
+| `microsat` | 2.85 / 7.37 | 0.04 / 0.08 |
+| `microsat100` | 4.40 / 17.96 | 0.02 / 0.45 |
+| `kit_plate` | 1.27 / 2.02 | 0.16 / 0.29 |
+| `bolted` | 6.34 / 11.85 | 0.05 / 0.11 |
+| `agard` | 0.60 / 1.21 | 0.07 / 0.25 |
+| `mixed` | 0.12 / 0.15 | 0.08 / 0.08 |
+| `esp_plate` | 0.00 / 0.01 | 0.00 / 0.00 |
+| `viga2d` | 0.02 / 0.81 | 0.03 / 0.08 |
+| `rod_flex` | 0.08 / 1.44 | 0.01 / 0.19 |
+| `rod_rigid` | 0.33 / 28.54 | 0.02 / 5.31 (mode 8) |
+| `pazy_delft_flex`, `pazy_noskin_flex` | 0.05 / 0.61, 0.05 / 0.53 | 0.02 / 0.17, 0.01 / 0.24 |
+| `pazy_delft_rigid`, `pazy_noskin_rigid` | 0.07 / 5.83, 0.06 / 5.35 | 0.02 / 5.85, 0.02 / 5.41 (mode 8) |
+| `bscw` | 5.34 / 26.87 | 0.00 / 15.04 (mode 3, finding 9; the others 0.30) |
+| `pcrm9` | 0.14 / 12.22 | 0.03 / 1.40 |
+| `nx_rover` (Simcenter/NX) | 0.17 / 0.63 | 0.00 / 0.00 |
+| `mirror_v3`, `mirror_v4` | 0.19 / 0.39, 0.52 / 0.56 | 0.22 / 0.43, 0.56 / 0.61 |
+
+Models without `CQUAD4` did not change.
+
+**The form used.** The MITC4 shear along each direction is split into its average and the difference between opposite edges.
+
+- The average gets the full residual flexibility, `L^2 / 12 D` on a rectangle, with `D` taken in the element's natural axes. Using the tangent direction instead was worse on the skewed AGARD wing (1.3% against 0.6% at the same twist share).
+- The difference, which carries twist, gets 0.025 of it, with the side *across* the direction in place of `L`. Using `L` itself, the bolted deck (aspect ratio 6 to 10) and the square-element decks wanted different shares, the conflict noted in finding 7. With the opposite side, one value suits all of them.
+
+**The value 0.025 is fitted, not taken from MSC documents.** It was chosen from 0.02 and 0.025 for this form, after a wider scan (0 to 0.04) of simpler ones. That `bscw` and the trays agree to about 0.01% on most modes suggests MSC does something equivalent.
+
+**Against theory.** The element still converges on regular, distorted, stretched and 45-degree skewed meshes. A one-element cantilever is now exact at zero Poisson's ratio. A coarse mesh with lumped mass can move away from theory, because the stiffness error used to offset part of the mass error:
+
+| Thin supported square plate, modes 1 and 2 | Before | After |
+|---|---|---|
+| 8 x 8, lumped mass | -1.28%, -0.72% | -1.83%, -2.50% |
+| 16 x 16, lumped mass | -0.37%, -0.23% | -0.60%, -0.79% |
+| 32 x 32, lumped mass | -0.11%, -0.07% | -0.20%, -0.25% |
+| 8 x 8, consistent mass | +1.28%, +5.85% | +0.72%, +3.95% |
+| 16 x 16, consistent mass | +0.27%, +1.36% | +0.04%, +0.80% |
+
+The guard `audit2_c18_rigid_shear_keeps_plate_accuracy` allowed 0.5% on the 16 x 16 lumped plate. It now allows 1%, and also checks consistent mass.
+
+**Found on the way.** A material sweep of a free model that asks for fewer modes than there are rigid body modes could fail to flag one as rigid. Fixed in `sweep.rs`.
+
 ## Coverage gaps
 
-- None of the MSC references include modal effective mass.
-- None are free-free models.
+- Effective mass and free-free models are now covered by the second set.
+- No solid-element (`CHEXA`, `CTETRA`) MSC deck beyond the mixed-element one.
 - Five more MSC or Simcenter pairs were found but need cards the parser lacks: `GRDSET`, `ASET`, `PBARL`, `PBEAML`, `CMASS1` and `PMASS`. The parser skips `GRDSET` and `ASET` with only a warning, which would silently change the model.
 
 ## Next steps
 
-1. Add MacNeal's residual bending flexibility to `CQUAD4` (finding 3). It has the largest gain left on coarse meshes, but the twist share needs a better basis than a fit.
-2. Find why rigid rod mode 8 stays 5.3% low with the correction.
-3. Add `GRDSET` and `ASET` support, which unlocks three more reference decks.
-4. Turn the comparison into a repeatable script. The scripts used here were temporary.
+1. Accept the inputs in finding 11.
+2. Find why mode 8 stays about 5% low on the rigid rod and both rigid-tip Pazy wings.
+3. Compare drilling stiffness on a second mesh before changing it (finding 9).
+4. Find why the two mirrors are 0.1% to 0.6% low.
+5. Add `GRDSET`, `ASET`, `PBARL`, `PBEAML` and `CONM1` support.

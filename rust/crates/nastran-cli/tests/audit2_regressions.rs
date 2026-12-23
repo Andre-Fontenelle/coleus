@@ -241,9 +241,11 @@ fn audit2_c18_rigid_shear_does_not_amplify_round_off() {
 
 /// AUDIT 2 FINDING C-18, guard on the fix: curing the round-off must not soften ordinary plates.
 ///
-/// - Location: `nastran-elements/src/shell.rs`, `RIGID_SHEAR_Q4`.
-/// - Background: a first version of the fix used a penalty 10 times smaller. It cured the
-///   round-off, but moved a supported 16x16 plate from 0.2 % to 1.3 % below theory.
+/// - Location: `nastran-elements/src/shell.rs`, `q4_shear_stiffness`.
+/// - Background: a first version of the fix used a penalty 10 times smaller, also in twist. It
+///   cured the round-off, but moved a supported 16x16 plate from 0.2 % to 1.3 % below theory.
+///   The residual bending flexibility now used, as in MSC, puts it 0.6 to 0.8 % below theory with
+///   lumped mass, and 0 to 0.8 % above with consistent mass (0.3 to 1.4 % above before).
 /// - Expected: thin simply supported plate, `f = pi / 2 (m^2 + n^2) sqrt(D / rho t)`.
 #[test]
 fn audit2_c18_rigid_shear_keeps_plate_accuracy() {
@@ -251,9 +253,28 @@ fn audit2_c18_rigid_shear_keeps_plate_accuracy() {
     let f1 = PI * (2.1e11f64 * 0.01f64.powi(3) / 12.0 / 0.91 / 78.5).sqrt();
     let edge = |i: usize, j: usize| if i == 0 || i == n || j == 0 || j == n { "1236" } else { "126" };
     let mesh = shell_mesh("CQUAD4", n, n, 1.0, 1.0, "", edge);
-    let r = solve(&deck("METHOD = 1\n", &format!("EIGRL,1,,,3\nMAT1,1,2.1+11,,.3,7850.\nPSHELL,1,1,.01,1\n{mesh}")), DEFAULT);
-    for (m, ratio) in [(0, 1.0), (1, 2.5), (2, 2.5)] {
-        assert_close(r.frequencies_hz[m], ratio * f1, 0.005, &format!("mode {}", m + 1));
+    for coupmass in [-1, 1] {
+        let bulk = format!("PARAM,COUPMASS,{coupmass}\nEIGRL,1,,,3\nMAT1,1,2.1+11,,.3,7850.\nPSHELL,1,1,.01,1\n{mesh}");
+        let r = solve(&deck("METHOD = 1\n", &bulk), DEFAULT);
+        for (m, ratio) in [(0, 1.0), (1, 2.5), (2, 2.5)] {
+            assert_close(r.frequencies_hz[m], ratio * f1, 0.01, &format!("COUPMASS {coupmass}, mode {}", m + 1));
+        }
+    }
+}
+
+/// Coarse cantilever plate against MSC/NASTRAN: 5 x 2 x 0.1 in, 10 x 4 `CQUAD4`, consistent mass.
+///
+/// - Source: MSC/NASTRAN 102 Exercise Workbook, Workshop 1. The frequencies are those it prints.
+/// - Guards the residual bending flexibility of `CQUAD4`; without it, mode 4 is 2 % high.
+#[test]
+fn msc_workbook_cantilever_plate() {
+    let mesh = shell_mesh("CQUAD4", 10, 4, 5.0, 2.0, "", |i, _| if i == 0 { "12345" } else { "" });
+    let bulk = format!(
+        "PARAM,COUPMASS,1\nPARAM,WTMASS,.00259\nEIGRL,1,,,5\nMAT1,1,3.+7,,.3,.282\nPSHELL,1,1,.1,1,,1\n{mesh}"
+    );
+    let r = solve(&deck("METHOD = 1\n", &bulk), DEFAULT);
+    for (m, msc) in [133.6996, 689.7916, 843.8915, 2212.030, 2379.052].into_iter().enumerate() {
+        assert_close(r.frequencies_hz[m], msc, 0.004, &format!("mode {}", m + 1));
     }
 }
 

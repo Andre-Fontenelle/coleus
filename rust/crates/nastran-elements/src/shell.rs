@@ -40,10 +40,16 @@
 //! `PCOMP` takes the shear stress through the plies from equilibrium, and the stiffness from its
 //! energy: see [`laminate_shear`]. Plies carry shear in series, so a soft core governs.
 //!
+//! `CQUAD4` adds MacNeal's residual bending flexibility in series with that stiffness: a bilinear
+//! element cannot bend with a curvature that varies along it, and is up to 4/3 too stiff in a mesh
+//! one element deep. It acts on the average shear of each direction. The difference between
+//! opposite edges, which carries twist, gets a small share ([`TWIST_SHARE`]). See
+//! `q4_shear_stiffness`.
+//!
 //! `PSHELL` with blank `MID3` (and `PCOMP` with any ply lacking `G1Z`/`G2Z`, or of `MAT2`) is rigid in
 //! transverse shear (Kirchhoff limit). A very large penalty would lock `CTRIA3` and amplify
 //! round-off, so a small shear flexibility is left:
-//! - `CQUAD4`: a penalty of `RIGID_SHEAR_Q4 * 12 D / h_i^2` along each local axis.
+//! - `CQUAD4`: the residual bending flexibility alone.
 //! - `CTRIA3`: `kappa G t^3 / (alpha h^2)`, the thin limit of the Lyly-Stenberg stabilization
 //!   used with a finite shear material.
 //!
@@ -71,10 +77,9 @@ pub const MITC3_STENBERG_ALPHA: f64 = 0.1;
 /// thin `CTRIA3`, `kappa G t^3 / (alpha h^2)`, into a multiple of `D` when `G` is infinite.
 const RIGID_SHEAR_T3: f64 = 3.5;
 
-/// Shear penalty of a `CQUAD4` that is rigid in shear, in units of `12 D / h^2`. Round-off grows
-/// with it: 1000 put errors of 10 % on fine strips. A factor of 1 is MacNeal's residual bending
-/// flexibility, which is a different plate element: it makes a supported 8x8 plate 3.5 % low.
-const RIGID_SHEAR_Q4: f64 = 10.0;
+/// Share of the residual bending flexibility of a `CQUAD4` that acts in twist. Fitted: it brings the
+/// MSC decks in `docs/msc_sol103_comparison.md` closest, over a range of 0 to 0.04.
+const TWIST_SHARE: f64 = 0.025;
 
 #[derive(Copy, Clone, Debug)]
 struct ShellMat {
@@ -632,19 +637,39 @@ fn section_matrix(sec: &ShellSection) -> DMat {
     c
 }
 
-/// Transverse shear stiffness for an element with squared size `h2[i]` along local axis `i`.
-/// `stenberg_h2` (largest edge squared) turns on the `CTRIA3` stabilization.
-fn shear_matrix(sec: &ShellSection, h2: [f64; 2], stenberg_h2: Option<f64>) -> DMat {
+/// Bending stiffness about the neutral plane, so that `ZOFFS` does not change it.
+fn neutral_bending(sec: &ShellSection) -> Q3 {
+    let mut d = sec.d;
+    let mat = |q: &Q3| DMat { rows: 3, cols: 3, data: q.concat() };
+    if is_positive_definite(&sec.a.concat(), 3) {
+        let b = mat(&sec.b);
+        if let Some(x) = lu_solve(&mat(&sec.a), &b) {
+            let r = b.transpose().matmul(&x);
+            for i in 0..3 {
+                for j in 0..3 {
+                    d[i][j] -= r.at(i, j);
+                }
+            }
+            return d;
+        }
+    }
+    for i in 0..3 {
+        if sec.a[i][i] > 0.0 {
+            d[i][i] -= sec.b[i][i] * sec.b[i][i] / sec.a[i][i];
+        }
+    }
+    d
+}
+
+/// Transverse shear stiffness of a `CTRIA3` with largest edge squared `h2`, stabilized.
+fn t3_shear_matrix(sec: &ShellSection, h2: f64) -> DMat {
     let mut ds = DMat::zeros(2, 2);
     if !sec.has_bending {
         return ds;
     }
     match sec.ds {
         Some(g) => {
-            let f = match stenberg_h2 {
-                Some(h2) => sec.t * sec.t / (sec.t * sec.t + MITC3_STENBERG_ALPHA * h2),
-                None => 1.0,
-            };
+            let f = sec.t * sec.t / (sec.t * sec.t + MITC3_STENBERG_ALPHA * h2);
             for i in 0..2 {
                 for j in 0..2 {
                     ds.set(i, j, f * g[i][j]);
@@ -652,15 +677,9 @@ fn shear_matrix(sec: &ShellSection, h2: [f64; 2], stenberg_h2: Option<f64>) -> D
             }
         }
         None => {
+            let d = neutral_bending(sec);
             for i in 0..2 {
-                // Bending stiffness about the neutral plane, so that ZOFFS does not change it.
-                let (a, b, d) = (sec.a[i][i], sec.b[i][i], sec.d[i][i]);
-                let d0 = if a > 0.0 { d - b * b / a } else { d };
-                let pen = match stenberg_h2 {
-                    Some(h2) => RIGID_SHEAR_T3 / MITC3_STENBERG_ALPHA * d0 / h2,
-                    None => RIGID_SHEAR_Q4 * 12.0 * d0 / h2[i],
-                };
-                ds.set(i, i, pen);
+                ds.set(i, i, RIGID_SHEAR_T3 / MITC3_STENBERG_ALPHA * d[i][i] / h2);
             }
         }
     }
@@ -726,8 +745,8 @@ fn inv2(j: &[[f64; 2]; 2]) -> ([[f64; 2]; 2], f64) {
     ([[j[1][1] / d, -j[0][1] / d], [-j[1][0] / d, j[0][0] / d]], d)
 }
 
-/// Strain rows at `(xi, eta)` for MITC4: `(bm, bb, bs (2 x 24), drill, detJ)`.
-fn q4_rows(xy: &[[f64; 2]], xi: f64, eta: f64) -> (PointB, DMat, f64) {
+/// Membrane, bending and drilling rows at `(xi, eta)`, and `detJ`.
+fn q4_rows(xy: &[[f64; 2]], xi: f64, eta: f64) -> (PointB, f64) {
     let (n, dxi, deta) = q4_shape(xi, eta);
     let j = q4_jac(xy, &dxi, &deta);
     let (ji, det) = inv2(&j);
@@ -738,27 +757,85 @@ fn q4_rows(xy: &[[f64; 2]], xi: f64, eta: f64) -> (PointB, DMat, f64) {
         dny[i] = ji[1][0] * dxi[i] + ji[1][1] * deta[i];
     }
     let pb = membrane_bending_rows(&n, &dnx, &dny);
-    // MITC4 tying: e_xi at A(0,+1), C(0,-1); e_eta at B(+1,0), D(-1,0)
-    let tie_xi = |e: f64| {
-        let (nn, dx, de) = q4_shape(0.0, e);
-        let jj = q4_jac(xy, &dx, &de);
-        covariant_shear_row(&nn, &dx, jj[0][0], jj[0][1])
+    (pb, det)
+}
+
+/// MITC4 transverse shear rows `(4 x 24)`. With `e_xi` tied at `A(0, 1)`, `C(0, -1)` and `e_eta` at
+/// `B(1, 0)`, `D(-1, 0)`: the averages `(A + C) / 2`, `(B + D) / 2`, then the half differences
+/// `(A - C) / 2`, `(B - D) / 2`. Inside the element, `e_xi = b0 + eta b2` and `e_eta = b1 + xi b3`.
+fn q4_shear_modes(xy: &[[f64; 2]]) -> DMat {
+    let tie = |xi: f64, eta: f64, dir: usize| {
+        let (n, dxi, deta) = q4_shape(xi, eta);
+        let j = q4_jac(xy, &dxi, &deta);
+        covariant_shear_row(&n, if dir == 0 { &dxi } else { &deta }, j[dir][0], j[dir][1])
     };
-    let tie_eta = |x: f64| {
-        let (nn, dx, de) = q4_shape(x, 0.0);
-        let jj = q4_jac(xy, &dx, &de);
-        covariant_shear_row(&nn, &de, jj[1][0], jj[1][1])
-    };
-    let (ea, ec) = (tie_xi(1.0), tie_xi(-1.0));
-    let (eb, ed) = (tie_eta(1.0), tie_eta(-1.0));
-    let mut bs = DMat::zeros(2, 24);
-    for k in 0..24 {
-        let exi = 0.5 * (1.0 + eta) * ea[k] + 0.5 * (1.0 - eta) * ec[k];
-        let eeta = 0.5 * (1.0 + xi) * eb[k] + 0.5 * (1.0 - xi) * ed[k];
-        bs.set(0, k, ji[0][0] * exi + ji[0][1] * eeta);
-        bs.set(1, k, ji[1][0] * exi + ji[1][1] * eeta);
+    let ties = [(tie(0.0, 1.0, 0), tie(0.0, -1.0, 0)), (tie(1.0, 0.0, 1), tie(-1.0, 0.0, 1))];
+    let mut b = DMat::zeros(4, 24);
+    for (dir, (p, q)) in ties.iter().enumerate() {
+        for k in 0..24 {
+            b.set(dir, k, 0.5 * (p[k] + q[k]));
+            b.set(2 + dir, k, 0.5 * (p[k] - q[k]));
+        }
     }
-    (pb, bs, det)
+    b
+}
+
+/// Shear stiffness `(4 x 4)` on [`q4_shear_modes`]: `(Ks^-1 + Z)^-1`, where `Ks` comes from the
+/// section and the diagonal `Z` is the residual bending flexibility. `j0` is the Jacobian at the center.
+///
+/// For the average along `xi`, `1 / Z = 3 A D^{xi xi xi xi}`, with `D` in the natural axes, so
+/// element numbering does not matter. On a rectangle of side `L` that is `12 D / L^2` on the
+/// shear strain. In twist, the difference uses the side across it in place of `L`, times [`TWIST_SHARE`].
+fn q4_shear_stiffness(xy: &[[f64; 2]], sec: &ShellSection, j0: &[[f64; 2]; 2]) -> DMat {
+    let gp = crate::util::gauss_legendre(2);
+    let mut area = 0.0;
+    let mut ks = DMat::zeros(4, 4);
+    for a in 0..2 {
+        for b in 0..2 {
+            let (xi, eta) = (gp.0[a], gp.0[b]);
+            let (_, dxi, deta) = q4_shape(xi, eta);
+            let (ji, det) = inv2(&q4_jac(xy, &dxi, &deta));
+            let dv = gp.1[a] * gp.1[b] * det;
+            area += dv;
+            if let Some(g) = sec.ds {
+                let row = |r: usize| [ji[r][0], ji[r][1], ji[r][0] * eta, ji[r][1] * xi];
+                let gamma = DMat { rows: 2, cols: 4, data: [row(0), row(1)].concat() };
+                ks.add_btdb(&gamma, &DMat { rows: 2, cols: 2, data: g.concat() }, dv);
+            }
+        }
+    }
+    let d = neutral_bending(sec);
+    let (j0inv, _) = inv2(j0);
+    let side2 = |dir: usize| j0[dir][0] * j0[dir][0] + j0[dir][1] * j0[dir][1];
+    let mut z = [0.0f64; 4];
+    for dir in 0..2 {
+        let (x, y) = (j0inv[0][dir], j0inv[1][dir]);
+        let q = [x * x, y * y, x * y];
+        let d_natural: f64 = (0..3).map(|i| (0..3).map(|j| q[i] * d[i][j] * q[j]).sum::<f64>()).sum();
+        // A direction without bending stiffness gets no correction.
+        if d_natural > 0.0 {
+            z[dir] = 1.0 / (3.0 * area * d_natural);
+            // The factor 3 is the mean of `eta^2` (or `xi^2`), 1/3, over the element.
+            z[2 + dir] = 3.0 * TWIST_SHARE * side2(1 - dir) / side2(dir) * z[dir];
+        }
+    }
+    if sec.ds.is_none() {
+        let mut k = DMat::zeros(4, 4);
+        for i in 0..4 {
+            if z[i] > 0.0 {
+                k.set(i, i, 1.0 / z[i]);
+            }
+        }
+        return k;
+    }
+    // (I + Ks Z)^-1 Ks: never inverts `Ks`, which may be singular.
+    let mut a = DMat::identity(4);
+    for i in 0..4 {
+        for j in 0..4 {
+            a.add(i, j, ks.at(i, j) * z[j]);
+        }
+    }
+    lu_solve(&a, &ks).unwrap_or(ks)
 }
 
 /// Rows `(6 x 8)` of the incompatible modes `{1 - xi^2, 1 - eta^2}`: columns 0 to 3 for `u, v` times
@@ -807,8 +884,6 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
     }
     let (_, dxi, deta) = q4_shape(0.0, 0.0);
     let j0 = q4_jac(&sg.xy, &dxi, &deta);
-    let h2 = [0, 1].map(|d| 4.0 * (j0[0][d] * j0[0][d] + j0[1][d] * j0[1][d]));
-    let ds = shear_matrix(&sec, h2, None);
     let gam = drilling_gamma(&sec, k6rot);
     // Incompatible modes (QM6): `[eps, kappa] += G a`, with `a` condensed below. They need a
     // stiffness to act on, in all directions. The radius of gyration makes both kinds alike in size.
@@ -833,13 +908,12 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
         for b in 0..2 {
             let (xi, eta) = (gp.0[a], gp.0[b]);
             let w = gp.1[a] * gp.1[b];
-            let (pb, bs, det) = q4_rows(&sg.xy, xi, eta);
+            let (pb, det) = q4_rows(&sg.xy, xi, eta);
             let dv = w * det;
             let mut bmb = DMat::zeros(6, 24);
             bmb.data[..72].copy_from_slice(&pb.bm.data);
             bmb.data[72..].copy_from_slice(&pb.bb.data);
             k.add_btdb(&bmb, &c6, dv);
-            k.add_btdb(&bs, &ds, dv);
             if membrane || bending {
                 let g = q4_incompatible_rows(&j0inv, det0 / det, xi, eta, mode_scale[0], mode_scale[1]);
                 let gtc = g.transpose().matmul(&c6);
@@ -886,6 +960,9 @@ fn quad_local(el: &CQuad4, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
         })?;
         let red = kau.transpose().matmul(&a);
         k.data.iter_mut().zip(&red.data).for_each(|(x, y)| *x -= y);
+    }
+    if sec.has_bending {
+        k.add_btdb(&q4_shear_modes(&sg.xy), &q4_shear_stiffness(&sg.xy, &sec, &j0), 1.0);
     }
     k.symmetrize();
     Ok(ShellLocal { sg, sec, k, m })
@@ -949,7 +1026,7 @@ fn tria_local(el: &CTria3, model: &Model, geom: &ResolvedGeometry, uset: &USetTa
     for (a, b) in [(0, 1), (1, 2), (2, 0)] {
         h2 = h2.max((xy[b][0] - xy[a][0]).powi(2) + (xy[b][1] - xy[a][1]).powi(2));
     }
-    let ds = shear_matrix(&sec, [h2; 2], Some(h2));
+    let ds = t3_shear_matrix(&sec, h2);
     let gam = drilling_gamma(&sec, k6rot);
     let mut k = DMat::zeros(18, 18);
     let mut m = DMat::zeros(18, 18);
@@ -1047,7 +1124,7 @@ pub fn cquad4_stresses_modes(
     n_modes: usize,
 ) -> Result<Vec<f64>, NastranError> {
     let sl = quad_local(el, model, geom, uset, -1, model.params.k6rot)?;
-    let (pb, _, _) = q4_rows(&sl.sg.xy, 0.0, 0.0);
+    let (pb, _) = q4_rows(&sl.sg.xy, 0.0, 0.0);
     let t = shell_transform(&sl.sg);
     Ok(recover_modes(&sl, &t, &pb.bm, &pb.bb, u_modes, n_modes))
 }
@@ -1263,6 +1340,59 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// Tip deflection of a one-element cantilever strip under a tip shear force, over beam theory.
+    fn one_element_cantilever(mid3: Option<u32>, zoffs: f64, order: [usize; 4]) -> f64 {
+        let (l, b, t) = (1.0, 0.2, 0.01);
+        let mut m = base_model(&[[0.0, 0.0, 0.0], [l, 0.0, 0.0], [l, b, 0.0], [0.0, b, 0.0]]);
+        m.materials.get_mut(&1).unwrap().nu = 0.0;
+        m.pshells.insert(1, PShell { mid3, ..PShell::isotropic(1, 1, t) });
+        let g = order.map(|i| i as u32 + 1);
+        m.cquad4s.push(CQuad4 { eid: 1, pid: 1, g, orient: ShellOrient::Theta(0.0), zoffs, ..Default::default() });
+        let (geom, uset) = build_geometry_and_uset(&m, false).unwrap();
+        let ke = cquad4_matrices(&m.cquad4s[0], &m, &geom, &uset).unwrap().k.unwrap();
+        // Grids 1 and 4 are clamped. Grids 2 and 3 keep all but drilling.
+        let pos = |grid: usize, c: usize| 6 * order.iter().position(|&o| o == grid).unwrap() + c;
+        let free: Vec<usize> = [1, 2].iter().flat_map(|&n| (0..5).map(move |c| (n, c))).map(|(n, c)| pos(n, c)).collect();
+        let nf = free.len();
+        let (mut k, mut f) = (DMat::zeros(nf, nf), DMat::zeros(nf, 1));
+        for i in 0..nf {
+            for j in 0..nf {
+                k.set(i, j, ke.at(free[i], free[j]));
+            }
+        }
+        f.set(2, 0, 0.5);
+        f.set(7, 0, 0.5);
+        let u = lu_solve(&k, &f).unwrap();
+        let (e, i) = (7.0e10, b * t * t * t / 12.0);
+        let shear = if mid3.is_some() { l / (5.0 / 6.0 * 0.5 * e * b * t) } else { 0.0 };
+        u.at(2, 0) / (l * l * l / (3.0 * e * i) + shear)
+    }
+
+    #[test]
+    fn one_quad_bends_as_a_cantilever_beam() {
+        // Without the residual bending flexibility this is 3/4.
+        for mid3 in [None, Some(1)] {
+            for order in [[0, 1, 2, 3], [1, 2, 3, 0], [3, 2, 1, 0]] {
+                let r = one_element_cantilever(mid3, 0.0, order);
+                assert!((r - 1.0).abs() < 1e-6, "mid3 {mid3:?}, order {order:?}: {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn residual_bending_flexibility_ignores_zoffs() {
+        for z in [0.0, 0.02] {
+            let mut m = base_model(&[]);
+            let sec = {
+                m.pshells.insert(1, PShell::isotropic(1, 1, 0.01));
+                pshell_section(&m, &m.pshells[&1], 0.0, z).unwrap()
+            };
+            let d = neutral_bending(&sec);
+            let want = 7.0e10 * 1e-6 / (12.0 * (1.0 - 0.33 * 0.33));
+            assert!((d[0][0] / want - 1.0).abs() < 1e-9, "zoffs {z}: {} vs {want}", d[0][0]);
         }
     }
 }

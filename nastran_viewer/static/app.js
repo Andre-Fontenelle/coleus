@@ -473,7 +473,13 @@ function drawCg(ctx) {
 
 // ---- groups -------------------------------------------------------------------------------
 
-/** Elements without a property are grouped by type in both groupings. */
+/** With more properties than this, those on the same type of card share a row that can be opened. */
+const MAX_PROPERTY_ROWS = 20;
+
+/**
+ * Elements without a property are grouped by type in both groupings. `rows` has what the list shows:
+ * one row per group or, for many properties, per card.
+ */
 function makeGroups(kind) {
   const m = state.mesh;
   const byKey = new Map();
@@ -487,6 +493,7 @@ function makeGroups(kind) {
       byKey.set(key, groups.length);
       const [card, pid] = useProp ? m.properties[prop] : [];
       groups.push({
+        index: groups.length, card,
         name: useProp ? `${card} #${pid}` : m.types[m.elem_type[e]] + (kind === "property" ? " (no property)" : ""),
         order: useProp ? prop : 1e9 + m.elem_type[e], count: 0, opacity: 1, visible: true,
       });
@@ -496,7 +503,19 @@ function makeGroups(kind) {
   }
   const sorted = [...groups].sort((a, b) => a.order - b.order);
   sorted.forEach((g, i) => { g.color = PALETTE[i % PALETTE.length]; });
-  return { groups, sorted, of };
+  const nested = groups.filter((g) => g.card).length > MAX_PROPERTY_ROWS;
+  const rows = [], byCard = new Map();
+  for (const g of sorted) {
+    const row = nested && byCard.get(g.card);
+    if (row) {
+      row.members.push(g);
+      row.name = g.card;
+    } else {
+      rows.push({ name: g.name, members: [g], open: false });
+      if (g.card) byCard.set(g.card, rows.at(-1));
+    }
+  }
+  return { groups, rows, of };
 }
 
 function applyGroups() {
@@ -511,38 +530,64 @@ function applyGroups() {
 
 const OPACITY_STEP = 0.05;
 
-/** One row per group: click it to hide or show the group, drag across it to set the opacity. */
-function groupRow(g) {
+/** The rows in the list, including those of the groups below an open row. */
+let shownRows = [];
+
+/** Click a row to hide or show its groups, drag across it to set their opacity. */
+function groupRow(r) {
+  const { members } = r, many = members.length > 1;
+  const same = (key) => members.every((g) => g[key] === members[0][key]);
   const fill = el("div", { className: "fill" });
-  const slider = el("div", { className: "slider", tabIndex: 0, role: "slider", title: g.name, ariaLabel: `Opacity of ${g.name}`, ariaValueMin: 0, ariaValueMax: 100 }, fill);
-  const color = el("input", { type: "color", value: g.color, title: "Change color", ariaLabel: `Color of ${g.name}` });
+  const slider = el("div", { className: "slider", tabIndex: 0, role: "slider", title: many ? `${r.name}: ${members.length} properties` : r.name, ariaLabel: `Opacity of ${r.name}`, ariaValueMin: 0, ariaValueMax: 100 }, fill);
+  const color = el("input", { type: "color", title: many ? "Change color of all" : "Change color", ariaLabel: `Color of ${r.name}` });
   const value = el("span", { className: "value" });
-  g.middle = el("span");
-  const row = el("li", {}, slider, color, el("span", { className: "name", textContent: g.name }), g.middle, value);
-  const show = () => {
-    const percent = g.visible ? Math.round(100 * g.opacity) : 0;
-    row.className = g.visible ? "" : "off";
+  r.middle = el("span");
+  const row = el("li", {}, slider, color, el("span", { className: "name", textContent: many ? `${r.name} (${members.length})` : r.name }), r.middle, value);
+  if (many) {
+    r.arrow = el("button", { type: "button", className: "arrow", ariaLabel: `Properties of ${r.name}`, ariaExpanded: r.open });
+    r.arrow.onclick = () => {
+      r.open = !r.open;
+      showGroups();
+      r.arrow.focus({ preventScroll: true });
+    };
+    color.before(r.arrow);
+  }
+  /** Average opacity, with 0 for hidden groups. */
+  const average = () => members.reduce((sum, g) => sum + (g.visible ? g.opacity : 0), 0) / members.length;
+  r.show = () => {
+    const percent = Math.round(100 * average()), visible = members.filter((g) => g.visible).length;
+    row.className = [visible ? "" : "off", r.child ? "child" : "", same("color") ? "" : "mixed"].join(" ");
     fill.style.width = `${percent}%`;
-    fill.style.background = color.style.borderColor = g.color;
-    value.textContent = g.visible ? `${percent} %` : "Hidden";
+    color.value = members[0].color;
+    fill.style.background = color.style.borderColor = same("color") ? members[0].color : "";
+    color.style.setProperty("--colors", members.slice(0, 4).map((g, i, a) => `${g.color} 0 ${(100 * (i + 1)) / a.length}%`).join(", "));
+    value.textContent = !visible ? "Hidden" : visible < members.length ? `${visible} of ${members.length}` : same("opacity") ? `${percent} %` : "Mixed";
     slider.ariaValueNow = percent;
     slider.ariaValueText = value.textContent;
   };
-  const changed = () => { show(); applyGroups(); };
-  const toggle = () => { g.visible = !g.visible; changed(); };
-  /** Zero hides the group, which keeps `before` as its opacity for when it is shown again. */
+  const changed = () => {
+    for (const other of shownRows) other.show(); // the row this one belongs to, or those below it
+    applyGroups();
+  };
+  const toggle = () => {
+    const visible = !members.some((g) => g.visible);
+    for (const g of members) g.visible = visible;
+    changed();
+  };
+  const opacities = () => members.map((g) => g.opacity);
+  /** Zero hides the groups, which keep their opacity in `before` for when they are shown again. */
   const set = (opacity, before) => {
-    const steps = Math.round(20 * Math.min(1, opacity));
-    if (g.visible === steps > 0 && g.opacity === (steps > 0 ? steps / 20 : before)) return;
-    g.visible = steps > 0;
-    g.opacity = g.visible ? steps / 20 : before;
+    const steps = Math.round(20 * Math.min(1, opacity)), visible = steps > 0;
+    const next = (i) => (visible ? steps / 20 : before[i]);
+    if (members.every((g, i) => g.visible === visible && g.opacity === next(i))) return;
+    members.forEach((g, i) => Object.assign(g, { visible, opacity: next(i) }));
     changed();
   };
 
   let drag = null;
   slider.onpointerdown = (e) => {
     if (e.button !== 0) return;
-    drag = { x: e.clientX, before: g.opacity, moved: false };
+    drag = { x: e.clientX, before: opacities(), moved: false };
     slider.setPointerCapture(e.pointerId);
   };
   slider.onpointermove = (e) => {
@@ -555,23 +600,27 @@ function groupRow(g) {
   slider.onpointercancel = () => { drag = null; };
   slider.onkeydown = (e) => {
     const step = { ArrowRight: OPACITY_STEP, ArrowUp: OPACITY_STEP, ArrowLeft: -OPACITY_STEP, ArrowDown: -OPACITY_STEP }[e.key];
-    if (step) set((g.visible ? g.opacity : 0) + step, g.opacity);
+    if (step) set(average() + step, opacities());
     else if (e.key === " " || e.key === "Enter") toggle();
     else return;
     e.preventDefault();
   };
-  color.oninput = () => { g.color = color.value; changed(); };
-  show();
+  color.oninput = () => {
+    const picked = color.value;
+    for (const g of members) g.color = picked;
+    changed();
+  };
+  r.show();
   return row;
 }
 
 /** Whether the current mode has strain energies to show. */
 const energyUsable = () => Boolean(state.energy) && !isRigid() && state.energy.total > 0;
 
-/** The middle column: each group's share of the mode's strain energy while coloring by it, else its element count. */
+/** The middle column: each row's share of the mode's strain energy while coloring by it, else its element count. */
 function showShares() {
   if (!state.groups) return;
-  const { groups, of } = state.groups[checked("grouping")];
+  const { groups, rows, of } = state.groups[checked("grouping")];
   const byEnergy = $("color").value === "energy" && Boolean(state.shape);
   $("group-columns").hidden = !byEnergy;
   // Stays null for groups whose elements have no strain energy, such as rigid ones.
@@ -579,18 +628,23 @@ function showShares() {
   if (byEnergy && energyUsable()) {
     state.energy.percent.forEach((p, e) => { if (!Number.isNaN(p)) shares[of[e]] += p; });
   }
-  const top = Math.max(...shares);
-  groups.forEach((g, i) => {
-    const share = shares[i];
-    g.middle.textContent = !byEnergy ? g.count
+  const shareOf = (r) => r.members.reduce((sum, g) => (shares[g.index] === null ? sum : sum + shares[g.index]), null);
+  // The highest property is marked, and also the highest row, which can be of another card.
+  const top = shares.reduce((a, b) => Math.max(a, b), 0), topRow = rows.reduce((a, r) => Math.max(a, shareOf(r)), 0);
+  shownRows.forEach((r) => {
+    const share = shareOf(r);
+    r.middle.textContent = !byEnergy ? r.members.reduce((sum, g) => sum + g.count, 0)
       : share !== null ? `${share < 0.05 ? "0" : share.toFixed(1)} %`
       : state.energy ? "–" : "…";
-    g.middle.className = share !== null && share === top ? "count top" : "count";
+    r.middle.className = share !== null && share === (r.child ? top : topRow) ? "count top" : "count";
   });
 }
 
 function showGroups() {
-  $("groups").replaceChildren(...state.groups[checked("grouping")].sorted.map(groupRow));
+  shownRows = state.groups[checked("grouping")].rows.flatMap((r) => [
+    r, ...(r.open ? r.members.map((g) => ({ name: g.name, members: [g], child: true })) : []),
+  ]);
+  $("groups").replaceChildren(...shownRows.map(groupRow));
   showShares();
   applyGroups();
 }

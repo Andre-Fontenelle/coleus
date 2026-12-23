@@ -82,6 +82,16 @@ input { accent-color: var(--accent); }
 #groups input::-webkit-color-swatch-wrapper { padding: 0; }
 #groups input::-webkit-color-swatch { border: 0; border-radius: 0; }
 #groups input::-moz-color-swatch { border: 0; border-radius: 0; }
+/* A row for several properties, and below it those properties. */
+#groups .arrow { position: relative; flex: none; width: 20px; height: 24px; margin: 0 -6px 0 -6px; padding: 0; border: 0; background: none; }
+#groups .arrow::before { content: ""; display: block; width: 6px; height: 6px; margin: auto; border: solid #c5ced8; border-width: 0 1.5px 1.5px 0; transform: translateX(-1px) rotate(-45deg); }
+#groups .arrow[aria-expanded="true"]::before { transform: translateY(-1px) rotate(45deg); }
+#groups li.child { margin-left: 14px; }
+#groups .mixed .fill { background: #8b97a5; }
+#groups .mixed input { border: 0; background: conic-gradient(var(--colors)); }
+#groups .mixed input::-webkit-color-swatch { visibility: hidden; }
+#groups .mixed input::-moz-color-swatch { visibility: hidden; }
+#groups .mixed.off input { background: none; border: 2px solid #7f8b98; }
 #groups .off .slider { background: none; border: 1px dashed #3a4552; }
 #groups .off span { color: #7f8b98; }
 #groups .off input::-webkit-color-swatch { visibility: hidden; }

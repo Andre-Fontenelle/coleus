@@ -1,4 +1,4 @@
-# Temporary: compares the solver before and after stage 1 on Windows x86-64.
+# Temporary: compares the solver before stage 1, after it and after stage 2 on Windows x86-64.
 # Runs only when this branch is pushed. Do not merge it.
 name: Windows benchmark
 
@@ -11,27 +11,30 @@ permissions:
 
 env:
   BASE_REF: 0c06dda
+  STAGE1_REF: 30944b9
 
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
-      - name: Build both versions
+      - name: Build all versions
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p out
           git worktree add ../base "$BASE_REF"
-          # Separate target directories: in a shared one, Cargo takes the second for up to date.
-          cargo build --release --locked -p phase5-bench --manifest-path ../base/rust/Cargo.toml --target-dir "$RUNNER_TEMP/base"
-          cargo build --release --locked -p phase5-bench --manifest-path rust/Cargo.toml --target-dir "$RUNNER_TEMP/stage1"
-          cp "$RUNNER_TEMP/base/release/phase5-bench.exe" out/base.exe
-          cp "$RUNNER_TEMP/stage1/release/phase5-bench.exe" out/stage1.exe
-          if cmp -s out/base.exe out/stage1.exe; then echo "same binary"; exit 1; fi
+          git worktree add ../stage1 "$STAGE1_REF"
+          # Separate target directories: in a shared one, Cargo takes the next one for up to date.
+          for v in base:../base stage1:../stage1 stage2:.; do
+            name=${v%%:*}
+            cargo build --release --locked -p phase5-bench --manifest-path "${v#*:}/rust/Cargo.toml" --target-dir "$RUNNER_TEMP/$name"
+            cp "$RUNNER_TEMP/$name/release/phase5-bench.exe" "out/$name.exe"
+          done
+          if [ "$(sha256sum out/*.exe | cut -d' ' -f1 | sort -u | wc -l)" -ne 3 ]; then echo "same binary"; exit 1; fi
       - uses: actions/upload-artifact@v7
         with:
           name: bench-exe
@@ -47,7 +50,8 @@ jobs:
         include:
           - { name: 62k-lumped, dof: 62500, modes: 100, mass: -1, reps: 3 }
           - { name: 62k-coupled, dof: 62500, modes: 100, mass: 1, reps: 3 }
-          - { name: 300k-lumped, dof: 300000, modes: 10, mass: -1, reps: 2 }
+          - { name: 300k-lumped, dof: 300000, modes: 10, mass: -1, reps: 3 }
+          - { name: 300k-lumped-100, dof: 300000, modes: 100, mass: -1, reps: 2 }
     name: ${{ matrix.name }}
     steps:
       - uses: actions/download-artifact@v8
@@ -71,7 +75,7 @@ jobs:
           stopped = set()
           for rep in range(int(e["REPS"])):
               for threads in (1, 4, 8, 16):
-                  order = ("base", "stage1") if rep % 2 == 0 else ("stage1", "base")
+                  order = ("base", "stage1", "stage2")[:: 1 if rep % 2 == 0 else -1]
                   for version in order:
                       # The old code takes minutes with too many threads, as earlier runs showed.
                       if (version, threads) in stopped or (version == "base" and threads > 4):

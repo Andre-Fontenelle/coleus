@@ -41,6 +41,9 @@ class Sol103Result:
     @property
     def n_g_dofs(self) -> int: ...
     @property
+    def n_bytes(self) -> int:
+        """Memory of the shapes, constraint forces, element forces and stresses, in bytes."""
+    @property
     def eigenvalues(self) -> NDArray[np.float64]: ...
     @property
     def radians(self) -> NDArray[np.float64]: ...

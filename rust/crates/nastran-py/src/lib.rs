@@ -323,6 +323,14 @@ impl PySol103Result {
         self.inner.n_g_dofs
     }
 
+    /// Memory of the shapes, constraint forces, element forces and stresses, in bytes.
+    #[getter]
+    fn n_bytes(&self) -> usize {
+        let r = &self.inner;
+        let tables: usize = r.element_forces.values().chain(r.element_stresses.values()).map(Vec::len).sum();
+        size_of::<f64>() * (r.phi_g_col_major.len() + r.q_g_col_major.len() + tables)
+    }
+
     /// `(n_g_dofs, 3)` int64 rows `(external_id, comp, is_spoint)` of `phi_g` / `q_g`.
     #[getter]
     fn g_dof_map<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<i64>>> {

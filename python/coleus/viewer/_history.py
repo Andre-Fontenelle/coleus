@@ -112,8 +112,8 @@ class Run:
         return not self.settings
 
     def size(self) -> int:
-        """Rough memory of its results, in bytes: shapes and constraint forces."""
-        return sum(16 * s.result.n_g_dofs * s.result.n_modes for s in self.subcases or [])
+        """Memory of its results, in bytes: shapes, constraint forces, element forces and stresses."""
+        return sum(s.result.n_bytes for s in self.subcases or [])
 
     def compare(self, other: Run, subcase: int) -> np.ndarray | None:
         """MAC of the modes of a subcase, one row per mode, with those of another run. None if it is not known any more."""

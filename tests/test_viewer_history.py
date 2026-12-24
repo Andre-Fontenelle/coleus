@@ -351,3 +351,18 @@ def test_solves_come_with_flags_of_their_modes() -> None:
         assert [run["unstable"] for run in page.model["runs"]] == [[[True, False, False]]] * 2
         c = page.compare(2)
         assert c["reference_unstable"] == [True, False, False] and c["reference_rigid"] == [False] * 3
+
+
+# V29, low; reviewers' A8. The limit of 2 GB for the results that are kept left out element forces and stresses, about
+# half of the memory for shells: 59 of 121 MB for an aircraft of 30,000 elements. Trigger: any solve; the viewer then
+# holds up to twice as much as the README says. Cause: `Run.size` counted shapes and constraint forces only.
+def test_size_of_kept_results_has_element_forces_and_stresses(page) -> None:
+    page.solve()
+    [run] = page.viewer._server.solver.runs
+    expected = 0
+    for sc in run.subcases:
+        r = sc.result
+        tables = [*r.element_forces.values(), *r.element_stresses.values()]
+        assert sum(t.nbytes for t in tables) > 0.2 * (r.phi_g.nbytes + r.q_g.nbytes)
+        expected += r.phi_g.nbytes + r.q_g.nbytes + sum(t.nbytes for t in tables)
+    assert run.size() == pytest.approx(expected, rel=0.01)

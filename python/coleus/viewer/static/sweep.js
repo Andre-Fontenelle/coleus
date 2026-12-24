@@ -12,8 +12,10 @@ const svgEl = (tag, attributes = {}, text) => {
   return e;
 };
 const short = (v) => Number(v.toPrecision(4)).toString();
-/** A fraction as a percentage with two digits; errors below one in a million are only round-off. */
-const percent = (v) => (Math.abs(v) >= 0.0995 ? `${Math.round(100 * v)} %` : Math.abs(v) < 1e-6 ? "0 %" : `${Number((100 * v).toPrecision(2))} %`);
+/** Errors below one in a million are only round-off. */
+const NEGLIGIBLE = 1e-6;
+/** A fraction as a percentage with two digits. */
+const percent = (v) => (Math.abs(v) >= 0.0995 ? `${Math.round(100 * v)} %` : Math.abs(v) < NEGLIGIBLE ? "0 %" : `${Number((100 * v).toPrecision(2))} %`);
 const times = (v) => `×${Number(v.toPrecision(3))}`;
 /** Three digits, with an exponent as short as possible for moduli and the like. */
 const plain = (v) => {
@@ -303,6 +305,8 @@ export class SweepPanel {
     const hi = known.length ? Math.max(...known) : 1;
     // The unscaled deck is solved exactly: its error is round-off, which must not set the scale.
     const lo = Math.max(known.length ? Math.min(...known) : 1, error ? hi / 100 : 0);
+    // Then there is nothing to tell apart, and the brightest color would look like a problem.
+    const exact = error && (!known.length || hi < NEGLIGIBLE);
     const [n, rows] = this.shape;
     const [first, second] = this.axes;
     const [left, top] = [second ? 50 : 8, 4];
@@ -314,7 +318,7 @@ export class SweepPanel {
     values.forEach((v, point) => {
       const [i, j] = this.position(point);
       const [x, y] = [left + i * cw, top + (rows - 1 - j) * ch];
-      const fill = v > 0 ? rampColor(hi > lo ? Math.log(v / lo) / Math.log(hi / lo) : 0.5) : "#2a323c";
+      const fill = exact && v !== null ? rampColor(0) : v > 0 ? rampColor(hi > lo ? Math.log(v / lo) / Math.log(hi / lo) : 0.5) : "#2a323c";
       const what = !error ? (v === null ? `Track ${this.names.get(this.wanted)} is not among the modes found here` : `${short(v)} Hz`)
         : v === null ? `Full solve${this.points[point].certified ? ", no mode missing" : ", not certified"}` : `Estimated error ${percent(v)}`;
       const cell = this.hoverable(svgEl("rect", { class: "cell", x: x + 0.5, y: y + 0.5, width: Math.max(1, cw - 1), height: Math.max(1, ch - 1), fill }),
@@ -328,7 +332,7 @@ export class SweepPanel {
     for (let k = 0; k < n; k += every[0]) s.append(svgEl("text", { x: left + (k + 0.5) * cw, y: below + 14, "text-anchor": "middle" }, this.tick(0, k)));
     for (let k = 0; second && k < rows; k += every[1]) s.append(svgEl("text", { x: left - 5, y: top + (rows - 0.5 - k) * ch + 4, "text-anchor": "end" }, this.tick(1, k)));
     s.append(svgEl("text", { x: left + (w - left) / 2, y: below + 29, "text-anchor": "middle" }, second ? `${first.label}, with ${second.label} upwards` : first.label));
-    this.otherNote.textContent = error
+    this.otherNote.textContent = exact ? `Worst mode, below ${Number((100 * NEGLIGIBLE).toPrecision(1))} % at every point. Dots: full solves.` : error
       ? `Worst mode, from ${percent(lo)} or less (dark) to ${percent(hi)} (bright). Dots: full solves.`
       : `Track ${this.names.get(this.wanted)}, from ${short(lo)} Hz (dark) to ${short(hi)} Hz (bright).`;
   }

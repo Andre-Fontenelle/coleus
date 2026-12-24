@@ -1306,3 +1306,38 @@ def test_element_panel_can_be_read_in_a_small_window_with_a_sweep(show) -> None:
         room = view_box["y"] + view_box["height"] - panel_box["y"]
         assert panel_box["height"] >= min(140, room - 12) - 1, size
         assert panel_box["height"] <= room, size
+
+
+def _error_map(page: Page) -> tuple[str, list[str]]:
+    """The legend of the sweep's error map, and the colors of the points that were not solved fully."""
+    page.locator("#sweep label", has_text="Error").click()
+    settled(page)
+    full = [p["full"] for p in info(page)["sweep"]["points"]]
+    colors = page.evaluate("""() => {
+        const { sweep } = nastranViewer.state;
+        return [...document.querySelectorAll("#sweep .cell")].map((c) => [Number(c.getAttribute("x")), c.getAttribute("fill")]).sort((a, b) => a[0] - b[0]).map((c) => c[1]);
+    }""")
+    return page.locator("#sweep .charts p").last.inner_text(), [c for c, f in zip(colors, full) if not f]
+
+
+# V32, low; reviewers' B19. If all errors of a sweep are tiny, the legend of its error map said "from 0 % or less (dark)
+# to 0 % (bright)", and the map still ran up to bright yellow, as for a problem. Steps: a sweep of E of a model with one
+# material, tab "Error". Seen: the brightest cell stood for an error of 9e-11. Cause: the scale always went up to the
+# highest error, while errors below one in a million are written as 0 %.
+def test_error_map_of_a_sweep_without_errors_has_one_color(show) -> None:
+    deck = _plate()
+    sweep = coleus.read_bdf_str(deck).sweep({"MAT1 1": {"E": (2e10, 2e11)}}, points=9, tolerance=1e-9)
+    errors = sweep.frequency_errors.max(axis=1)
+    assert 0 < errors.max() < 1e-6
+    legend, colors = _error_map(show(sweep))
+    assert len(colors) > 2 and len(set(colors)) == 1
+    assert "0.0001 %" in legend and "bright" not in legend and "Dots: full solves." in legend
+
+
+# V32, for the fix: this passed before it too. Errors that count have their scale as before.
+def test_error_map_of_a_sweep_with_errors_has_a_scale(show) -> None:
+    page = show(shells_sweep(points=9))
+    page.evaluate("nastranViewer.state.sweep.points.forEach((p, i) => { if (!p.full) p.error = [1e-5 * (i + 1)]; })")
+    legend, colors = _error_map(page)
+    assert re.match(r"Worst mode, from 0\.00\d+ % or less \(dark\) to 0\.00\d+ % \(bright\)\. Dots: full solves\.", legend)
+    assert len(set(colors)) == len(colors) > 2

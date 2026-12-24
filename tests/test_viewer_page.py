@@ -1212,3 +1212,26 @@ def test_subcase_menu_names_the_subcase_shown_after_a_solve(show) -> None:
     page.select_option("#subcase", "0")
     settled(page)
     assert state(page, "subcase") == 0 and page.locator("#subcase-text").text_content() == "1: K6ROT 100"
+
+
+# V26, medium; reviewers' A6. Without a GPU, quads and the faces of hexa and penta elements were covered with black
+# speckles. Steps: open viewer_solids.bdf in Chrome with software rendering, as in a virtual machine and in these tests,
+# with the edges on. Seen: 45,497 of 80,518 pixels of the model were nearly black, against 1,326 on a GPU. Cause: where a
+# face has a hidden diagonal, both edges of a `smoothstep` in the shader were 0, which GLSL leaves undefined.
+def test_faces_have_no_black_speckles(show) -> None:
+    page = show(coleus.read_bdf_file(DECKS / "viewer_solids.bdf"))
+    drawn, dark = page.evaluate("""async () => {
+        const { view } = nastranViewer;
+        view.render();
+        const c = new OffscreenCanvas(view.canvas.width, view.canvas.height), ctx = c.getContext("2d");
+        ctx.drawImage(view.canvas, 0, 0);
+        const { data } = ctx.getImageData(0, 0, c.width, c.height);
+        let drawn = 0, dark = 0;
+        for (let i = 0; i < data.length; i += 4) if (data[i + 3] > 200) {
+            drawn++;
+            if (data[i] + data[i + 1] + data[i + 2] < 200) dark++;
+        }
+        return [drawn, dark];
+    }""")
+    assert drawn > 20_000
+    assert 0 < dark < 0.05 * drawn, f"{dark} of {drawn} pixels are nearly black"  # the edges are dark

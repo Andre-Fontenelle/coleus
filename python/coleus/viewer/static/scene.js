@@ -173,7 +173,8 @@ const FACE = {
       vec3 c = surfaceColor() * (0.5 + 0.5 * abs(dot(n, normalize(vView))));
       if (uEdges && uPass != ${PASS.SELECTED}) {
         vec3 d = fwidth(vBary);
-        vec3 a = smoothstep(vec3(0.0), 1.3 * d, vBary);
+        // A hidden side has d = 0, and smoothstep is undefined for equal edges.
+        vec3 a = smoothstep(vec3(0.0), max(1.3 * d, 1e-6), vBary);
         // Fade out when elements are only a few pixels wide.
         float strength = 0.75 * (1.0 - smoothstep(0.12, 0.4, max(d.x, max(d.y, d.z))));
         c = mix(c, vec3(0.05, 0.07, 0.1), strength * (1.0 - min(a.x, min(a.y, a.z))));

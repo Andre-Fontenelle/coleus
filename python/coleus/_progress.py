@@ -6,7 +6,6 @@ import time
 from collections.abc import Callable
 from typing import Any
 
-# The viewer has the same names in progress.js.
 STAGES = ("Build the matrices", "Constraints and reduction", "Find the modes", "Recover shapes, forces and stresses")
 # The last of the solver's 12 steps in each stage.
 LAST_STEPS = (4, 7, 8, 12)
@@ -75,8 +74,12 @@ class Progress:
             return {
                 "fraction": fraction,
                 "elapsed": now - self._start,
+                "time": duration(now - self._start),
                 "stage": self._stage,
                 "seconds": seconds,  # per stage; None if it has not started
+                # The same as text, with the names; empty if it has not started.
+                "stages": [(name, "" if s is None else duration(s)) for name, s in zip(STAGES, seconds)],
+                "doing": activity(step, detail),
                 "step": step,
                 "phase": phase,
                 "detail": detail,

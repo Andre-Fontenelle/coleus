@@ -166,6 +166,6 @@ class Sweep:
     def subcases(self) -> list[Subcase]:
         axes = self.data["axes"]
         return [
-            Subcase("-".join(f"{a['name']}{a['values'][i]:.3g}" for a, i in zip(axes, self.position(p))), "", SweepPoint(self, p))
+            Subcase("-".join(f"{a['name']}{a['values'][i]:.3g}" for a, i in zip(axes, self.position(p))), "", SweepPoint(self, p), self.data["file"])
             for p in range(len(self.data["points"]))
         ]

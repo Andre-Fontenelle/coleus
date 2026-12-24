@@ -122,8 +122,17 @@ export function showChecks() {
   );
 }
 
+/** Without digits that are below a millionth of `size`, which are only round-off. The tooltip has the full number. */
+function rounded(v, size) {
+  const digits = 6 - Math.ceil(Math.log10(size));
+  const text = num(Number(v.toFixed(Math.min(100, Math.max(0, digits)))) || 0);
+  return el("span", { textContent: text, title: num(v) });
+}
+
 /** Mass, center of gravity and inertia, for the checks panel. */
 function massRows(c) {
+  const largest = Math.max(...c.inertia.flat().map(Math.abs));
+  const about = [`About the ${c.cg ? "center of gravity" : "reference point"}, in basic axes`, ...(c.wtmass === 1 ? [] : ["before WTMASS"])].join(", ");
   const heading = (textContent) => el("h2", { textContent });
   const showCg = el("input", { type: "checkbox", checked: state.showCg });
   showCg.onchange = () => { state.showCg = showCg.checked; app.redraw(); };
@@ -132,14 +141,15 @@ function massRows(c) {
     list([
       [c.wtmass === 1 ? "Total" : "Total, before WTMASS", c.mass],
       ...(c.wtmass === 1 ? [] : [["Total × WTMASS", c.mass * c.wtmass]]),
-      ...(c.cg?.map((v, k) => [`Center of gravity ${"XYZ"[k]}`, v]) ?? [["Center of gravity", "none"]]),
+      ...(c.cg?.map((v, k) => [`Center of gravity ${"XYZ"[k]}`, state.mesh ? rounded(v, state.mesh.size) : v]) ?? [["Center of gravity", "none"]]),
     ]),
     ...(c.cg ? [el("label", {}, showCg, "Show the center of gravity")] : []),
     heading("Inertia matrix"),
+    el("p", { className: "note", textContent: `${about}. The products of inertia have a minus sign, as in −Ixy.` }),
     el("table", {},
       el("thead", {}, el("tr", {}, ...["", "X", "Y", "Z"].map((textContent) => el("th", { textContent })))),
       el("tbody", {}, ...c.inertia.map((row, k) => el("tr", {}, el("th", { textContent: "XYZ"[k] }),
-        ...row.map((v) => el("td", { textContent: inertia(v), title: num(v) })))))),
+        ...row.map((v) => el("td", { textContent: inertia(Math.abs(v) < 1e-6 * largest ? 0 : v), title: num(v) })))))),
   ];
 }
 

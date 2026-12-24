@@ -13,7 +13,7 @@
 </head>
 <body>
   <aside id="controls">
-    <header><h1 id="title">NASTRAN viewer</h1><button type="button" id="hide-controls" title="Hide the sidebar" aria-label="Hide the sidebar">«</button></header>
+    <header><h1 id="title"></h1><button type="button" id="hide-controls" title="Hide the sidebar" aria-label="Hide the sidebar">«</button></header>
     <button type="button" id="modified" class="history-link changed" title="The model differs from the file. Show the changes" aria-controls="history" aria-expanded="false" hidden></button>
     <section id="unsolved" hidden>
       <div class="buttons"><button type="button" id="solve" class="primary" title="Solve for the modes (SOL 103)">Solve</button><button type="button" id="solve-settings" title="Number of modes, frequency range and parameters">Solve settings</button></div>
@@ -133,17 +133,20 @@
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 6h4l1.5-2.5h5L14 6h4v10.5H2z"/><circle cx="10" cy="11" r="3"/></svg><span role="status">Copy image</span></button>
       <button type="button" id="save-gif" class="action" title="Save one cycle of the motion as an animated GIF" aria-label="Save GIF">
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2 4h16v12H2zM5.5 4v12M14.5 4v12M2 8h3.5M2 12h3.5M14.5 8H18M14.5 12H18"/></svg><span>Save GIF</span></button>
-      <button type="button" id="cancel-solve" class="action" title="Cancel solving; it stops at the end of the current step" hidden>
-        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="m5 5 10 10M15 5 5 15"/></svg><span role="status"></span></button>
       <button type="button" id="show-checks" class="action" aria-expanded="false" aria-controls="checks" title="Show the model checks" hidden>
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M10 2.5 18.5 17h-17zM10 7.5v5M10 14.2v.8"/></svg><span></span></button>
     </div>
-    <details id="progress" open hidden>
-      <summary>Solving <span id="progress-time" class="time"></span></summary>
-      <progress id="progress-bar" max="1" value="0" aria-label="Part of the solve that is done"></progress>
-      <p id="progress-subcase" hidden></p>
-      <ol id="progress-stages"></ol>
-    </details>
+    <div id="progress" hidden>
+      <details open>
+        <summary>Solving <span id="progress-percent"></span> <span id="progress-time" class="time"></span></summary>
+        <progress id="progress-bar" max="1" value="0" aria-label="Part of the solve that is done"></progress>
+        <p id="progress-subcase" hidden></p>
+        <ol id="progress-stages"></ol>
+      </details>
+      <button type="button" id="cancel-solve" title="It stops at the end of the current step">Cancel</button>
+    </div>
+    <span id="solve-status" class="unseen" role="status"></span>
+    <div id="notice" role="status"></div>
     <div id="legend" hidden></div>
     <div id="busy" role="status" hidden></div>
     <div id="error" role="alert" hidden></div>
@@ -151,9 +154,9 @@
   </main>
   </div>
   <dialog id="palette" aria-label="Commands">
-    <input type="text" role="combobox" aria-expanded="true" aria-controls="commands" aria-label="Command, or ID of a grid or element" placeholder="Type a command, or the ID of a grid or element" autocomplete="off" spellcheck="false">
+    <input type="text" role="combobox" aria-expanded="true" aria-controls="commands" aria-label="Command, or ID of a grid, element or card" placeholder="Type a command, or the ID of a grid, element or card" autocomplete="off" spellcheck="false">
     <div id="commands" role="listbox" aria-label="Commands"></div>
-    <p hidden>Nothing found. For an ID, type for example 12, grid 12 or mode 3.</p>
+    <p hidden>Nothing found. For an ID, type for example 12, grid 12 PSHELL 3 or mode 3.</p>
   </dialog>
 </body>
 </html>

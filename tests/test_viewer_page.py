@@ -79,7 +79,7 @@ def settled(page: Page) -> None:
     page.evaluate("window.quiet = 0")
     page.wait_for_function("""() => {
         const hidden = (id) => document.getElementById(id).hidden;
-        const done = globalThis.nastranViewer?.state.mesh && window.pending === 0 && hidden("busy") && hidden("cancel-solve");
+        const done = globalThis.nastranViewer?.state.mesh && window.pending === 0 && hidden("busy") && !nastranViewer.state.solving;
         window.quiet = done ? window.quiet + 1 : 0;
         return window.quiet > 4;
     }""", polling="raf")
@@ -305,7 +305,7 @@ def test_own_solve_never_gives_an_error(show) -> None:
             ? Promise.resolve(new Response('{"state": "running", "fraction": 0.5}')) : fetch(url, options));
     }""")
     choose(page, "Solve for modes (SOL 103)")
-    page.locator("#cancel-solve").wait_for()
+    page.wait_for_function("nastranViewer.state.solving")
     assert wait_for_solve(page.url)["state"] == "done"
     page.click("#next-mode")
     page.wait_for_function("window.pending === 0 && nastranViewer.state.shape")
@@ -332,18 +332,20 @@ def test_progress_panel_shows_the_stage_of_the_solve(show) -> None:
     page = show(coleus.read_bdf_str(SHELLS))
     page.evaluate("""() => {
         const { fetch } = window;
-        window.answer = { state: "running", fraction: 0.4, elapsed: 0.5, stage: 2, seconds: [1.14, 0.6, 185, null], step: 8,
-            phase: "READ", detail: "43 of 100 modes found, shift 2, iteration 17", subcase: 2, subcases: 3 };
+        const names = ["Build the matrices", "Constraints and reduction", "Find the modes", "Recover shapes, forces and stresses"];
+        window.stages = (...times) => names.map((name, i) => [name, times[i]]);
+        window.answer = { state: "running", fraction: 0.4, elapsed: 0.2, time: "0.2 s", stage: 2, stages: stages("1.1 s", "0.6 s", "3 min 05 s", ""),
+            doing: "43 of 100 modes found, shift 2, iteration 17", phase: "READ", detail: "", subcase: 2, subcases: 3 };
         window.fetch = (url, options) => (window.answer && url === "/api/solve"
             ? Promise.resolve(new Response(JSON.stringify(window.answer))) : fetch(url, options));
     }""")
     choose(page, "Solve for modes (SOL 103)")
-    page.locator("#cancel-solve").wait_for()
+    page.wait_for_function("nastranViewer.state.solving")
     panel = page.locator("#progress")
     assert panel.is_hidden()  # too short to be worth it so far
-    page.evaluate("window.answer.elapsed = 187")
+    page.evaluate("Object.assign(window.answer, { elapsed: 187, time: '3 min 07 s' })")
     panel.wait_for()
-    assert panel.locator("summary").inner_text().split() == ["Solving", "3", "min", "07", "s"]
+    assert panel.locator("summary").inner_text().split() == ["Solving", "40", "%", "3", "min", "07", "s"]
     assert page.locator("#progress-subcase").inner_text() == "Subcase 2 of 3"
     assert panel.locator("li .time").all_text_contents() == ["1.1 s", "0.6 s", "3 min 05 s", ""]
     now = panel.locator("li[aria-current=step]")
@@ -351,7 +353,7 @@ def test_progress_panel_shows_the_stage_of_the_solve(show) -> None:
     assert now.locator("p").inner_text() == "43 of 100 modes found, shift 2, iteration 17"
     # It stays closed while the solve goes on.
     panel.locator("summary").click()
-    page.evaluate("Object.assign(window.answer, { step: 11, stage: 3, detail: '', seconds: [1, 1, 190, 2] })")
+    page.evaluate("Object.assign(window.answer, { stage: 3, doing: 'Forces, stresses and effective mass', stages: stages('1.0 s', '1.0 s', '3 min 10 s', '2.0 s') })")
     now.locator("p", has_text="Forces, stresses and effective mass").wait_for(state="attached")
     assert not now.locator("p").is_visible()
     page.evaluate("window.answer = null")
@@ -905,7 +907,7 @@ def test_pictures_say_what_they_show(show, tmp_path: Path) -> None:
     picture = page.evaluate(pixels)
     assert picture["corner"][3] == 0
     f = page.locator("#mode-text").inner_text()
-    assert picture["texts"][-3:] == ["Viewer shells - K6ROT 100", f"Subcase 1: K6ROT 100, Mode 1, {f}", "Modified: 1 change from the file"]
+    assert picture["texts"][-3:] == ["Viewer shells", f"Subcase 1: K6ROT 100, Mode 1, {f}", "Modified: 1 change from the file"]
     choose(page, "Picture options", "Dark background")
     page.locator("#commands .title", has_text="Caption").click()
     close_palette(page)
@@ -1002,11 +1004,11 @@ def test_saved_sweep_says_why_there_are_no_values(show, tmp_path: Path) -> None:
 
 # --- nodal lines ----------------------------------------------------------------------------------
 
-def _plate(n: int = 4) -> str:
-    """Square plate, clamped along x = 0."""
+def _plate(n: int = 4, length: float = 1.0) -> str:
+    """Plate of width 1, clamped along x = 0."""
     k = n + 1
     lines = ["SOL 103", "CEND", "METHOD = 1", "SPC = 1", "BEGIN BULK", "EIGRL,1,,,3", "MAT1,1,7.+10,,.33,2700.", "PSHELL,1,1,.01,1"]
-    lines += [f"GRID,{j * k + i + 1},,{i / n},{j / n},0." for j in range(k) for i in range(k)]
+    lines += [f"GRID,{j * k + i + 1},,{length * i / n},{j / n},0." for j in range(k) for i in range(k)]
     lines += [f"CQUAD4,{j * n + i + 1},1,{j * k + i + 1},{j * k + i + 2},{j * k + i + k + 2},{j * k + i + k + 1}" for j in range(n) for i in range(n)]
     lines += [f"SPC1,1,123456,{j * k + 1}" for j in range(k)]
     return "\n".join([*lines, "ENDDATA"])
@@ -1684,3 +1686,291 @@ def test_results_with_changes_from_python_say_so(show) -> None:
     page.click("#open-palette")
     page.fill("#palette input", "Reload file")
     assert page.locator("#commands .title", has_text="Reload file").count() == 0  # there is no path to read it from
+
+
+# --- style and UX of the second review -------------------------------------------------------------
+# The U-numbers from 24 on are those of reviews/NASTRAN_VIEWER_ADVERSARIAL_REVIEW_ROUND2.md.
+
+# U24. Small changes of frequency read "−0.0 %", and tables dropped zeros at the end, so "2.7" stood above "2.832".
+def test_frequencies_have_four_digits_and_small_changes_show(show) -> None:
+    page = show(coleus.read_bdf_str(_plate()))
+    texts = page.evaluate("""async () => {
+        const { changeInPercent: change, frequency } = await import("/common.js");
+        return {
+            changes: [[99.9688, 100], [100, 100], [100 + 1e-9, 100], [112.34, 100], [100.996, 100], [50, 100]].map((c) => change(...c)),
+            frequencies: [2.7, 2.832, 0, 1234.5, 12345.6, 9999.9, 0.05].map((f) => frequency(f, false, false)),
+        };
+    }""")
+    assert texts["changes"] == ["−0.031 %", "0 %", "0 %", "+12.3 %", "+1.0 %", "−50.0 %"]
+    assert texts["frequencies"] == ["2.700", "2.832", "0", "1235", "12350", "10000", "0.05000"]
+    solve(page)
+    set_value(page, "Edit property", "PSHELL #1", "T", ".010001")
+    close_palette(page)
+    solve(page)
+    history(page)
+    for row in page.locator("#comparison tbody tr").all_inner_texts():
+        assert re.fullmatch(r"\+0\.0\d\d %", row.split("\t")[4]), row
+
+
+# How much of the free width and of the height the model at rest takes, where its middle is in pixels from the left, and
+# whether all of it is in the window.
+EXTENT = """() => {
+    const { view, state: { mesh } } = nastranViewer, p = view.camera.position.clone(), { clientWidth: w, clientHeight: h } = view.container;
+    const scale = view.scaleNow, xs = [], ys = [];
+    view.setScale(0);
+    for (let g = 0; g < mesh.nGrids; g++) { view.gridPosition(g, p).project(view.camera); xs.push((p.x + 1) / 2 * w); ys.push((1 - p.y) / 2 * h); }
+    view.setScale(scale);
+    const [x0, x1, y0, y1] = [Math.min(...xs), Math.max(...xs), Math.min(...ys), Math.max(...ys)];
+    return { width: (x1 - x0) / w, height: (y1 - y0) / h, x0, x1, inside: x0 >= 0 && x1 <= w && y0 >= 0 && y1 <= h };
+}"""
+
+
+# U26. "Fit" put a sphere around the model in the window, so a long model used 40 % of its width at most.
+def test_fit_uses_the_window(show) -> None:
+    page = show(coleus.read_bdf_str(_plate(length=10.0)))
+    for angle in ("Isometric", "From −Y", "From +Z", "From −X"):
+        choose(page, "Change view angle", angle)
+        settled(page)
+        extent = page.evaluate(EXTENT)
+        assert extent["inside"]
+        if angle != "From −X":  # there it is a line from the end, with nothing to fit
+            assert max(extent["width"], extent["height"]) > 0.7, (angle, extent)
+    # Also after the window has changed, unless the user has zoomed.
+    choose(page, "Change view angle", "From +Z")
+    page.set_viewport_size({"width": 760, "height": 700})
+    settled(page)
+    extent = page.evaluate(EXTENT)
+    assert extent["inside"] and extent["width"] > 0.7
+
+
+# U26, for the fix: the shape at its largest amplitude stays in the window, as pictures and GIFs have the same view.
+def test_fit_leaves_room_for_the_motion(show) -> None:
+    page = show(coleus.run_bdf_str(_plate(length=3.0)))
+    page.locator("#amplitude").fill("50")
+    for direction in ([1, -1, 1], [0, -1, 0]):
+        page.evaluate("(d) => { nastranViewer.view.view(d); nastranViewer.view.fit(); }", direction)
+        settled(page)
+        assert page.evaluate("""() => {
+            const { view, state: { mesh } } = nastranViewer, p = view.camera.position.clone();
+            let largest = 0;
+            for (const sign of [1, -1]) {
+                view.setScale(sign * mesh.size / 2);
+                for (let g = 0; g < mesh.nGrids; g++) { view.gridPosition(g, p).project(view.camera); largest = Math.max(largest, Math.abs(p.x), Math.abs(p.y)); }
+            }
+            return largest;
+        }""") <= 1
+
+
+# U27. The panel of the element covers the right of the view, and neither "Fit" nor "Find element" knew of it.
+def test_fit_and_find_center_the_model_beside_the_panel(show) -> None:
+    page = show(coleus.run_bdf_str(_plate(length=10.0)))
+    page.set_viewport_size({"width": 1440, "height": 800})
+    settled(page)
+    select(page, "CQUAD4 #6")
+    left = page.evaluate("document.getElementById('info').getBoundingClientRect().left - document.getElementById('view').getBoundingClientRect().left")
+    middle = page.evaluate("""() => {
+        const { view } = nastranViewer, p = view.controls.target.clone().project(view.camera);
+        return (p.x + 1) / 2 * view.container.clientWidth;
+    }""")
+    assert middle == pytest.approx(left / 2, abs=2)
+    choose(page, "Fit the model in the window")
+    settled(page)
+    extent = page.evaluate(EXTENT)
+    assert extent["inside"] and extent["x1"] < left
+    # What is clicked is still what is there.
+    for e in (0, 5, 15):
+        x, y = page.evaluate("""(e) => {
+            const { view, state: { mesh } } = nastranViewer, p = view.camera.position.clone(), sum = p.clone().set(0, 0, 0);
+            const grids = mesh.conn.subarray(mesh.conn_offset[e], mesh.conn_offset[e + 1]);
+            for (const g of grids) sum.add(view.gridPosition(g, p));
+            sum.divideScalar(grids.length).project(view.camera);
+            return [(sum.x + 1) / 2 * view.container.clientWidth, (1 - sum.y) / 2 * view.container.clientHeight];
+        }""", e)
+        assert page.evaluate("([x, y]) => nastranViewer.view.pick(x, y)", [x, y]) == {"element": e}
+    page.get_by_role("button", name="Clear selection").click()
+    choose(page, "Fit the model in the window")
+    settled(page)
+    assert page.evaluate("nastranViewer.view.shift") == 0
+
+
+# U28. One label per cell of the window was drawn at its point, not in the cell, so labels lay over each other and a
+# half-covered ID read as another number.
+@pytest.mark.parametrize("shape", ["deformed", "animated"])
+def test_labels_do_not_cover_each_other(show, shape) -> None:
+    page = show(coleus.run_bdf_str(_plate(24)))
+    page.locator("#grid-labels").check(force=True)
+    page.locator("#element-labels").check(force=True)
+    page.locator(f"input[name=shape][value={shape}]").check(force=True)
+    boxes = page.evaluate("""async () => {
+        const { labels, drawLabels } = await import("/labels.js");
+        const { ctx } = labels, out = [];
+        labels.stale = true;
+        labels.time = -Infinity;
+        for (const [name, tag] of [["fillText", false], ["fillRect", true]]) {
+            ctx[name] = (...args) => {
+                if (tag) out.push([args[0], args[1], args[0] + args[2], args[1] + args[3]]);
+                else if (ctx.fillStyle === "#ffffff") { const w = ctx.measureText(args[0]).width / 2; out.push([args[1] - w, args[2] - 8, args[1] + w, args[2]]); }
+            };
+        }
+        drawLabels(performance.now(), false);
+        delete ctx.fillText;
+        delete ctx.fillRect;
+        return { boxes: out, grids: labels.grids.length, elements: labels.elements.length };
+    }""")
+    b = np.array(boxes["boxes"])
+    assert boxes["grids"] > 20 and boxes["elements"] > 20 and len(b) == boxes["grids"] + boxes["elements"]
+    x, y = (np.minimum(b[:, None, k + 2], b[None, :, k + 2]) - np.maximum(b[:, None, k], b[None, :, k]) for k in (0, 1))
+    meets = (x > 0.01) & (y > 0.01)
+    assert meets.sum() == len(b)  # each only with itself
+
+
+# U29. The answer that drops everything was preselected, so Enter twice lost all changes and solves for good.
+def test_enter_twice_does_not_reload(show, tmp_path: Path) -> None:
+    path = tmp_path / "shells.bdf"
+    path.write_text(SHELLS)
+    page = show(path)
+    set_thickness(page, ".02")
+    page.click("#open-palette")
+    page.fill("#palette input", "Reload file")
+    page.keyboard.press("Enter")
+    page.keyboard.press("Enter")
+    settled(page)
+    assert info(page)["model"]["settings"] != {}
+
+
+# U30. IDs without an element were ignored in silence, and the list of changes did not say which elements were changed.
+def test_assigning_reports_unknown_ids_and_lists_the_elements(show) -> None:
+    page = show(coleus.read_bdf_str(SHELLS))
+    ids = sorted(page.evaluate("Array.from(nastranViewer.state.mesh.elem_ids)"))
+    first = [i for i in ids if element_property(page, i) == 11]
+    choose(page, "Assign property", "PCOMP #12")
+    rows = page.locator("#commands [role=option]")
+    page.fill("#palette input", f"{first[0]}, 90001, 95000-95010")
+    assert "Change 1 element" in rows.first.inner_text() and "no element 90001, 95000–95010" in rows.first.inner_text()
+    page.fill("#palette input", "90001")
+    assert "Nothing to change" in rows.first.inner_text() and "no element 90001" in rows.first.inner_text()
+    # The gaps in a range are normal.
+    page.fill("#palette input", f"{first[0]}-{first[-1]}")
+    assert "no element" not in rows.first.inner_text()
+    rows.first.click()
+    settled(page)
+    close_palette(page)
+    page.click("#modified")
+    settled(page)
+    text = page.locator("#history-list ul:not(.runs) li").inner_text()
+    assert "PCOMP #12" in text and "file: PSHELL #11" in text and f"#{first[0]}" in text
+    page.get_by_role("button", name=f"#{first[1]}", exact=True).click()
+    settled(page)
+    assert page.locator("#info strong").inner_text() == f"CQUAD4 #{first[1]}"
+
+
+def element_property(page: Page, eid: int) -> int:
+    return page.evaluate("(id) => { const { mesh: m } = nastranViewer.state; return m.properties[m.elem_prop[m.elem_ids.indexOf(id)]]?.[1]; }", eid)
+
+
+# U32 and U40. "Copy changes" from the palette, and undo and redo with the keyboard, gave no sign of what they did.
+def test_commands_without_a_place_of_their_own_say_what_they_did(show) -> None:
+    page = show(coleus.read_bdf_str(SHELLS))
+    page.evaluate("navigator.clipboard.write = async () => {}")
+    notice = page.locator("#notice")
+    set_thickness(page, ".02")
+    mod = "Meta" if page.evaluate("navigator.platform.startsWith('Mac')") else "Control"
+    choose(page, "Copy changes")
+    notice.get_by_text("Changes copied as Python code").wait_for()
+    page.keyboard.press(f"{mod}+z")
+    notice.get_by_text("Undone: PSHELL #11 T").wait_for()
+    page.keyboard.press(f"{mod}+Shift+z")
+    notice.get_by_text("Redone: PSHELL #11 T").wait_for()
+    page.wait_for_function("document.getElementById('notice').textContent === ''")
+
+
+# U36. The button that cancels a solve read "× Solving… 28 %", and as a live region it was read out every 0.3 s.
+def test_a_solve_is_cancelled_with_a_button_that_says_so(show) -> None:
+    page = show(coleus.read_bdf_str(SHELLS))
+    page.evaluate("""() => {
+        const { fetch } = window;
+        window.said = [];
+        window.answer = { state: "running", fraction: 0.28, elapsed: 5, time: "5.0 s", stage: 0, stages: [["Build the matrices", "5.0 s"]],
+            doing: "", phase: "", detail: "", subcase: 1, subcases: 1 };
+        window.fetch = (url, options) => {
+            if (url === "/api/solve/cancel") window.answer = { state: "cancelled" };
+            return url.startsWith("/api/solve") ? Promise.resolve(new Response(JSON.stringify(window.answer))) : fetch(url, options);
+        };
+        new MutationObserver(() => window.said.push(document.getElementById("solve-status").textContent)).observe(document.getElementById("solve-status"), { childList: true });
+    }""")
+    choose(page, "Solve for modes (SOL 103)")
+    cancel = page.locator("#progress").get_by_role("button", name="Cancel", exact=True)
+    cancel.wait_for()
+    assert page.locator("#progress-percent").inner_text() == "28 %"
+    assert page.evaluate("document.querySelector('#progress [role=status], #progress [aria-live]')") is None
+    page.locator("#progress summary").click()
+    assert cancel.is_visible()  # also with the stages closed
+    cancel.click()
+    settled(page)
+    assert page.locator("#progress").is_hidden() and page.evaluate("window.said") == ["Solving", "Cancelled"]
+
+
+# U38. Properties and materials were not found by their ID, and "Solve now" was preselected above the values of a card.
+def test_the_palette_finds_cards_by_id(show) -> None:
+    page = show(coleus.read_bdf_str(SHELLS))
+    titles = page.locator("#commands .title")
+    page.click("#open-palette")
+    for typed, expected in (("PCOMP 12", ["PCOMP #12"]), ("mat8 #2", ["MAT8 #2"]), ("material 1", ["MAT1 #1"]), ("pid 11", ["PSHELL #11"])):
+        page.fill("#palette input", typed)
+        assert titles.all_inner_texts()[: len(expected)] == expected
+    page.fill("#palette input", "2")
+    assert {"Grid #2", "MAT8 #2"} <= set(titles.all_inner_texts())
+    page.fill("#palette input", "pshell 11")
+    page.keyboard.press("Enter")
+    page.locator("#commands .title", has_text=re.compile("^T$")).wait_for()
+    assert page.locator("#commands [aria-selected=true] .title").inner_text() == "MID1"
+    assert titles.all_inner_texts()[-1] == "Solve now"
+    close_palette(page)
+    choose(page, "Solve settings")
+    assert page.locator("#commands [aria-selected=true] .title").inner_text() != "Solve now"
+
+
+# U41. The inertia matrix did not say its point, axes and sign, the energy behind the percentage had no name, and round-off
+# of the center of gravity was shown as "-0.000001086".
+def test_mass_and_energy_say_what_they_are(show) -> None:
+    page = show(coleus.run_bdf_str(_plate(length=10.0)))
+    page.evaluate("""() => {
+        const { fetch } = window;
+        window.fetch = async (url, ...rest) => {
+            const answer = await fetch(url, ...rest);
+            return url.includes("/checks") ? new Response(JSON.stringify({ ...await answer.json(), wtmass: 2, cg: [5.0000000001, 0.5, -0.000001086] })) : answer;
+        };
+        nastranViewer.state.checks.clear();
+    }""")
+    page.click("#next-mode")
+    page.select_option("#color", "energy")
+    settled(page)
+    page.evaluate("import('/checks.js').then((m) => m.loadChecks())")
+    choose(page, "Model checks")
+    settled(page)
+    text = page.locator("#checks-list").inner_text()
+    assert "About the center of gravity, in basic axes, before WTMASS." in text and "minus sign" in text
+    cg = page.locator("#checks-list dd").all_inner_texts()[2:5]
+    assert cg == ["5", "0.5", "0"]
+    select(page, "CQUAD4 #1")
+    assert re.fullmatch(r"[\d.]+ % \(energy .+\)", panel(page)["Strain energy, mode 2"])
+
+
+# U44. A deck without TITLE was headed by its file name until it was solved, and then by "NASTRAN SOL 103".
+def test_the_title_is_that_of_the_deck_or_the_name_of_its_file(show, tmp_path: Path) -> None:
+    title = "document.getElementById('title').textContent"
+    path = tmp_path / "wing.bdf"
+    path.write_text(_plate())
+    page = show(path)
+    assert page.evaluate(title) == "wing.bdf"
+    solve(page)
+    assert page.evaluate(title) == "wing.bdf"
+    choose(page, "Solve settings", "Title")
+    enter(page, "Wing")
+    close_palette(page)
+    solve(page)
+    assert page.evaluate(title) == "Wing"
+    page = show(coleus.read_bdf_str(_plate()))
+    assert page.evaluate(title) == ""
+    solve(page)
+    assert page.evaluate(title) == "" and "NASTRAN SOL 103" not in page.locator("body").inner_text()

@@ -37,8 +37,13 @@ class Subcase(NamedTuple):
     file: str = ""
 
 
+def file_name(result: Any) -> str:
+    """Of a result or model, or empty."""
+    return result.path.name if result.path else ""
+
+
 def solved_subcases(results: Any) -> list[Subcase]:
-    return [Subcase(r.subcase_id, r.label, r.result) for r in results]
+    return [Subcase(r.subcase_id, r.label, r.result, file_name(r.result)) for r in results]
 
 
 # Whole results of earlier solves are kept up to this size, in bytes; the oldest are dropped first.
@@ -92,7 +97,8 @@ class Solver:
                 self.solved_with = self.settings
                 self._add_run(self.settings, self.changes, server.subcases)
         # In full, as the working directory can change.
-        self.path = self.model.path.absolute() if self.model is not None and self.model.path else None
+        path = (self.model.path or server.subcases[0].result.path) if self.model is not None else None
+        self.path = path and path.absolute()
         self._list_cards()
 
     def _list_cards(self) -> None:
@@ -126,7 +132,7 @@ class Solver:
     @property
     def file(self) -> str:
         """Name of the file of the model, or empty."""
-        return self.model.path.name if self.model is not None and self.model.path else ""
+        return self.path.name if self.path else ""
 
     def _run_info(self, run: Run) -> dict[str, Any]:
         return {
@@ -605,9 +611,19 @@ def _revision(query: str) -> tuple[int, ...] | None:
     return _two_numbers(query, "revision")
 
 
-def _title(r: Any) -> str:
-    """Without the name that the solver gives to the only subcase of a deck without SUBCASE."""
-    return re.sub(r"( - |^)DEFAULT$", "", r.title)
+# What the solver heads results with if the deck has no TITLE, which says nothing about the model.
+_NO_TITLE = "NASTRAN SOL 103"
+
+
+def _title(sc: Subcase, solver: Solver) -> str:
+    """`TITLE` of the deck or, without one, the name of its file. Empty if there is no file either."""
+    if solver.model is None:
+        # Results are headed with the title and the label. A deck without SUBCASE gets the label DEFAULT.
+        title = re.sub(r"( - |^)DEFAULT$", "", sc.result.title).removesuffix(f" - {sc.label}")
+    else:
+        settings = solver.solved_with if _is_solved(sc.result) else solver.settings
+        title = (settings or {}).get("title", solver.model.title)
+    return title if title and title != _NO_TITLE else sc.file
 
 
 def _labels(subcases: list[Subcase]) -> list[str]:
@@ -632,7 +648,7 @@ def _info(subcases: list[Subcase], solver: Solver) -> dict[str, Any]:
             {
                 "id": sc.id,
                 "name": names[i],
-                "title": _title(r) if _is_solved(r) else solver.settings.get("title", r.title) or sc.file,
+                "title": _title(sc, solver),
                 "mesh": first.setdefault(r.viewer_info()["model_key"], i),
                 "solved": _is_solved(r),
                 "frequencies": r.frequencies_hz.tolist() if _is_solved(r) else [],

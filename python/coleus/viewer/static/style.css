@@ -129,6 +129,7 @@ input { accent-color: var(--accent); }
 #history ul:not(.runs) li > div { display: flex; justify-content: space-between; gap: 12px; }
 #history ul:not(.runs) button { padding: 0; border: 0; background: none; color: var(--accent); text-align: left; }
 #history ul:not(.runs) button:hover { text-decoration: underline; }
+#history .elements { display: flex; flex-wrap: wrap; gap: 0 6px; }
 #history .now { font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
 #history .file { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 #history .run { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; width: 100%; padding: 5px 8px; text-align: left; }
@@ -231,8 +232,13 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
 #busy { top: 12px; left: 50%; transform: translateX(-50%); }
 #busy::before { content: ""; display: inline-block; width: 11px; height: 11px; margin-right: 8px; vertical-align: -1px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin .8s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
+#notice { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); z-index: 1; padding: 6px 12px; background: #0c1015f2; border: 1px solid #465260; border-radius: 7px; }
+/* Always there, as screen readers only announce changes in what they know already. */
+#notice:empty { padding: 0; border: 0; }
+.unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 /* Below the buttons in the corner, which can take two lines. An error lies over it. */
 #progress { top: 94px; left: 12px; width: min(310px, calc(100% - 24px)); }
+#progress button { margin-top: 8px; }
 #progress summary { cursor: pointer; font-weight: 600; }
 #progress summary .time { float: right; }
 #progress .time { color: var(--muted); font-weight: 400; font-variant-numeric: tabular-nums; }

@@ -25,6 +25,8 @@ FAMILY_OF = {element: FAMILY.get(card, card) for card, elements in ELEMENTS_OF.i
 Settings = dict[str, Any]
 # The settings about cards; the others are solve settings.
 CARDS = ("cards", "added", "copied")
+# Elements to name in a change of many.
+LISTED = 5
 
 
 def new_cards(settings: Settings) -> Settings:
@@ -33,7 +35,8 @@ def new_cards(settings: Settings) -> Settings:
 
 
 def list_changes(settings: Settings, original: dict[str, dict[str, Any]], deck: dict[str, list[Any]]) -> list[dict[str, Any]]:
-    """One entry per change, with the value in the file. Elements that got the same property are one entry.
+    """One entry per change, with the value in the file. Elements that got the same property are one entry,
+    with the properties they have in the file and the first of the elements.
 
     `original` has the values in the file of all cards with changes, and `deck` the other settings,
     with one value per subcase.
@@ -60,7 +63,9 @@ def list_changes(settings: Settings, original: dict[str, dict[str, Any]], deck: 
         if len(entries) == 1:
             out += entries
         else:
-            out.append({"elements": len(entries), "family": family, "name": "PID", "value": pid})
+            first = sorted((e["card"] for e in entries), key=lambda title: int(title.split()[1]))[:LISTED]
+            was = sorted({int(e["file"]) for e in entries})
+            out.append({"elements": len(entries), "family": family, "name": "PID", "value": pid, "was": was, "first": first})
     return out
 
 

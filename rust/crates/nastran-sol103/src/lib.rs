@@ -345,11 +345,7 @@ fn materialize_subcase(
     strict: bool,
 ) -> Result<(Model, Vec<String>), NastranError> {
     let mut m = Model::clone(&deck.base_model);
-    m.title = if sc.label.is_empty() {
-        deck.title.clone()
-    } else {
-        format!("{} - {}", deck.title, sc.label)
-    };
+    m.title = deck.title_of(sc);
     m.spcs.extend(sc.spcs.iter().cloned());
     m.mpcs = sc.mpcs.clone();
     m.suports.extend(sc.suports.iter().cloned());

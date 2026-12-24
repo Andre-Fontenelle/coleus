@@ -763,6 +763,7 @@ pub struct SubcaseSpec {
 /// Complete multi-`SUBCASE` SOL 103 deck request decoupled from `nastran-bdf`.
 #[derive(Clone, Debug)]
 pub struct DeckRequest {
+    /// `TITLE` of the deck, or empty.
     pub title: String,
     pub sol: u32,
     /// Base structural mesh (grids, SPOINTs, coords, materials, properties, elements, OMITs).
@@ -772,4 +773,15 @@ pub struct DeckRequest {
     pub subcases: Vec<SubcaseSpec>,
     /// Non-fatal parser warnings to forward into results.
     pub parse_warnings: Vec<String>,
+}
+
+/// What results are headed with if the deck has no `TITLE`.
+pub const DEFAULT_TITLE: &str = "NASTRAN SOL 103";
+
+impl DeckRequest {
+    /// Title of the results of a subcase: that of the deck, or a default one, and the label.
+    pub fn title_of(&self, sc: &SubcaseSpec) -> String {
+        let title = if self.title.is_empty() { DEFAULT_TITLE } else { &self.title };
+        if sc.label.is_empty() { title.to_string() } else { format!("{title} - {}", sc.label) }
+    }
 }

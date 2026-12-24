@@ -89,6 +89,8 @@ fn card_to_py<'py>(py: Python<'py>, card: &Card) -> PyResult<Bound<'py, PyDict>>
 pub struct PySol103Result {
     /// What it was solved from, if that was a model with other values.
     origin: Option<Arc<Origin>>,
+    /// File of the model, in full.
+    path: Option<std::path::PathBuf>,
     inner: Sol103Result,
 }
 
@@ -313,6 +315,12 @@ impl PySol103Result {
     #[getter]
     fn title(&self) -> &str {
         &self.inner.title
+    }
+
+    /// File the model was read from, if any.
+    #[getter]
+    fn path(&self) -> Option<std::path::PathBuf> {
+        self.path.clone()
     }
 
     #[getter]
@@ -933,7 +941,7 @@ impl PyModel {
         let solved = run_cancellable(py, verbose, progress, token_of(cancel_token), move |tok, sink| {
             nastran_sol103::run_sol103_deck_shared(deck, &config, tok, sink)
         })?;
-        wrap_subcases(py, solved, origin)
+        wrap_subcases(py, solved, origin, self.path.as_deref().map(full_path))
     }
 
     /// Find the modes for a grid of values of one or two material properties, from a few full
@@ -985,7 +993,7 @@ impl PyModel {
             run_sweep(deck, source, axes, tolerance, &config, tok, sink)
         })?;
         let file = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-        Ok(PySweepResult { inner, origin, settings: settings.unbind(), deck_values, relative, title: self.title.clone(), file: file.unwrap_or_default() })
+        Ok(PySweepResult { inner, origin, settings: settings.unbind(), deck_values, relative, title: self.title.clone(), file: file.unwrap_or_default(), path: self.path.as_deref().map(full_path) })
     }
 
     /// Warnings, mass properties (in input units, `None` if unknown) and unconnected grids, with
@@ -1091,6 +1099,7 @@ pub struct PySweepResult {
     relative: bool,
     title: String,
     file: String,
+    path: Option<std::path::PathBuf>,
 }
 
 impl PySweepResult {
@@ -1262,7 +1271,7 @@ impl PySweepResult {
         let inner = run_cancellable(py, false, progress, token_of(cancel_token), |tok, sink| self.inner.result(point, tok, sink))?;
         let mut origin = self.origin.clone();
         origin.settings.replace(self.inner.edits(point));
-        Ok(PySol103Result { inner, origin: Some(Arc::new(origin)) })
+        Ok(PySol103Result { inner, origin: Some(Arc::new(origin)), path: self.path.clone() })
     }
 
     /// See `Sol103Result.viewer_info`.
@@ -1468,10 +1477,15 @@ fn run_reporting<T: Send>(
     result.map_err(map_nastran_err)
 }
 
-fn wrap_subcases(py: Python<'_>, solved: Vec<SubcaseResult>, origin: Option<Arc<Origin>>) -> PyResult<Vec<PySubcaseResult>> {
+/// In full, as the working directory can change.
+fn full_path(path: &std::path::Path) -> std::path::PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn wrap_subcases(py: Python<'_>, solved: Vec<SubcaseResult>, origin: Option<Arc<Origin>>, path: Option<std::path::PathBuf>) -> PyResult<Vec<PySubcaseResult>> {
     let mut out = Vec::with_capacity(solved.len());
     for sc in solved {
-        let py_res = Py::new(py, PySol103Result { inner: sc.result, origin: origin.clone() })?;
+        let py_res = Py::new(py, PySol103Result { inner: sc.result, origin: origin.clone(), path: path.clone() })?;
         out.push(PySubcaseResult {
             subcase_id: sc.subcase_id,
             label: sc.label,
@@ -1818,7 +1832,7 @@ fn run_sol103(
         nastran_sol103::run_sol103_shared(Arc::new(model), &config, tok, sink)
     })?;
 
-    Ok(PySol103Result { inner: result, origin: None })
+    Ok(PySol103Result { inner: result, origin: None, path: None })
 }
 
 /// Parse and solve a NASTRAN `.bdf` file (multi-SUBCASE, INCLUDE, small/large/free-field) with GIL released.
@@ -1837,6 +1851,7 @@ fn run_bdf_file(
     cancel_token: Option<PyRef<'_, PyCancellationToken>>,
     verbose: bool,
 ) -> PyResult<Vec<PySubcaseResult>> {
+    let file = full_path(std::path::Path::new(&path));
     let config = SolveConfig {
         mode: SolveMode::Production,
         num_threads,
@@ -1851,7 +1866,7 @@ fn run_bdf_file(
         let deck = nastran_bdf::parse_bdf_file(std::path::Path::new(&path))?;
         nastran_sol103::run_sol103_deck_shared(Arc::new(deck), &config, tok, sink)
     })?;
-    wrap_subcases(py, solved, None)
+    wrap_subcases(py, solved, None, Some(file))
 }
 
 /// Parse and solve an in-memory NASTRAN `.bdf` string (optional `base_dir` for relative `INCLUDE`) with GIL released.
@@ -1886,7 +1901,7 @@ fn run_bdf_str(
         let deck = nastran_bdf::parse_bdf_str(&content, bd)?;
         nastran_sol103::run_sol103_deck_shared(Arc::new(deck), &config, tok, sink)
     })?;
-    wrap_subcases(py, solved, None)
+    wrap_subcases(py, solved, None, None)
 }
 
 /// Return build and capability metadata for `coleus`.

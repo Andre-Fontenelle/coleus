@@ -103,7 +103,6 @@ fn parse_lines_to_model(lines: &[(usize, String)]) -> Result<ModelOnly, NastranE
         })
         .cloned()
         .collect();
-    let has_title = lexed.case_control_lines.iter().any(|(_, l)| command(l) == "TITLE");
 
     let mut deck = lexed_to_deck(lexed)?;
     let mut skipped: std::collections::BTreeMap<String, usize> = Default::default();
@@ -120,7 +119,7 @@ fn parse_lines_to_model(lines: &[(usize, String)]) -> Result<ModelOnly, NastranE
         Err(_) => (deck.base_model, deck.subcases[0].params),
     };
     Ok(ModelOnly {
-        title: if has_title { deck.title } else { String::new() },
+        title: deck.title,
         model,
         params,
         deck: full,
@@ -179,11 +178,7 @@ pub fn parse_bdf_file_single(path: &Path) -> Result<Model, NastranError> {
 /// Materialize a specific [`SubcaseSpec`] on top of `deck.base_model` into a ready-to-solve [`Model`].
 pub fn materialize_subcase_model(deck: &DeckRequest, sc: &SubcaseSpec) -> Model {
     let mut m = Model::clone(&deck.base_model);
-    m.title = if sc.label.is_empty() {
-        deck.title.clone()
-    } else {
-        format!("{} - {}", deck.title, sc.label)
-    };
+    m.title = deck.title_of(sc);
     m.spcs.extend(sc.spcs.iter().cloned());
     m.mpcs = sc.mpcs.clone();
     m.suports.extend(sc.suports.iter().cloned());

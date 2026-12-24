@@ -1,7 +1,7 @@
 // The panel with the changes from the file and all solves so far. Both are kept on the server.
 
 import { download } from "./capture.js";
-import { $, cardNumber, count, el, frequency, runName, withHash } from "./common.js";
+import { $, cardNumber, changeInPercent, count, el, frequency, notify, runName, withHash } from "./common.js";
 import { getJson, postJson } from "./data.js";
 import { SETTINGS, cardCommand, edit, removeCard } from "./editing.js";
 import { ALIKE, runColor, runLines } from "./nodal.js";
@@ -25,8 +25,10 @@ function describe(change) {
   }
   if (change.elements) {
     const { properties, elements_of: of } = state.info.model;
-    const suits = (t) => of[t.split(" ")[0]].includes(of[change.family][0]) && Number(t.split(" ")[1]) === change.value;
-    return { name: `Property of ${count(change.elements, "element")}`, now: withHash(properties.find(suits) ?? `PID ${change.value}`) };
+    const suits = (t, pid) => of[t.split(" ")[0]].includes(of[change.family][0]) && Number(t.split(" ")[1]) === pid;
+    const property = (pid) => withHash(properties.find((t) => suits(t, pid)) ?? `PID ${pid}`);
+    const more = change.was.length > 3 ? ` and ${change.was.length - 3} more` : "";
+    return { name: `Property of ${count(change.elements, "element")}`, now: property(change.value), file: change.was.slice(0, 3).map(property).join(", ") + more };
   }
   const value = (v) => (v === null ? "blank" : cardNumber(change.card, change.name, v));
   return { name: `${withHash(change.card)} ${change.name}`, now: value(change.value), file: value(change.file) };
@@ -48,8 +50,10 @@ const resetAll = () => edit((all) => { for (const key of Object.keys(all)) delet
 
 /** Undoes the last change, or makes it again. */
 export async function step(back) {
+  const what = state.info.model[back ? "undo" : "redo"];
   try {
     await app.takeInfo(await postJson(back ? "/api/undo" : "/api/redo", undefined, state.info.revision));
+    notify(`${back ? "Undone" : "Redone"}: ${what}`);
   } catch (e) {
     if (e.outdated) await app.catchUp();
     app.showError(e);
@@ -59,24 +63,30 @@ export async function step(back) {
 /** Copies the changes as Python code for `Model.solve`. Saves them if the browser does not let the page copy. */
 export async function copyChanges() {
   const blob = fetch("/api/changes").then((r) => r.text()).then((text) => new Blob([text], { type: "text/plain" }));
-  const copy = $("copy-changes");
+  const done = (text) => ($("history").hidden ? notify(`Changes ${text.toLowerCase()} as Python code`) : tell($("copy-changes"), text, true));
   try {
     await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
-    if (copy) tell(copy, "Copied", true);
+    done("Copied");
   } catch {
     try {
       download(await blob, "changes.py");
-      if (copy) tell(copy, "Saved", true);
+      done("Saved");
     } catch (e) {
       app.showError(e);
     }
   }
 }
 
+/** The first of the elements that got another property, to find them on the model. */
+function elementLinks({ elements, first }) {
+  const links = first.map((title) => button(`#${title.split(" ")[1]}`, `Select ${withHash(title)} and zoom in on it`, () => app.goTo(app.matches(title)[0].hit)));
+  return el("div", { className: "elements" }, el("span", {}, ...links.flatMap((link, i) => (i ? [", ", link] : [link])), elements > first.length ? ` and ${(elements - first.length).toLocaleString("en-US")} more` : ""));
+}
+
 function changeRow(change) {
   const { name, now, file } = describe(change);
   const title = change.card && canEdit() ? button(name, `Show the values of ${withHash(change.card)}`, () => app.palette.open([cardCommand(change.card)])) : el("span", { textContent: name });
-  return el("li", {}, el("div", {}, title, el("span", { className: "now", textContent: now })),
+  return el("li", {}, el("div", {}, title, el("span", { className: "now", textContent: now })), ...(change.elements ? [elementLinks(change)] : []),
     el("div", { className: "file" }, el("span", { textContent: file === undefined ? "" : `file: ${file}` }),
       button(change.new ? "Remove" : "Reset", change.new ? "Remove this card" : "Go back to the value of the file", attempt(() => reset(change)), { ariaLabel: `${change.new ? "Remove" : "Reset"} ${name}` })));
 }
@@ -134,7 +144,7 @@ async function showComparison() {
     if (alone) return [];
     if (!m) return ["–", "–", "–", "–"].map((textContent) => el("td", { textContent }));
     const f = c.frequencies[i], before = c.reference_frequencies[m.match], rigid = c.reference_rigid[m.match], alike = m.mac >= ALIKE;
-    const change = c.rigid[i] || rigid || !(before > 0) || !(f > 0) ? "" : `${f >= before ? "+" : "−"}${Math.abs(100 * (f / before - 1)).toFixed(1)} %`;
+    const change = c.rigid[i] || rigid || !(before > 0) || !(f > 0) ? "" : changeInPercent(f, before);
     const className = alike ? "" : "unlike", title = alike ? "" : "The shapes are not much alike, so this is probably another mode";
     return [String(m.match + 1), frequency(before, rigid, c.reference_unstable[m.match]), change, m.mac.toFixed(2)].map((textContent) => el("td", { textContent, className, title }));
   };

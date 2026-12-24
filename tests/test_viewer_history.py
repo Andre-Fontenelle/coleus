@@ -104,7 +104,7 @@ def test_list_of_changes(page) -> None:  # U4
         {"card": "PSHELL 20", "new": True},
         {"card": "PSHELL 11", "name": "T", "value": 0.008, "file": 0.01},
         {"card": "MAT1 1", "name": "E", "value": 8e10, "file": 7e10},
-        {"elements": 2, "family": "PSHELL", "name": "PID", "value": 20},
+        {"elements": 2, "family": "PSHELL", "name": "PID", "value": 20, "was": [11], "first": ["CQUAD4 101", "CQUAD4 102"]},
     ]
     assert rows == {json.dumps(row, sort_keys=True) for row in expected}
     assert page.change({"cards": {"CQUAD4 101": {"PID": 12}}})["changes"][0]["card"] == "CQUAD4 101"
@@ -327,7 +327,8 @@ def test_command_line_shows_the_model(tmp_path: Path, what) -> None:
     path.write_text("\n".join(line for line in deck.splitlines() if not line.startswith("MAT1")) if what == "cannot be solved" else deck)
     p = _start(str(path), *(["--no-solve"] if what == "not solved" else []))
     try:
-        url = p.stdout.readline().split()[3]
+        # Before it are the stages of the solve (U37).
+        url = next(line for line in p.stdout if line.startswith("Viewer running")).split()[3]
         [subcase] = json.loads(get(url + "api/info")[2])["subcases"]
         assert subcase["solved"] == (what == "solved")
         p.send_signal(signal.SIGINT)
@@ -539,3 +540,55 @@ def test_results_without_changes_are_nominal_and_models_of_results_are_as_before
     edited = coleus.model_of_results([r.result for r in thick])
     assert edited.values_of(["PSHELL 11"])["PSHELL 11"]["T"] == 0.02
     assert np.allclose(edited.solve()[0].result.frequencies_hz, thick[0].result.frequencies_hz)
+
+
+# --- style and UX of the second review --------------------------------------------------------------
+
+# U44. The page headed a deck without TITLE by "NASTRAN SOL 103" once it was solved. It is to be TITLE or, without one, the
+# name of the file, and nothing if there is no file. What the solver writes in its own files stays as it was.
+def test_title_is_that_of_the_deck_or_its_file(tmp_path: Path) -> None:
+    def titles(shown: object) -> list[str]:
+        with coleus.viewer.show(shown, block=False, open_browser=False) as viewer:
+            return [s["title"] for s in Page(viewer).info()["subcases"]]
+
+    text = (DECKS / "viewer_shells.bdf").read_text()
+    named, nameless = tmp_path / "named.bdf", tmp_path / "wing.bdf"
+    named.write_text(text)
+    nameless.write_text(text.replace("TITLE = Viewer shells\n", ""))
+    for path, title in ((named, "Viewer shells"), (nameless, "wing.bdf")):
+        model, results = coleus.read_bdf_file(path), coleus.run_bdf_file(str(path))
+        assert titles(path) == titles(model) == [title]
+        assert titles(results) == titles(model.solve()) == titles(model.solve({"modes": 2})) == [title] * 3
+        assert titles(results[0].result) == titles([results[0], coleus.run_bdf_file(str(path))[0]])[:1] == [title]
+        assert set(titles(model.sweep({"MAT1 1": {"E": (6e10, 7e10)}}, points=2, subcase=1))) == {title}
+    results = coleus.run_bdf_str(nameless.read_text())
+    assert titles(results) == [""] * 3 and titles(coleus.read_bdf_str(nameless.read_text())) == [""]
+    assert results[0].result.title == "NASTRAN SOL 103 - K6ROT 100" and results[0].result.title in results[0].result.f06_text
+
+
+# U25 and U37. Ctrl-C dropped the changes made in the page without a word, and nothing was printed while a deck was solved.
+@pytest.mark.skipif(os.name == "nt", reason="SIGINT cannot be sent to one process on Windows")
+@pytest.mark.parametrize("changed", [True, False])
+def test_command_line_prints_the_stages_and_the_changes(tmp_path: Path, changed) -> None:
+    path = tmp_path / "deck.bdf"
+    path.write_text((DECKS / "viewer_shells.bdf").read_text())
+    p = _start(str(path))
+    try:
+        before = []
+        for line in p.stdout:
+            if line.startswith("Viewer running"):
+                break
+            before.append(line)
+        assert "Find the modes" in "".join(before)
+        if changed:
+            assert post(line.split()[3] + "api/settings", THIN)[0] == 200
+        p.send_signal(signal.SIGINT)
+        out, err = p.communicate(timeout=20)
+    finally:
+        p.kill()
+    assert p.returncode == 0 and "Traceback" not in err
+    assert ("changes made in the viewer" in out) == changed
+    if changed:
+        scope: dict[str, Any] = {}
+        exec(out[out.index("import coleus"):], scope)  # it runs, also from another folder
+        assert scope["settings"] == THIN and len(scope["results"]) == 3

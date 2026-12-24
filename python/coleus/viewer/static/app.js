@@ -6,7 +6,7 @@ import { dropChecks, loadChecks, showChecks, showMarks } from "./checks.js";
 import { $, checked, count, el, frequency, runName, short } from "./common.js";
 import { NONE, getJson, loadEnergy, loadMesh, loadMode, postJson, sameMesh } from "./data.js";
 import {
-  NEW_MATERIALS, NEW_PROPERTIES, addOptions, assignCommand, elementOptions, materialOptions, propertyOptions, settingOptions,
+  NEW_MATERIALS, NEW_PROPERTIES, addOptions, assignCommand, cardCommand, elementOptions, materialOptions, propertyOptions, settingOptions,
 } from "./editing.js";
 import { makeGroups, regroup, showGroups, showShares, toggleAll } from "./groups.js";
 import { copyChanges, markLines, markRow, showHistory, step } from "./history.js";
@@ -89,7 +89,7 @@ const refresh = () => load("Loading…", async (stale) => {
   if (state.mesh !== meshes.get(key)) {
     state.mesh = meshes.get(key);
     flight = null;
-    const same = view.setMesh(state.mesh);
+    const same = view.setMesh(state.mesh); // which fits another model in the window
     labels.face = new Uint8Array(state.mesh.nElems);
     labels.grids = labels.elements = [];
     const before = same ? state.groups : null;
@@ -172,12 +172,11 @@ function setMode(mode) {
 
 /** Solves the model on the server and shows its modes. The model can be used meanwhile. */
 async function solve(start = true) {
-  const button = $("cancel-solve"), label = button.querySelector("span");
   if (isSolving()) return;
   let ran = start;
   /** What cannot be done meanwhile. */
   const block = (on) => {
-    button.hidden = !on;
+    state.solving = on;
     if (!on) showProgress(null);
     $("solve").disabled = $("solve-again").disabled = on;
     showHistory();
@@ -185,28 +184,32 @@ async function solve(start = true) {
   try {
     let status = await (start ? postJson("/api/solve") : getJson("/api/solve"));
     if (start) $("error").hidden = true;
-    button.disabled = false;
+    $("cancel-solve").disabled = false;
+    $("cancel-solve").textContent = "Cancel";
     while (status.state === "running") {
       ran = true;
-      if (button.hidden) block(true);
+      if (!isSolving()) {
+        block(true);
+        $("solve-status").textContent = "Solving"; // for screen readers, which need not hear of every step
+      }
       showProgress(status);
-      label.textContent = button.disabled ? "Cancelling…" : `Solving… ${Math.round(100 * status.fraction)} %`;
       await new Promise((resolve) => { setTimeout(resolve, 300); });
       status = await getJson("/api/solve");
     }
-    if (!button.hidden) block(false);
+    if (isSolving()) block(false);
+    if (ran) $("solve-status").textContent = { done: "Solved", cancelled: "Cancelled" }[status.state] ?? "";
     if (status.state === "failed" && ran) throw new Error(`Not solved: ${status.error}`);
     if (status.state === "done" && ran) await showModel(await getJson("/api/info"));
   } catch (e) {
     showError(e);
   } finally {
-    if (!button.hidden) block(false);
+    if (isSolving()) block(false);
   }
 }
 
 async function cancelSolve() {
   $("cancel-solve").disabled = true;
-  $("cancel-solve").querySelector("span").textContent = "Cancelling…";
+  $("cancel-solve").textContent = "Cancelling…";
   await postJson("/api/solve/cancel").catch(() => {}); // `solve` notices if the server is gone
 }
 
@@ -238,7 +241,7 @@ async function reloadFile() {
   if (!lost) return readFile();
   return palette.open([{
     title: "Reload file", prompt: `This drops ${lost} and cannot be undone`,
-    options: [{ title: `Reload, and drop ${lost}`, run: readFile }, { title: "Keep them", run: () => {} }],
+    options: [{ title: "Keep them", run: () => {} }, { title: `Reload, and drop ${lost}`, run: readFile }],
   }]);
 }
 
@@ -285,7 +288,7 @@ async function takeInfo(info) {
 }
 /** Title of the page, and whether the results are out of date. */
 function showTitle() {
-  $("title").textContent = current().title || "NASTRAN viewer";
+  $("title").textContent = current().title;
   $("stale").hidden = !state.info.model.stale;
   showHistory();
 }
@@ -569,6 +572,25 @@ function matches(typed) {
   return out;
 }
 
+/**
+ * What the camera should leave free: `share` is the part of the view's width that no panel covers, `shift` how far its
+ * middle is to the left of that of the view, in pixels, and `room` how far the model can move, in its units.
+ */
+function framing() {
+  const box = $("view").getBoundingClientRect();
+  let left = 0, right = 0;
+  for (const id of PANELS) {
+    const panel = $(id);
+    // In a wide window they have a place of their own.
+    if (!panel.hidden && getComputedStyle(panel).position === "absolute") left = Math.max(left, panel.getBoundingClientRect().right - box.left);
+  }
+  if (!$("info").hidden) right = box.right - $("info").getBoundingClientRect().left;
+  const share = (box.width - left - right) / box.width;
+  const room = isSolved() && checked("shape") !== "undeformed" ? amplitude() : 0;
+  // In a narrow window too little would be left; the model is then behind the panels.
+  return share < 0.4 ? { share: 1, shift: 0, room } : { share, shift: (right - left) / 2, room };
+}
+
 /** Moves the camera to `{ element }`, and around it if others are in the way, or to `{ grid }`. */
 function flyTo({ element: e, grid }) {
   const { conn, conn_offset: offset, size } = state.mesh;
@@ -588,9 +610,10 @@ function flyTo({ element: e, grid }) {
   if (box.isEmpty()) { view.setScale(scale); return; }
   const target = box.getCenter(new THREE.Vector3());
   const radius = Math.max(box.getSize(moved).length() / 2, (grid === undefined ? 0.004 : 0.015) * size);
-  const half = Math.tan((view.camera.fov * Math.PI) / 360) * Math.min(1, view.camera.aspect);
+  const { share, shift } = framing();
+  const half = Math.tan((view.camera.fov * Math.PI) / 360) * Math.min(1, view.camera.aspect * share);
   let distance = Math.max(6 * radius, 1.3 * (radius + motion)) / half;
-  const from = { target: view.controls.target.clone(), offset: view.camera.position.clone().sub(view.controls.target) };
+  const from = { shift: view.shift, target: view.controls.target.clone(), offset: view.camera.position.clone().sub(view.controls.target) };
   const start = from.offset.length(), first = from.offset.normalize();
   const clear = grid === undefined ? view.clearDirection(e, target, distance) : first;
   if (!clear) distance *= 3; // seen through others: show what it is inside of
@@ -603,6 +626,7 @@ function flyTo({ element: e, grid }) {
     begin ??= now;
     const t = time ? Math.min(1, (now - begin) / time) : 1;
     const s = t * t * (3 - 2 * t);
+    view.setShift(from.shift + (shift - from.shift) * s);
     view.place(
       moved.lerpVectors(from.target, target, s),
       point.copy(first).applyQuaternion(turned.identity().slerp(turn, s)),
@@ -832,10 +856,25 @@ async function findHighestEnergy() {
   if (subcase === state.subcase && mode === state.mode) findElement();
 }
 
-/** Grids, elements and modes with the number typed, as commands. */
+/** Properties and materials with the ID typed, as commands. */
+function matchingCards(typed) {
+  if (!canEdit()) return [];
+  const { properties, materials } = state.info.model;
+  const [, word, letter, id] = ID.exec(typed) ?? [];
+  if (!id) return [];
+  const kind = (word ?? letter ?? "").toUpperCase();
+  const listed = (titles, names) => titles.filter((t) => t.split(" ")[1] === String(Number(id)) && ["", ...names, t.split(" ")[0]].includes(kind));
+  return [...listed(properties, ["PROPERTY", "PID"]), ...listed(materials, ["MATERIAL", "MID"])].map((title) => {
+    const command = cardCommand(title);
+    return { ...command, detail: () => command.detail() || "Edit its values" };
+  });
+}
+
+/** Grids, elements, cards and modes with the number typed, as commands. */
 function searchNumber(typed) {
   if (!state.mesh) return [];
   const found = (matches(typed) ?? []).map(({ name, hit }) => ({ title: name, detail: "Select and zoom in", run: () => goTo(hit) }));
+  found.push(...matchingCards(typed));
   const mode = Number(/^\s*(?:mode\s*)?#?(\d+)\s*$/i.exec(typed)?.[1]) - 1;
   const { frequencies, rigid, unstable } = current();
   if (mode in frequencies) found.push({ title: `Mode ${mode + 1}`, detail: rigid[mode] ? "Rigid body" : unstable[mode] ? "Unstable" : `${short(frequencies[mode])} Hz`, run: () => setMode(mode) });
@@ -858,6 +897,7 @@ Object.assign(app, {
   applyColor, catchUp, changeSettings, drawModel, goTo, isDrawn, matches, palette, redraw, relabel, select, setMode, showError, showModel, solve, takeInfo,
 });
 
+view.framing = framing;
 new ResizeObserver(resize).observe($("view"));
 resize();
 $("amplitude").oninput();

@@ -331,6 +331,10 @@ export class SceneView {
     this.mesh = null;
     this.mode = null;
     this.scaleNow = 0;
+    this.shift = 0;
+    this.fitDistance = null;
+    /** What to leave free when the model is fitted in the window: see `framing` in app.js. */
+    this.framing = () => ({ share: 1, shift: 0, room: 0 });
     this.geometries = [];
     this.materials = [];
     const c = (hex) => new THREE.Vector3(...[1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255));
@@ -354,11 +358,29 @@ export class SceneView {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(w, h);
     this.uniforms.uPixelRatio.value = this.renderer.getPixelRatio();
+    const fitted = this.isFitted;
     // The field of view is vertical: in a view narrower than high, step back to keep the width in view.
     const back = Math.min(1, this.camera.aspect) / Math.min(1, w / h);
     if (this.mesh) this.camera.position.sub(this.controls.target).multiplyScalar(back).add(this.controls.target);
     this.camera.aspect = w / h;
+    this.setShift(this.shift);
+    if (fitted) this.fit();
+  }
+
+  /** Moves the picture to the left by `pixels`, without changing the point that the camera turns around. */
+  setShift(pixels) {
+    this.shift = pixels;
+    const w = Math.max(1, this.container.clientWidth), h = Math.max(1, this.container.clientHeight);
+    if (pixels) this.camera.setViewOffset(w, h, pixels, 0, w, h);
+    else this.camera.clearViewOffset();
     this.camera.updateProjectionMatrix();
+  }
+
+  /** Whether the camera is as far away as `fit` put it. It can have turned since. */
+  get isFitted() {
+    if (!this.mesh || this.fitDistance === null) return false;
+    const { target } = this.controls, distance = this.camera.position.distanceTo(target);
+    return target.length() < 1e-6 * this.mesh.size && Math.abs(distance / this.fitDistance - 1) < 1e-4;
   }
 
   /** Keeps the camera, and returns true, if the grids and elements are those of the present mesh. */
@@ -566,19 +588,36 @@ export class SceneView {
   /** Peak displacement on screen, in model units. */
   setScale(s) { this.scaleNow = this.uniforms.uScale.value = s; }
 
-  /** Look at the model from `direction`; `fit` also centers it and fits it in the window. */
-  view(direction, fit = false) {
+  /** Look at the model from `direction`; `fit` also centers it and fits it in the window, and so does another direction after that. */
+  view(direction, fit = this.isFitted) {
     const dir = new THREE.Vector3(...direction).normalize();
     // Straight up or down, keep +Y pointing up on screen.
     if (Math.abs(dir.z) > 0.9999) dir.set(0, -1e-4, dir.z).normalize();
     let distance = this.camera.position.distanceTo(this.controls.target);
     if (fit) {
       this.controls.target.set(0, 0, 0);
-      const half = Math.tan((this.camera.fov * Math.PI) / 360) * Math.min(1, this.camera.aspect);
-      distance = (0.6 * this.mesh.size) / Math.sin(Math.atan(half));
+      const { share, shift, room } = this.framing();
+      this.setShift(shift);
+      distance = this.fitDistance = this.distanceToFit(dir, share, room);
     }
     this.camera.position.copy(this.controls.target).addScaledVector(dir, distance);
     this.controls.update();
+  }
+
+  /** From how far away in direction `dir` the grids fit in the window, if each can move by `room` to all sides. */
+  distanceToFit(dir, share, room) {
+    const right = new THREE.Vector3().crossVectors(this.camera.up, dir).normalize(), up = new THREE.Vector3().crossVectors(dir, right);
+    const MARGIN = 0.94;
+    const tall = MARGIN * Math.tan((this.camera.fov * Math.PI) / 360), wide = tall * this.camera.aspect * share;
+    const p = this.mesh.positions;
+    let distance = 0;
+    for (let i = 0; i < p.length; i += 3) {
+      const along = (axis) => p[i] * axis.x + p[i + 1] * axis.y + p[i + 2] * axis.z;
+      const needed = Math.max((Math.abs(along(right)) + room) / wide, (Math.abs(along(up)) + room) / tall);
+      // The last term is for a line seen from its end, which has no width or height.
+      distance = Math.max(distance, along(dir) + room + Math.max(needed, 0.3 * this.mesh.size));
+    }
+    return distance;
   }
 
   fit() { this.view(this.camera.position.clone().sub(this.controls.target).toArray(), true); }
@@ -592,7 +631,8 @@ export class SceneView {
 
   /** The direction to look at element `e` from: close to the present one, but with a good view of it. Null if others always hide it. */
   clearDirection(e, target, distance) {
-    const before = [this.controls.target.clone(), this.camera.position.clone()];
+    const before = [this.controls.target.clone(), this.camera.position.clone()], { shift } = this;
+    this.setShift(0); // the element is in the middle of the small rendering
     const now = before[1].clone().sub(before[0]).normalize();
     const directions = [now];
     for (const x of [-1, 0, 1]) for (const y of [-1, 0, 1]) for (const z of [-1, 0, 1]) {
@@ -603,6 +643,7 @@ export class SceneView {
     this.controls.target.copy(before[0]);
     this.camera.position.copy(before[1]);
     this.controls.update();
+    this.setShift(shift);
     const most = Math.max(...pixels);
     if (most === 0) return null;
     return directions.filter((_, i) => pixels[i] >= most / 2).reduce((a, b) => (b.dot(now) > a.dot(now) ? b : a));
@@ -669,7 +710,7 @@ export class SceneView {
     const full = this.renderer.getDrawingBufferSize(new THREE.Vector2());
     const [px, py] = [Math.floor(x * ratio), Math.floor(y * ratio)];
     this.updateClipping();
-    this.camera.setViewOffset(full.x, full.y, px - radius, py - radius, size, size);
+    this.camera.setViewOffset(full.x, full.y, px - radius + this.shift * ratio, py - radius, size, size);
     this.uniforms.uViewport.value.set(size, size);
     this.renderer.setRenderTarget(this.pickTarget);
     this.renderer.clear();
@@ -679,8 +720,7 @@ export class SceneView {
     this.renderer.render(this.pickGrids, this.camera);
     const grid = this.nearestId(size, KIND.GRID);
     this.renderer.setRenderTarget(null);
-    this.camera.clearViewOffset();
-    this.camera.updateProjectionMatrix();
+    this.setShift(this.shift);
     if (grid !== null) return { grid };
     return element === null ? null : { element };
   }

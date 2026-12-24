@@ -8,6 +8,7 @@ export const state = {
   info: null, subcase: 0, mode: 0, mesh: null, meshes: new Map(), shape: null, energy: null, drawn: null,
   groups: null, selection: null, checks: new Map(), marked: new Map(), showCg: true,
   cut: { on: false, sign: 1 },
+  solving: false,
   sweep: null, // the panel of sweep.js, if this is a sweep
 };
 
@@ -26,7 +27,7 @@ export const isUnstable = () => current().unstable[state.mode];
 export const energyUsable = () => Boolean(state.energy) && !isRigid() && !isUnstable() && state.energy.total > 0;
 /** Whether the selected subcase and mode are those that are drawn. */
 export const isDrawnMode = () => state.drawn?.subcase === state.subcase && state.drawn.mode === state.mode;
-export const isSolving = () => !$("cancel-solve").hidden;
+export const isSolving = () => state.solving;
 /** Whether there is a model that was not solved yet with the current settings. */
 export const canSolve = () => state.info !== null && !isSolving() && (!isSolved() || state.info.model.stale);
 /** Whether the model can be solved again with other values. */

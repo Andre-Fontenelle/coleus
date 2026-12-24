@@ -63,7 +63,6 @@ export function settingOptions() {
   const toggled = (save, now) => ({ stay: true, run: () => save(!now) });
   const orNothing = (text) => (text.trim() === "" ? null : parseNumber(text));
   return [
-    solveNow(),
     setting("modes", "eigrl nd roots", typed("The lowest ones are found (EIGRL ND). Leave it empty for all in the frequency range.", orNothing)),
     setting("v1", "eigrl v1 range", typed("In Hz (EIGRL V1). Leave it empty for no limit.", orNothing)),
     setting("v2", "eigrl v2 range", typed("In Hz (EIGRL V2). Leave it empty for no limit.", orNothing)),
@@ -72,8 +71,9 @@ export function settingOptions() {
     setting("autospc", "param autospc", toggled),
     setting("k6rot", "param k6rot", typed("PARAM,K6ROT.")),
     setting("grdpnt", "param grdpnt grid", typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT). -1 also is the origin, but leaves the mass properties out of the .f06 file.")),
-    setting("title", "name", typed("Shown at the top of the page.", (text) => text.trim())),
+    setting("title", "name", typed("Shown at the top of the page. Without one, the name of the file is.", (text) => text.trim())),
     { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).some(isSetting), run: () => edit((all) => { for (const key of Object.keys(all).filter(isSetting)) delete all[key]; }) },
+    solveNow(),
   ];
 }
 
@@ -143,6 +143,15 @@ function parseIds(typed) {
   return ranges.length && ranges.every(Boolean) ? ranges : null;
 }
 
+/** Which of the `ranges` have no element at all, in words. IDs that a range skips are normal. */
+function missingIds(ranges) {
+  const ids = new Set(state.mesh.elem_ids);
+  const missing = ranges.filter(([from, to]) => (from === to ? !ids.has(from) : !state.mesh.elem_ids.some((id) => id >= from && id <= to)))
+    .map(([from, to]) => (from === to ? `${from}` : `${from}–${to}`));
+  if (!missing.length) return "";
+  return `no element ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ` and ${missing.length - 5} more` : ""}`;
+}
+
 /** What the property `title` can be assigned to: the elements with the typed IDs, or all those of another property. */
 function assignOptions(title, typed) {
   const { mesh } = state, { groups, of } = state.groups.property;
@@ -151,7 +160,7 @@ function assignOptions(title, typed) {
   const assign = (elements) => edit((all) => {
     for (const e of elements) valuesIn(all, `${mesh.types[mesh.elem_type[e]]} ${mesh.elem_ids[e]}`).PID = pid;
   });
-  const out = [];
+  const out = [], last = [];
   const ranges = parseIds(typed);
   if (ranges) {
     const found = [];
@@ -162,9 +171,10 @@ function assignOptions(title, typed) {
       else if (groups[of[e]].name === name) already++;
       else found.push(e);
     });
-    const left = [others && `${count(others, "element")} of other types left out`, already && `${already.toLocaleString("en-US")} already ${already === 1 ? "has" : "have"} it`];
-    if (found.length || already) {
-      out.push({
+    const left = [others && `${count(others, "element")} of other types left out`, already && `${already.toLocaleString("en-US")} already ${already === 1 ? "has" : "have"} it`, missingIds(ranges)];
+    if (left.some(Boolean) || found.length) {
+      // The number can also be that of a property to replace, which then comes first.
+      (found.length || already ? out : last).push({
         title: found.length ? `Change ${count(found.length, "element")}` : "Nothing to change", back: true, detail: left.filter(Boolean).join(", "),
         run: () => (found.length ? assign(found) : undefined),
       });
@@ -176,7 +186,7 @@ function assignOptions(title, typed) {
     if (!g.name.toLowerCase().includes(words)) continue;
     out.push({ title: `All elements of ${g.name}`, back: true, detail: count(g.count, "element"), run: () => assign(Array.from(of.keys()).filter((e) => of[e] === g.index)) });
   }
-  return out;
+  return [...out, ...last];
 }
 
 /** How many elements have the property `title`. */
@@ -297,7 +307,6 @@ function valueOptions(cards, load) {
   const edited = () => state.info.model.settings.cards ?? {};
   const fromFile = cards.filter((c) => !c.added);
   return [
-    solveNow(() => canSolve() && Object.keys(incomplete).length === 0),
     ...(added && name.startsWith("PCOMP") ? [{
       title: "Number of plies", detail: String(plies),
       input: {
@@ -325,6 +334,7 @@ function valueOptions(cards, load) {
       title: `Remove ${withHash(name)}`, words: "delete undo", back: true, available: () => added,
       run: () => removeCard(name),
     },
+    solveNow(() => canSolve() && Object.keys(incomplete).length === 0),
   ];
 }
 

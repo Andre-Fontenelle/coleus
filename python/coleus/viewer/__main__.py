@@ -25,7 +25,7 @@ def main() -> None:
             from .. import _core
 
             try:
-                results = _core.run_bdf_file(str(path))
+                results = _core.run_bdf_file(str(path), verbose=True)
             except (ValueError, RuntimeError) as e:
                 print(f"Not solved: {_plain(str(e))}\nShowing the model only.", file=sys.stderr)
         show(results)

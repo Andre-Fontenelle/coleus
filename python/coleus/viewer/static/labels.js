@@ -65,25 +65,55 @@ function locateElement(e, visible) {
 }
 
 /**
- * Choose what to label: nearest to the viewer first, at most one per cell. `locate(i)` sets
- * `point` to the window position of item `i`, or returns false if it is not visible.
+ * What could be labeled: nearest to the viewer first, at most one per cell. `locate(i)` sets `point` to the window
+ * position of item `i`, or returns false if it is not visible. Those in `keep` go before the others in their cell.
  */
-function chooseLabels(count, locate, keep) {
+function candidates(count, locate, keep, ids, tag) {
   const { clientWidth: w, clientHeight: h } = $("view");
   const cells = new Map();
   for (let i = 0; i < count; i++) {
     if (!locate(i)) continue;
-    if (keep.has(i)) point.z -= 2;
-    const cell = Math.floor(((point.x + 1) / 2) * w / LABEL_CELL[0]) + 1000 * Math.floor(((1 - point.y) / 2) * h / LABEL_CELL[1]);
+    const kept = keep.has(i);
+    if (kept) point.z -= 2;
+    const x = ((point.x + 1) / 2) * w, y = ((1 - point.y) / 2) * h;
+    const cell = Math.floor(x / LABEL_CELL[0]) + 1000 * Math.floor(y / LABEL_CELL[1]);
     const old = cells.get(cell);
-    if (!old || point.z < old.z) cells.set(cell, { i, z: point.z });
+    if (!old || point.z < old.z) cells.set(cell, { i, x, y, z: point.z, kept });
   }
-  return [...cells.values()].sort((a, b) => a.z - b.z).slice(0, MAX_LABELS).map((c) => c.i);
+  return [...cells.values()].map((c) => ({ ...c, box: labelBox(c.x, c.y, ids[c.i], tag) }));
+}
+
+/** The room of a label for the point `(x, y)`, as left, top, right and bottom in CSS pixels. */
+function labelBox(x, y, id, tag) {
+  const half = labels.ctx.measureText(id).width / window.devicePixelRatio / 2 + (tag ? 3 : 1);
+  return tag ? [x - half, y - 6.5, x + half, y + 7] : [x - half, y - 15, x + half, y - 5];
+}
+const meet = (a, b) => a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3];
+
+/**
+ * Chooses labels that do not cover each other, from near to far. The two kinds take turns, so that neither leaves no
+ * room for the other. Those that are shown already go first, so that they do not come and go while the model moves.
+ */
+function chooseLabels(grids, elements) {
+  const chosen = [[], []];
+  for (const kept of [true, false]) {
+    const queues = [grids, elements].map((all) => all.filter((c) => c.kept === kept).sort((a, b) => a.z - b.z));
+    const next = [0, 0];
+    const waiting = (k) => next[k] < queues[k].length && chosen[k].length < MAX_LABELS;
+    while (waiting(0) || waiting(1)) {
+      const k = !waiting(1) || (waiting(0) && chosen[0].length <= chosen[1].length) ? 0 : 1;
+      const label = queues[k][next[k]++];
+      if (!chosen.flat().some((other) => meet(label.box, other.box))) chosen[k].push(label);
+    }
+  }
+  [labels.grids, labels.elements] = chosen.map((of) => of.map((c) => c.i));
 }
 
 export function drawLabels(now, animated) {
   const { ctx } = labels;
   const m = state.mesh;
+  const ratio = window.devicePixelRatio;
+  ctx.font = `${11 * ratio}px system-ui, sans-serif`;
   const show = { grids: $("grid-labels").checked, elements: $("element-labels").checked };
   // Going through all grids is too slow for every frame of a large model. The motion can hide or
   // uncover some; labels that stay visible are kept then, so that they do not keep changing.
@@ -93,13 +123,15 @@ export function drawLabels(now, animated) {
     labels.stale = false;
     labels.time = now;
     const visible = show.grids || show.elements ? view.visibility({ grid: show.grids, element: show.elements }) : null;
-    labels.grids = show.grids ? chooseLabels(m.nGrids, (i) => view.gridShown(i) && inWindow(view.gridPosition(i, point)) && visible.grid(i, point), keep(labels.grids)) : [];
-    labels.elements = show.elements ? chooseLabels(m.nElems, (i) => view.elementShown(i) && locateElement(i, visible.element), keep(labels.elements)) : [];
+    const locateGrid = (i) => view.gridShown(i) && inWindow(view.gridPosition(i, point)) && visible.grid(i, point);
+    const locateShown = (i) => view.elementShown(i) && locateElement(i, visible.element);
+    chooseLabels(
+      show.grids ? candidates(m.nGrids, locateGrid, keep(labels.grids), m.grid_ids, false) : [],
+      show.elements ? candidates(m.nElems, locateShown, keep(labels.elements), m.elem_ids, true) : [],
+    );
   }
   const { width, height } = ctx.canvas;
-  const ratio = window.devicePixelRatio;
   ctx.clearRect(0, 0, width, height);
-  ctx.font = `${11 * ratio}px system-ui, sans-serif`;
   ctx.textAlign = "center";
   ctx.lineJoin = "round";
   ctx.lineWidth = 3 * ratio;

@@ -37,6 +37,9 @@ class Sol103Result:
     @property
     def title(self) -> str: ...
     @property
+    def path(self) -> Path | None:
+        """File the model was read from, if any."""
+    @property
     def n_modes(self) -> int: ...
     @property
     def n_g_dofs(self) -> int: ...

@@ -19,7 +19,7 @@ function energyRow(e) {
     if (!isDrawnMode()) return "…"; // `energy` is that of another mode
     if (!state.energy) return "not computed yet (color by strain energy)";
     const p = state.energy.percent[e];
-    return `${short(p)} % (${short((p / 100) * state.energy.total)})`;
+    return el("span", { title: "The energy depends on how the mode shape is scaled; the percentage does not" }, `${short(p)} % (energy ${short((p / 100) * state.energy.total)})`);
   }
   return "none (no stiffness)";
 }

@@ -155,7 +155,7 @@ pub fn apply_param(
 
 /// Parse Case Control lines into `ParsedCaseControl`.
 pub fn parse_case_control(lines: &[(usize, String)]) -> Result<ParsedCaseControl, NastranError> {
-    let mut title = String::from("NASTRAN SOL 103");
+    let mut title = String::new();
     let mut global = CaseControlBlock {
         id: 0,
         label: String::new(),

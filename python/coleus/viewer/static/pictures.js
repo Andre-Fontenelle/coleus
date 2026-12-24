@@ -34,7 +34,7 @@ export function caption() {
   const mode = state.mode, run = model.runs.find((r) => r.shown);
   const changes = isSolved() ? run?.n_changes ?? 0 : model.changes.length;
   return [
-    title || modelName() || "Model",
+    title,
     !isSolved() || !frequencies.length ? "" : [
       ...(state.sweep ? [state.sweep.at(state.subcase)] : subcases.length > 1 ? [`Subcase ${name}`] : []),
       `Mode ${mode + 1}`, isRigid() ? "Rigid body" : isUnstable() ? "Unstable" : `${short(frequencies[mode])} Hz`,

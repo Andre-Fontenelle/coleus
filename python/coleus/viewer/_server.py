@@ -83,11 +83,14 @@ class Solver:
 
             self.solved_with = {}
             try:
-                self.model = _core.model_of_results([s.result for s in server.subcases])
+                # Those that were solved with changes in Python have the model from before these.
+                self.model, given = _core.model_and_settings_of_results([s.result for s in server.subcases])
             except ValueError:
                 self.model = None
             else:
-                self._add_run({}, [], server.subcases)
+                self._use(self._differing(given))
+                self.solved_with = self.settings
+                self._add_run(self.settings, self.changes, server.subcases)
         # In full, as the working directory can change.
         self.path = self.model.path.absolute() if self.model is not None and self.model.path else None
         self._list_cards()
@@ -374,23 +377,27 @@ class Solver:
             if self.model is None:
                 raise ValueError("the results are from different runs")
             self.model.validate(settings)
-            deck = self.model.settings
-            added, copied = new_cards(settings), settings.get("copied", {})
-            cards = {}
-            changed = settings.get("cards", {})
-            original = self.model.values_of(list(changed), added)
-            for title, values in changed.items():
-                # A copy lists all of its values, so that they can be read without its source.
-                if kept := {name: v for name, v in values.items() if title in copied or v != original[title][name]}:
-                    cards[title] = kept
-            new = {k: v for k, v in settings.items() if k not in CARDS and any(v != d for d in deck[k])}
-            if cards:
-                new["cards"] = cards
-            new |= added
+            new = self._differing(settings)
             if new == self.settings:
                 self._set(new)
             else:
                 self._apply(new, difference(self.settings, new))
+
+    def _differing(self, settings: dict[str, Any]) -> dict[str, Any]:
+        """The part of valid settings that differs from the deck."""
+        deck = self.model.settings
+        added, copied = new_cards(settings), settings.get("copied", {})
+        cards = {}
+        changed = settings.get("cards", {})
+        original = self.model.values_of(list(changed), added)
+        for title, values in changed.items():
+            # A copy lists all of its values, so that they can be read without its source.
+            if kept := {name: v for name, v in values.items() if title in copied or v != original[title][name]}:
+                cards[title] = kept
+        new = {k: v for k, v in settings.items() if k not in CARDS and any(v != d for d in deck[k])}
+        if cards:
+            new["cards"] = cards
+        return new | added
 
     def _check(self, revision: tuple[int, ...] | None) -> None:
         if revision and revision[0] != self.revision[0]:
@@ -406,9 +413,12 @@ class Solver:
         self._set(settings)
 
     def _set(self, settings: dict[str, Any]) -> None:
+        self._use(settings)
+        self.revision = (self.revision[0] + 1, self.revision[1])
+
+    def _use(self, settings: dict[str, Any]) -> None:
         """`settings` must be valid, and without values that are the same in the file."""
         self.settings = settings
-        self.revision = (self.revision[0] + 1, self.revision[1])
         self.edited = self._edited()
         self.incomplete = self.model.incomplete(settings)
         added = settings.get("added", {})

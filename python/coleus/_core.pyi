@@ -396,6 +396,10 @@ def model_of_results(results: Sequence[Sol103Result]) -> Model:
     """Model that `results` were solved from, with only their subcases, to solve it again with other
     settings and the same solver options. `ValueError` if they are from different runs."""
 
+def model_and_settings_of_results(results: Sequence[Sol103Result]) -> tuple[Model, dict[str, Any]]:
+    """Like `model_of_results`, but with the model as it was before the settings that `results` were
+    solved with, and these settings. They are empty if there were none, as for `run_bdf_file`."""
+
 def write_op2_subcases(path: _StrPath, subcases: Sequence[SubcaseResult]) -> None:
     """Write several solved subcases into one `.op2` file."""
 

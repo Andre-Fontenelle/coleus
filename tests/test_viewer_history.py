@@ -486,3 +486,56 @@ def test_copied_changes_of_a_model_without_a_file_say_what_is_missing() -> None:
     exec(text, scope)
     assert scope["settings"] == THIN and "results" not in scope
     assert "not read from a file" in text and "model.solve(settings)" in text
+
+
+# V24, medium; reviewers' A4. Results that were solved with changes in Python, and those of a sweep point, were called
+# nominal, "Values of the file". Steps: show(model.solve(settings)) for a file with T 0.01 and settings with T 0.02; or
+# show(sweep.result(0)). Seen: no changes, a nominal solve, 0.02 as the value of the file, and `{}` as the changes to
+# copy, which do not give these results. Cause: a result only had the deck with the changes in it, and not the changes.
+@pytest.mark.parametrize("kind", ["solve", "sweep"])
+def test_results_with_settings_from_python_are_not_nominal(kind) -> None:
+    model = coleus.read_bdf_file(DECKS / "viewer_shells.bdf")
+    settings = {"modes": 3, "added": {"PSHELL 20": 0}, "cards": {"PSHELL 20": {"MID1": 1, "MID2": 1, "T": 0.02}, "CQUAD4 101": {"PID": 20}}}
+    if kind == "solve":
+        results = shown = model.solve(settings)
+        first = results[0].result
+    else:
+        sweep = model.sweep({"MAT1 1": {"E": (2e10, 7e10)}}, points=3, settings=settings, subcase=1)
+        first = shown = sweep.result(0)
+        settings["cards"]["MAT1 1"] = {"E": 2e10}
+    with coleus.viewer.show(shown, block=False, open_browser=False) as viewer:
+        page = Page(viewer)
+        m = page.model
+        [run] = m["runs"]
+        assert not run["nominal"] and run["shown"] and run["n_changes"] == len(m["changes"]) > 0 and not m["stale"]
+        assert viewer.settings["cards"].items() >= settings["cards"].items() and viewer.settings["modes"] == 3
+        assert not m["can_reload"] and m["undo"] is None
+        # They are changes from the file: what was copied out gives the same results, and without them it is the file.
+        again = model.solve(viewer.settings)[0].result.frequencies_hz
+        assert np.allclose(again, first.frequencies_hz, rtol=1e-6, atol=1e-3)
+        page.change({**viewer.settings, "cards": {**viewer.settings["cards"], "PSHELL 11": {"T": 0.05}}})
+        [change] = [c for c in page.model["changes"] if c.get("card") == "PSHELL 11"]
+        assert change["file"] == 0.01
+        if kind == "sweep":
+            [change] = [c for c in page.model["changes"] if c.get("card") == "MAT1 1"]
+            assert (change["value"], change["file"]) == (2e10, 7e10)
+        page.change({})
+        nominal = page.solve()
+        assert nominal["model"]["runs"][1]["nominal"]
+        assert np.allclose(nominal["subcases"][0]["frequencies"], model.solve()[0].result.frequencies_hz, rtol=1e-9, atol=1e-3)
+
+
+# V24, for the fix, written after it. Settings that change nothing leave the solve nominal, and `model_of_results` still
+# gives the model with the changes in it, as before.
+def test_results_without_changes_are_nominal_and_models_of_results_are_as_before() -> None:
+    model = coleus.read_bdf_file(DECKS / "viewer_shells.bdf")
+    same = {"cards": {"PSHELL 11": {"T": 0.01}}, "wtmass": 1.0}
+    point = model.sweep({"MAT1 1": {"E": (2e10, 7e10)}}, points=3, subcase=1).result(-1)  # the value of the file
+    for results in (model.solve(), model.solve({}), model.solve(same), point):
+        with coleus.viewer.show(results, block=False, open_browser=False) as viewer:
+            [run] = Page(viewer).model["runs"]
+            assert run["nominal"] and viewer.settings == {}
+    thick = model.solve({"cards": {"PSHELL 11": {"T": 0.02}}})
+    edited = coleus.model_of_results([r.result for r in thick])
+    assert edited.values_of(["PSHELL 11"])["PSHELL 11"]["T"] == 0.02
+    assert np.allclose(edited.solve()[0].result.frequencies_hz, thick[0].result.frequencies_hz)

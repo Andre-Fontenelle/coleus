@@ -87,6 +87,8 @@ fn card_to_py<'py>(py: Python<'py>, card: &Card) -> PyResult<Bound<'py, PyDict>>
 /// Python-visible SOL 103 result object satisfying the `Sol103ResultView` protocol.
 #[pyclass(name = "Sol103Result", module = "coleus")]
 pub struct PySol103Result {
+    /// What it was solved from, if that was a model with other values.
+    origin: Option<Arc<Origin>>,
     inner: Sol103Result,
 }
 
@@ -540,6 +542,19 @@ impl PyModel {
         self.deck.as_ref().map_err(|e| PyValueError::new_err(e.clone()))
     }
 
+    /// This model, for a result that is solved with `settings`.
+    fn origin(&self, settings: Settings) -> PyResult<Origin> {
+        Ok(Origin {
+            title: self.title.clone(),
+            warnings: self.warnings.clone(),
+            skipped: self.skipped.clone(),
+            handle: self.handle.clone(),
+            deck: self.deck()?.clone(),
+            default_modes: self.default_modes,
+            settings,
+        })
+    }
+
     /// Like `deck_with`, but an error if a new card lacks a value that solving needs.
     fn complete_deck_with(&self, settings: &Settings) -> PyResult<DeckRequest> {
         let deck = self.deck_with(settings)?;
@@ -669,8 +684,20 @@ fn titles(cards: Vec<(&str, u32)>) -> Vec<String> {
     cards.into_iter().map(|(card, id)| format!("{card} {id}")).collect()
 }
 
+/// A model as it was read, and the settings that a result was solved with.
+#[derive(Clone)]
+struct Origin {
+    title: String,
+    warnings: Vec<String>,
+    skipped: Vec<(String, usize)>,
+    handle: ViewerHandle,
+    deck: DeckRequest,
+    default_modes: bool,
+    settings: Settings,
+}
+
 /// Values that replace those of the deck, in all subcases. `Some(None)` clears a field.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Settings {
     title: Option<String>,
     modes: Option<Option<usize>>,
@@ -687,6 +714,47 @@ struct Settings {
 impl Settings {
     fn changes_eigrl(&self) -> bool {
         self.modes.is_some() || self.v1.is_some() || self.v2.is_some()
+    }
+
+    /// Adds these values, in place of other ones for the same fields.
+    fn replace(&mut self, values: Changes) {
+        for new in values.cards {
+            match self.changes.cards.iter_mut().find(|c| c.card == new.card && c.id == new.id) {
+                Some(card) => {
+                    card.values.retain(|(name, _)| new.values.iter().all(|(n, _)| n != name));
+                    card.values.extend(new.values);
+                }
+                None => self.changes.cards.push(new),
+            }
+        }
+    }
+
+    /// As given to `Model.solve`.
+    fn to_py<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let d = PyDict::new(py);
+        macro_rules! set {
+            ($($name:ident),*) => { $(if let Some(v) = &self.$name { d.set_item(stringify!($name), v)?; })* };
+        }
+        set!(title, modes, v1, v2, wtmass, coupmass, autospc, k6rot, grdpnt);
+        let (cards, added, copied) = (PyDict::new(py), PyDict::new(py), PyDict::new(py));
+        for c in &self.changes.cards {
+            let values = PyDict::new(py);
+            c.values.iter().try_for_each(|(name, v)| values.set_item(name, v))?;
+            cards.set_item(format!("{} {}", c.card, c.id), values)?;
+        }
+        for n in &self.changes.added {
+            let title = format!("{} {}", n.card, n.id);
+            added.set_item(&title, n.plies)?;
+            if let Some(source) = n.copy_of {
+                copied.set_item(&title, format!("{} {source}", n.card))?;
+            }
+        }
+        for (key, part) in [("cards", cards), ("added", added), ("copied", copied)] {
+            if !part.is_empty() {
+                d.set_item(key, part)?;
+            }
+        }
+        Ok(d)
     }
 
     fn apply_params(&self, p: &mut ModelParams) {
@@ -857,13 +925,15 @@ impl PyModel {
         cancel_token: Option<PyRef<'_, PyCancellationToken>>,
         verbose: bool,
     ) -> PyResult<Vec<PySubcaseResult>> {
+        let changed = settings.is_some_and(|s| !s.is_empty());
         let settings = self.settings_from(settings)?;
         let deck = Arc::new(self.complete_deck_with(&settings)?);
+        let origin = if changed { Some(Arc::new(self.origin(settings)?)) } else { None };
         let config = self.handle.source().config().clone();
         let solved = run_cancellable(py, verbose, progress, token_of(cancel_token), move |tok, sink| {
             nastran_sol103::run_sol103_deck_shared(deck, &config, tok, sink)
         })?;
-        wrap_subcases(py, solved)
+        wrap_subcases(py, solved, origin)
     }
 
     /// Find the modes for a grid of values of one or two material properties, from a few full
@@ -883,7 +953,8 @@ impl PyModel {
         progress: Option<Py<PyAny>>,
         cancel_token: Option<PyRef<'_, PyCancellationToken>>,
     ) -> PyResult<PySweepResult> {
-        let mut deck = self.complete_deck_with(&self.settings_from(settings)?)?;
+        let origin = self.origin(self.settings_from(settings)?)?;
+        let mut deck = self.complete_deck_with(&origin.settings)?;
         let ids: Vec<u32> = deck.subcases.iter().map(|s| s.id).collect();
         match subcase {
             Some(id) => deck.subcases.retain(|s| s.id == id),
@@ -914,7 +985,7 @@ impl PyModel {
             run_sweep(deck, source, axes, tolerance, &config, tok, sink)
         })?;
         let file = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().into_owned());
-        Ok(PySweepResult { inner, settings: settings.unbind(), deck_values, relative, title: self.title.clone(), file: file.unwrap_or_default() })
+        Ok(PySweepResult { inner, origin, settings: settings.unbind(), deck_values, relative, title: self.title.clone(), file: file.unwrap_or_default() })
     }
 
     /// Warnings, mass properties (in input units, `None` if unknown) and unconnected grids, with
@@ -1013,6 +1084,7 @@ fn axes_from(
 #[pyclass(name = "SweepResult", module = "coleus", frozen)]
 pub struct PySweepResult {
     inner: SweepResult,
+    origin: Origin,
     /// As given to `sweep`.
     settings: Py<PyDict>,
     deck_values: Vec<f64>,
@@ -1188,7 +1260,9 @@ impl PySweepResult {
     ) -> PyResult<PySol103Result> {
         let point = self.point(index)?;
         let inner = run_cancellable(py, false, progress, token_of(cancel_token), |tok, sink| self.inner.result(point, tok, sink))?;
-        Ok(PySol103Result { inner })
+        let mut origin = self.origin.clone();
+        origin.settings.replace(self.inner.edits(point));
+        Ok(PySol103Result { inner, origin: Some(Arc::new(origin)) })
     }
 
     /// See `Sol103Result.viewer_info`.
@@ -1394,10 +1468,10 @@ fn run_reporting<T: Send>(
     result.map_err(map_nastran_err)
 }
 
-fn wrap_subcases(py: Python<'_>, solved: Vec<SubcaseResult>) -> PyResult<Vec<PySubcaseResult>> {
+fn wrap_subcases(py: Python<'_>, solved: Vec<SubcaseResult>, origin: Option<Arc<Origin>>) -> PyResult<Vec<PySubcaseResult>> {
     let mut out = Vec::with_capacity(solved.len());
     for sc in solved {
-        let py_res = Py::new(py, PySol103Result { inner: sc.result })?;
+        let py_res = Py::new(py, PySol103Result { inner: sc.result, origin: origin.clone() })?;
         out.push(PySubcaseResult {
             subcase_id: sc.subcase_id,
             label: sc.label,
@@ -1429,6 +1503,29 @@ fn model_of_results(results: Vec<PyRef<'_, PySol103Result>>) -> PyResult<PyModel
         default_modes: false,
         path: None,
     })
+}
+
+/// Like `model_of_results`, but the model is as it was before the settings that `results` were solved
+/// with, and these come with it. They are empty if there were none.
+#[pyfunction]
+fn model_and_settings_of_results<'py>(py: Python<'py>, results: Vec<PyRef<'py, PySol103Result>>) -> PyResult<(PyModel, Bound<'py, PyDict>)> {
+    let origin = results.first().and_then(|r| r.origin.clone());
+    let edited = model_of_results(results)?;
+    let Some(o) = origin else { return Ok((edited, PyDict::new(py))) };
+    let mut deck = o.deck.clone();
+    let of = |id| o.deck.subcases.iter().find(|s| s.id == id).cloned();
+    let ids = edited.deck()?.subcases.iter().map(|s| s.id);
+    deck.subcases = ids.map(of).collect::<Option<_>>().ok_or_else(|| PyRuntimeError::new_err("the results have other subcases than their model"))?;
+    let model = PyModel {
+        title: o.title.clone(),
+        warnings: o.warnings.clone(),
+        skipped: o.skipped.clone(),
+        handle: o.handle.clone(),
+        deck: Ok(deck),
+        default_modes: o.default_modes,
+        path: None,
+    };
+    Ok((model, o.settings.to_py(py)?))
 }
 
 /// Write several solved subcases (`SubcaseResult` list) into one `.op2` file.
@@ -1721,7 +1818,7 @@ fn run_sol103(
         nastran_sol103::run_sol103_shared(Arc::new(model), &config, tok, sink)
     })?;
 
-    Ok(PySol103Result { inner: result })
+    Ok(PySol103Result { inner: result, origin: None })
 }
 
 /// Parse and solve a NASTRAN `.bdf` file (multi-SUBCASE, INCLUDE, small/large/free-field) with GIL released.
@@ -1754,7 +1851,7 @@ fn run_bdf_file(
         let deck = nastran_bdf::parse_bdf_file(std::path::Path::new(&path))?;
         nastran_sol103::run_sol103_deck_shared(Arc::new(deck), &config, tok, sink)
     })?;
-    wrap_subcases(py, solved)
+    wrap_subcases(py, solved, None)
 }
 
 /// Parse and solve an in-memory NASTRAN `.bdf` string (optional `base_dir` for relative `INCLUDE`) with GIL released.
@@ -1789,7 +1886,7 @@ fn run_bdf_str(
         let deck = nastran_bdf::parse_bdf_str(&content, bd)?;
         nastran_sol103::run_sol103_deck_shared(Arc::new(deck), &config, tok, sink)
     })?;
-    wrap_subcases(py, solved)
+    wrap_subcases(py, solved, None)
 }
 
 /// Return build and capability metadata for `coleus`.
@@ -1893,6 +1990,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(run_bdf_str, m)?)?;
     m.add_function(wrap_pyfunction!(read_bdf_file, m)?)?;
     m.add_function(wrap_pyfunction!(model_of_results, m)?)?;
+    m.add_function(wrap_pyfunction!(model_and_settings_of_results, m)?)?;
     m.add_function(wrap_pyfunction!(read_bdf_str, m)?)?;
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(verify_numpy_abi3, m)?)?;

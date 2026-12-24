@@ -1661,3 +1661,26 @@ def test_copy_of_a_composite_has_its_plies(show) -> None:
         assert values(20)["Ply 3 THETA"] == values(12)["Ply 3 THETA"]
     # The fourth is a new one, not that of the source again.
     assert values(20)["Ply 4 T"] is None and info(page)["model"]["incomplete"]["PCOMP 20"]
+
+
+# V24, medium; reviewers' A4. Results that were solved with changes in Python were called "Nominal", "Values of the file",
+# and the panel said "None. The model is as in the file." Steps: show(model.solve({"cards": {"PSHELL 11": {"T": 0.02}}}))
+# for a file with T 0.01, open "Changes and solves". Later edits then had "file: 0.02". The causes are at the test in
+# test_viewer_history.py.
+def test_results_with_changes_from_python_say_so(show) -> None:
+    page = show(coleus.read_bdf_str(SHELLS).solve({"cards": {"PSHELL 11": {"T": 0.02}}})[:1])
+    assert page.locator("#modified").inner_text() == "Modified: 1 change"
+    assert page.locator("#run-shown").inner_text() == "Results: solve 1, 1 change"
+    page.click("#modified")
+    settled(page)
+    text = page.locator("#history-list").inner_text()
+    assert "file: 0.01" in text and "as in the file" not in text and "Values of the file" not in text and "Nominal" not in text
+    assert "PSHELL #11 T 0.02" in page.locator("#history .run").inner_text()
+    page.get_by_role("button", name="Reset all").click()
+    settled(page)
+    solve(page)
+    runs = page.locator("#history .run").all_inner_texts()
+    assert len(runs) == 2 and "Values of the file" in runs[1]
+    page.click("#open-palette")
+    page.fill("#palette input", "Reload file")
+    assert page.locator("#commands .title", has_text="Reload file").count() == 0  # there is no path to read it from

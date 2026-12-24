@@ -13,6 +13,8 @@ export const num = (v) => (Number.isInteger(v) && Math.abs(v) < 2 ** 32 ? String
 /** Like `num`, but always with an exponent, as moduli and stiffnesses usually are written. */
 export const scientific = (v) => (v === 0 ? "0" : Number(v.toPrecision(7)).toExponential());
 export const short = (v) => (v === 0 ? "0" : Number(v.toPrecision(4)).toString());
+/** The frequency of a mode in a table or line of text, with `unit` after a number. Rigid-body and unstable modes have none. */
+export const frequency = (f, rigid, unstable, unit = "") => (rigid ? "Rigid" : unstable ? "Unstable" : short(f) + unit);
 /** "1 grid" or "1,200 grids". */
 export const count = (n, one, many = `${one}s`) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;
 

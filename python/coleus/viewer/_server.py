@@ -133,6 +133,7 @@ class Solver:
             "n_changes": len(run.changes),
             "frequencies": [m.frequencies for m in run.modes],
             "rigid": [m.rigid for m in run.modes],
+            "unstable": [m.unstable for m in run.modes],
         }
 
     def _add_run(self, settings: dict[str, Any], changes: list[dict[str, Any]], subcases: list[Subcase]) -> None:
@@ -176,7 +177,7 @@ class Solver:
             "known": mac is not None or run is reference,
             "modes": [{"match": p[0], "mac": p[1]} if p else None for p in pairs],
             **run.modes[subcase]._asdict(),
-            "reference_frequencies": reference.modes[subcase].frequencies,
+            **{f"reference_{k}": v for k, v in reference.modes[subcase]._asdict().items()},
         }
 
     def similar(self, number: int, subcase: int, mode: int) -> list[dict[str, Any]]:

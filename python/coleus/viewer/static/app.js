@@ -3,7 +3,7 @@
 
 import * as THREE from "three";
 import { dropChecks, loadChecks, showChecks, showMarks } from "./checks.js";
-import { $, checked, count, el, runName, short } from "./common.js";
+import { $, checked, count, el, frequency, runName, short } from "./common.js";
 import { NONE, getJson, loadEnergy, loadMesh, loadMode, postJson, sameMesh } from "./data.js";
 import {
   NEW_MATERIALS, NEW_PROPERTIES, addOptions, assignCommand, elementOptions, materialOptions, propertyOptions, settingOptions,
@@ -320,7 +320,7 @@ function showOverview() {
   const running = checked("mass") === "total";
   $("overview-modes").replaceChildren(...frequencies.map((f, i) => el("tr", { onclick: () => setMode(i) },
     el("td", {}, el("button", { type: "button", textContent: i + 1, ariaLabel: `Show mode ${i + 1}` })),
-    el("td", { textContent: rigid[i] ? "Rigid" : unstable[i] ? "Unstable" : short(f) }),
+    el("td", { textContent: frequency(f, rigid[i], unstable[i]) }),
     ...sums.map((s, k) => massCell(running ? s[i] : mass[i][k])))));
   $("overview-sum").replaceChildren(el("td", { colSpan: 2, textContent: "All modes" }),
     ...sums.map((s) => el("td", { textContent: (s.at(-1) ?? null) === null ? "–" : s.at(-1).toFixed(1) })));
@@ -398,7 +398,11 @@ function applyColor() {
     const solves = runLines();
     view.setNodalLines(solves ? runColor(solves.shown) : NODAL.line, solves?.lines.map((l) => ({ color: runColor(l.run), shape: l.shape })) ?? [], component);
     if (solves) {
-      const row = (run, i) => swatch(runColor(run), `${runName(run)}: mode ${i + 1}, ${run.rigid[state.subcase][i] ? "rigid" : `${short(run.frequencies[state.subcase][i])} Hz`}`);
+      const row = (run, i) => {
+        const [f, ...flags] = [run.frequencies, run.rigid, run.unstable].map((of) => of[state.subcase][i]);
+        const text = frequency(f, ...flags, " Hz");
+        return swatch(runColor(run), `${runName(run)}: mode ${i + 1}, ${flags.some(Boolean) ? text.toLowerCase() : text}`);
+      };
       legend.push(el("div", { textContent: "Nodal lines (wide: the solve shown)" }), ...[{ run: solves.shown, mode: state.mode }, ...solves.lines].sort((a, b) => a.run.number - b.run.number).map((l) => row(l.run, l.mode)));
       if (solves.missing.length) legend.push(el("p", { textContent: `Without a line: ${solves.missing.map(({ run, why }) => `${runName(run).toLowerCase()} (${why})`).join(", ")}` }));
     } else if (max === 0) legend.push(el("p", { textContent: "Zero in this mode." }));

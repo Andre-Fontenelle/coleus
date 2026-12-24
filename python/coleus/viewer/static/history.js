@@ -1,7 +1,7 @@
 // The panel with the changes from the file and all solves so far. Both are kept on the server.
 
 import { download } from "./capture.js";
-import { $, cardNumber, count, el, runName, short, withHash } from "./common.js";
+import { $, cardNumber, count, el, frequency, runName, withHash } from "./common.js";
 import { getJson, postJson } from "./data.js";
 import { SETTINGS, cardCommand, edit, removeCard } from "./editing.js";
 import { ALIKE, runColor, runLines } from "./nodal.js";
@@ -105,7 +105,7 @@ function runRow(run) {
   const row = button("", here ? "The model as it is now" : `Go back to the model as it was solved here${run.kept ? "" : "; its results were dropped to save memory, so solve it again to see them"}`,
     attempt(() => goToRun(run)), { disabled: isSolving(), className: ["run", run.nominal ? "nominal" : "", run.shown ? "shown" : ""].join(" ") });
   row.dataset.number = run.number;
-  row.append(el("strong", {}, el("span", { className: "swatch", hidden: true }), runName(run)), el("span", { className: "first", textContent: first < 0 ? "" : `${short(run.frequencies[i][first])} Hz`, title: "Lowest frequency, without rigid-body modes" }),
+  row.append(el("strong", {}, el("span", { className: "swatch", hidden: true }), runName(run)), el("span", { className: "first", textContent: first < 0 ? "" : frequency(run.frequencies[i][first], false, run.unstable[i][first], " Hz"), title: "Lowest frequency, without rigid-body modes" }),
     el("span", { className: "text", textContent: runText(run) }));
   if (run.shown) row.setAttribute("aria-current", "true");
   return el("li", {}, row);
@@ -130,14 +130,13 @@ async function showComparison() {
   const alone = c.number === c.reference;
   const name = (number, nominal) => (nominal ? "the nominal solve" : `solve ${number}`);
   const heading = `Modes of ${name(c.number, alone && c.nominal)}${alone ? "" : `, and the most similar ones of ${name(c.reference, c.nominal)}`}`;
-  const hertz = (f, rigid, unstable) => (rigid ? "Rigid" : unstable ? "Unstable" : short(f));
   const cells = (m, i) => {
     if (alone) return [];
     if (!m) return ["–", "–", "–", "–"].map((textContent) => el("td", { textContent }));
-    const f = c.frequencies[i], before = c.reference_frequencies[m.match], alike = m.mac >= ALIKE;
-    const change = c.rigid[i] || !(before > 0) || !(f > 0) ? "" : `${f >= before ? "+" : "−"}${Math.abs(100 * (f / before - 1)).toFixed(1)} %`;
+    const f = c.frequencies[i], before = c.reference_frequencies[m.match], rigid = c.reference_rigid[m.match], alike = m.mac >= ALIKE;
+    const change = c.rigid[i] || rigid || !(before > 0) || !(f > 0) ? "" : `${f >= before ? "+" : "−"}${Math.abs(100 * (f / before - 1)).toFixed(1)} %`;
     const className = alike ? "" : "unlike", title = alike ? "" : "The shapes are not much alike, so this is probably another mode";
-    return [String(m.match + 1), short(before), change, m.mac.toFixed(2)].map((textContent) => el("td", { textContent, className, title }));
+    return [String(m.match + 1), frequency(before, rigid, c.reference_unstable[m.match]), change, m.mac.toFixed(2)].map((textContent) => el("td", { textContent, className, title }));
   };
   box.replaceChildren(
     el("h2", { textContent: heading }),
@@ -145,7 +144,7 @@ async function showComparison() {
     el("table", {},
       el("thead", {}, el("tr", {}, ...["Mode", "Hz", ...(alone ? [] : [c.nominal ? "Nominal" : `Solve ${c.reference}`, "Hz", "Change", "MAC"])].map((textContent) => el("th", { textContent, title: textContent === "MAC" ? "How alike the shapes are, from 0 to 1" : "" })))),
       el("tbody", {}, ...c.modes.map((m, i) => el("tr", { onclick: () => app.setMode(i) },
-        el("td", {}, button(String(i + 1), "", null, { ariaLabel: `Show mode ${i + 1}` })), el("td", { textContent: hertz(c.frequencies[i], c.rigid[i], c.unstable[i]) }), ...cells(m, i))))));
+        el("td", {}, button(String(i + 1), "", null, { ariaLabel: `Show mode ${i + 1}` })), el("td", { textContent: frequency(c.frequencies[i], c.rigid[i], c.unstable[i]) }), ...cells(m, i))))));
   markRow();
 }
 

@@ -1378,3 +1378,42 @@ def test_a_picture_that_cannot_be_made_says_why(show, command, button, title, re
             break
     assert (error(page), page.errors) == (reason, [])
     assert page.locator(button).is_enabled()
+
+
+# V27, low; reviewers' A5 and B2. In the solve history, the comparison and the legend of the nodal lines, unstable modes
+# read "0 Hz", though the rest of the page says "Unstable" (V9). Steps: a plate with a negative stiffness; solve, change
+# T, solve, open "Changes and solves" and look at the nodal lines. Seen: both solves headed "0 Hz", a row "Unstable, 1,
+# 0", and "Nominal: mode 1, 0 Hz". Cause: the page got no flags for these solves, and wrote each frequency by itself.
+def test_unstable_modes_are_marked_in_the_solves(show) -> None:
+    page = show(coleus.read_bdf_str(UNSTABLE))
+    solve(page)
+    set_value(page, "Edit property", "PSHELL #1", "T", ".011")
+    close_palette(page)
+    solve(page)
+    page.click("#run-shown")
+    settled(page)
+    page.select_option("#color", "2")
+    page.locator("input[name=style][value=nodal]").check(force=True)
+    settled(page)
+    seen = {
+        "solves": page.locator("#history .run .first").all_inner_texts(),
+        "comparison": page.locator("#comparison tbody tr").first.inner_text().split("\t")[:4],
+        "legend": re.findall(r"(?:Nominal|Solve 2): mode.*", page.locator("#legend").inner_text()),
+    }
+    assert seen == {
+        "solves": ["Unstable", "Unstable"], "comparison": ["1", "Unstable", "1", "Unstable"],
+        "legend": ["Nominal: mode 1, unstable", "Solve 2: mode 1, unstable"],
+    }  # fmt: skip
+
+
+# V27, low; reviewers' B2. The rigid-body modes of the reference solve read "0.000002664" beside "Rigid" for those of the
+# solve shown. Steps: a free model; solve, change T, solve, open "Changes and solves". Cause: as above.
+def test_rigid_modes_of_the_reference_solve_are_marked(show) -> None:
+    page = show(coleus.run_bdf_str(SHELLS)[2:])
+    set_thickness(page, ".02")
+    solve(page)
+    page.click("#run-shown")
+    settled(page)
+    rows = [r.split("\t") for r in page.locator("#comparison tbody tr").all_inner_texts()]
+    assert [(r[1], r[3], r[4]) for r in rows[:6]] == [("Rigid", "Rigid", "")] * 6
+    assert all(float(r[3]) > 0 for r in rows[6:])

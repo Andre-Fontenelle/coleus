@@ -23,7 +23,7 @@ pytestmark = pytest.mark.rust_only
 coleus = pytest.importorskip("coleus")
 
 from coleus.viewer import _history, _server  # noqa: E402
-from tests.test_viewer import DECKS, get, post, wait_for_solve  # noqa: E402
+from tests.test_viewer import DECKS, UNSTABLE, get, post, wait_for_solve  # noqa: E402
 
 THIN = {"cards": {"PSHELL 11": {"T": 0.008}}}
 
@@ -335,3 +335,19 @@ def test_command_line_shows_the_model(tmp_path: Path, what) -> None:
     finally:
         p.kill()
     assert p.returncode == 0 and "Traceback" not in err and ("Not solved" in err) == (what == "cannot be solved")
+
+
+# --- findings of the second review ---------------------------------------------------------------
+# The V-numbers from 20 on are those of reviews/NASTRAN_VIEWER_ADVERSARIAL_REVIEW_ROUND2.md.
+
+# V27, low; reviewers' A5 and B2. The page could not know which modes of a solve are unstable, nor which of the reference
+# solve are rigid or unstable, so it wrote "0 Hz" and "0.000002664". Its tests are in test_viewer_page.py.
+def test_solves_come_with_flags_of_their_modes() -> None:
+    with coleus.viewer.show(coleus.read_bdf_str(UNSTABLE), block=False, open_browser=False) as viewer:
+        page = Page(viewer)
+        page.solve()
+        page.change({"cards": {"PSHELL 1": {"T": 0.011}}})
+        page.solve()
+        assert [run["unstable"] for run in page.model["runs"]] == [[[True, False, False]]] * 2
+        c = page.compare(2)
+        assert c["reference_unstable"] == [True, False, False] and c["reference_rigid"] == [False] * 3

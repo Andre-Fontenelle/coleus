@@ -2,7 +2,7 @@
 // The parts with a panel or a task of their own are in the other files; state.js has what they share.
 
 import * as THREE from "three";
-import { loadChecks, showChecks, showMarks } from "./checks.js";
+import { dropChecks, loadChecks, showChecks, showMarks } from "./checks.js";
 import { $, checked, count, el, runName, short } from "./common.js";
 import { NONE, getJson, loadEnergy, loadMesh, loadMode, postJson, sameMesh } from "./data.js";
 import {
@@ -218,8 +218,7 @@ async function showModel(info) {
   // Normally it is the same, and keeping it leaves the camera, groups and selection as they are.
   state.meshes = new Map([[0, state.mesh && sameMesh(state.mesh, mesh) ? state.mesh : mesh]]);
   dropLines();
-  state.checks.clear();
-  state.marked.clear();
+  dropChecks();
   Object.assign(state, { info, subcase: Math.min(state.subcase, info.subcases.length - 1), shape: null, energy: null, drawn: null });
   if (!isSolved()) $("overview").hidden = true;
   showSubcases();
@@ -275,8 +274,7 @@ async function takeInfo(info) {
   if (state.selection?.element !== undefined) select(state.selection); // its panel lists the values
   if (!isSolved()) {
     if (!info.subcases[0].solved) state.info.subcases[0].title = info.subcases[0].title;
-    state.checks.clear();
-    state.marked.clear();
+    dropChecks();
     loadChecks();
   }
   showTitle();

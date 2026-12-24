@@ -1235,3 +1235,59 @@ def test_faces_have_no_black_speckles(show) -> None:
     }""")
     assert drawn > 20_000
     assert 0 < dark < 0.05 * drawn, f"{dark} of {drawn} pixels are nearly black"  # the edges are dark
+
+
+# Keeps the answers about the model checks back, for `window.held` to let them go one by one.
+HOLD_CHECKS = """() => {
+    const { fetch } = window;
+    window.held = [];
+    window.fetch = (url, ...rest) => (url.includes("/checks") ? new Promise((resolve, reject) => {
+        fetch(url, ...rest).then((answer) => { window.held.push({ resolve: () => resolve(answer), reject: () => reject(new Error("lost")) }); });
+    }) : fetch(url, ...rest));
+}"""
+
+
+# V28, low; reviewers' A7. A late answer replaced newer model checks. Steps: a model that is not solved, model checks
+# open, change T twice; the answer after the first change arrives last. Seen: the total mass went to the right value and
+# back to that of the first change, and stayed. Cause: an answer was stored without asking whether it was still wanted.
+# This was only ever seen with an answer that is held back, as here: the server takes seconds for the checks of a large
+# model and answers in parallel, so the order is not guaranteed, but no natural case was found.
+@pytest.mark.parametrize("late", ["resolve", "reject"])
+def test_late_answer_does_not_replace_newer_model_checks(show, late) -> None:
+    page = show(coleus.read_bdf_str(SHELLS))
+    choose(page, "Model checks")
+    settled(page)
+    page.evaluate(HOLD_CHECKS)
+    for k, thickness in enumerate((".02", ".03")):
+        choose(page, "Edit property", "PSHELL #11", "T")
+        page.locator("#palette p", has_text="Enter saves").wait_for()
+        page.fill("#palette input", thickness)
+        page.press("#palette input", "Enter")
+        page.wait_for_function(f"window.held.length === {k + 1}")
+        page.keyboard.press("Escape")
+        page.locator("#palette").wait_for(state="hidden")
+    right = json.loads(get(page.url + "api/0/checks")[2])["mass"]
+    page.evaluate("window.held[1].resolve()")
+    page.wait_for_function("nastranViewer.state.checks.has(0)")
+    before = page.locator("#checks-list").inner_text()
+    assert state(page, "checks.get(0).mass") == right
+    page.evaluate(f"window.held[0].{late}()")
+    settled(page)
+    assert state(page, "checks.get(0).mass") == right
+    assert page.locator("#checks-list").inner_text() == before and "Not available" not in before
+
+
+# V28, for the fix: this passed before it too. The checks of results stay when the settings change, so an answer about
+# them must not be dropped for that: nothing would ask for it again.
+def test_checks_of_results_arrive_after_an_edit(show) -> None:
+    page = show(coleus.run_bdf_str(SHELLS))
+    page.evaluate(HOLD_CHECKS)
+    page.select_option("#subcase", "1")
+    page.wait_for_function("window.held.length === 1")
+    choose(page, "Edit property", "PSHELL #11", "T")
+    page.locator("#palette p", has_text="Enter saves").wait_for()
+    page.fill("#palette input", ".02")
+    page.press("#palette input", "Enter")
+    page.wait_for_function("nastranViewer.state.info.revision[0] === 1")
+    page.evaluate("window.held[0].resolve()")
+    page.wait_for_function("nastranViewer.state.checks.has(1)")

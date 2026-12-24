@@ -12,16 +12,24 @@ const UNCONNECTED = "unconnected";
 const isLoose = ([directions]) => directions === "" || /[123]/.test(directions);
 const MAX_LINKS = 24;
 
+/** Forgets the checks. An answer that is still on its way is for those before, so it is not kept. */
+export function dropChecks() {
+  state.checks = new Map();
+  state.marked = new Map();
+}
+
 export async function loadChecks() {
   if (state.sweep) return; // these need the normal result of the point, which takes long
-  const { subcase } = state;
-  if (!state.checks.has(subcase)) {
+  const { subcase, checks: known } = state;
+  if (!known.has(subcase)) {
     try {
       const checks = await getJson(`/api/${subcase}/checks`, state.info.revision);
+      if (state.checks !== known) return; // dropped meanwhile, and asked for again
       state.checks.set(subcase, checks);
       // Mark what probably is a mistake. Rotations can be missing at every grid of a solid model.
       state.marked.set(subcase, new Set([UNCONNECTED, ...checks.autospc.filter(isLoose).map(([directions]) => directions)]));
     } catch (e) {
+      if (state.checks !== known) return;
       if (e.outdated) return void app.catchUp().catch(app.showError);
       if (subcase === state.subcase) $("checks-list").replaceChildren(el("p", { textContent: `Not available: ${e.message}` }));
       return;

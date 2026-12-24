@@ -304,7 +304,7 @@ export class SweepPanel {
     const known = values.filter((v) => v > 0);
     const hi = known.length ? Math.max(...known) : 1;
     // The unscaled deck is solved exactly: its error is round-off, which must not set the scale.
-    const lo = Math.max(known.length ? Math.min(...known) : 1, error ? hi / 100 : 0);
+    const lo = Math.max(known.length ? Math.min(...known) : 1, error ? Math.max(hi / 100, NEGLIGIBLE) : 0);
     // Then there is nothing to tell apart, and the brightest color would look like a problem.
     const exact = error && (!known.length || hi < NEGLIGIBLE);
     const [n, rows] = this.shape;

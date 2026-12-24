@@ -1343,6 +1343,15 @@ def test_error_map_of_a_sweep_with_errors_has_a_scale(show) -> None:
     assert len(set(colors)) == len(colors) > 2
 
 
+# V32, low; reviewers' B19. With one error that counts among negligible ones, the lower end still read "0 % or less".
+def test_error_map_starts_at_the_smallest_error_that_counts(show) -> None:
+    page = show(shells_sweep(points=9))
+    page.evaluate("nastranViewer.state.sweep.points.forEach((p, i) => { if (!p.full) p.error = [i % 2 ? 1e-9 : 2e-5]; })")
+    legend, colors = _error_map(page)
+    assert legend == "Worst mode, from 0.0001 % or less (dark) to 0.002 % (bright). Dots: full solves."
+    assert len(set(colors)) == 2
+
+
 # V33, low; reviewers' B26. If a picture or GIF could not be made, the reason only went to the console, also "The image is
 # too large.", which was written for the user. Steps: make `toBlob` give null, as browsers do for a canvas that is too
 # large, and copy the image; or make the download throw, and save a GIF. Seen: an uncaught error in the page, and no error

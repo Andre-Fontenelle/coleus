@@ -13,6 +13,7 @@ use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::factor as llt;
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
 use faer::linalg::matmul::matmul;
+use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
 use faer::{Accum, Mat, MatRef, Par, Spec};
 use rayon::prelude::*;
 
@@ -83,6 +84,20 @@ pub(crate) fn sym_eigen(a: MatRef<'_, f64>) -> Option<SymEigen> {
     Some(SymEigen { s: s.column_vector().iter().copied().collect(), u })
 }
 
+/// Singular values in descending order and the left singular vectors, one column for each, or
+/// `None` without convergence.
+pub(crate) fn left_svd(a: MatRef<'_, f64>) -> Option<(Vec<f64>, Mat<f64>)> {
+    let (m, n) = a.shape();
+    let k = m.min(n);
+    let par = par_for_dim(k);
+    let (thin, none) = (ComputeSvdVectors::Thin, ComputeSvdVectors::No);
+    let mut s = faer::diag::Diag::<f64>::zeros(k);
+    let mut u = Mat::<f64>::zeros(m, k);
+    let mut mem = MemBuffer::new(svd_scratch::<f64>(m, n, thin, none, par, Spec::default()));
+    svd(a, s.as_mut(), Some(u.as_mut()), None, par, MemStack::new(&mut mem), Spec::default()).ok()?;
+    Some((s.column_vector().iter().copied().collect(), u))
+}
+
 /// `L` of `A = L L^T` from the lower triangle, zero above the diagonal, or `None` if `A` is not
 /// positive definite.
 pub(crate) fn cholesky(a: MatRef<'_, f64>) -> Option<Mat<f64>> {
@@ -144,6 +159,13 @@ mod tests {
         assert!(e.s.windows(2).all(|w| w[0] <= w[1]));
         let us = Mat::<f64>::from_fn(20, 20, |i, j| e.u[(i, j)] * e.s[j]);
         assert!(max_diff(&(&us * e.u.transpose()), &a) <= 1e-9 * a.norm_max());
+
+        // A tall matrix: U^T U = I, and U U^T B = B.
+        let (s, u) = left_svd(b.as_ref()).unwrap();
+        assert!(s.windows(2).all(|w| w[0] >= w[1]));
+        assert!(max_diff(&(u.transpose() * &u), &Mat::identity(20, 20)) <= 1e-12);
+        assert!(max_diff(&(&u * (u.transpose() * &b)), &b) <= 1e-10 * b.norm_max());
+        assert!((s[0] * s[0] + 1.0 - e.s[19]).abs() <= 1e-9 * e.s[19]);
 
         a[(3, 3)] = -1.0;
         assert!(cholesky(a.as_ref()).is_none());

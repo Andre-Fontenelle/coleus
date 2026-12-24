@@ -15,7 +15,7 @@ use faer::linalg::cholesky::lblt::solve::{solve_in_place_with_conj, solve_in_pla
 use faer::{Conj, Mat, MatRef, Par, Spec};
 use nastran_core::{EigrlCard, NastranError, SturmStatus};
 
-use crate::par_mat::{cholesky, mul, sym_eigen, tmul};
+use crate::par_mat::{cholesky, left_svd, mul, sym_eigen, tmul};
 use crate::rect_csc::sym_csc_to_dense;
 use crate::sym_csc::SymCsc;
 
@@ -658,14 +658,12 @@ pub fn build_rigid_body_basis(d_a: Option<MatRef<'_, f64>>) -> Option<Mat<f64>> 
     if d.nrows() == 0 || d.ncols() == 0 {
         return None;
     }
-    let svd = d.thin_svd().ok()?;
-    let s = svd.S().column_vector();
-    let u = svd.U();
-    let smax = (0..s.nrows()).map(|i| s[i].abs()).fold(0.0f64, f64::max);
+    let (s, u) = left_svd(d)?;
+    let smax = s.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
     if smax <= 0.0 {
         return None;
     }
-    let keep: Vec<usize> = (0..s.nrows()).filter(|&i| s[i] > 1e-12 * smax).collect();
+    let keep: Vec<usize> = (0..s.len()).filter(|&i| s[i] > 1e-12 * smax).collect();
     if keep.is_empty() {
         return None;
     }

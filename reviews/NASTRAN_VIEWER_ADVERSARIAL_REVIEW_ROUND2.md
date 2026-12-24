@@ -42,7 +42,7 @@ the comment at each test has the finding. "P" is `tests/test_viewer_page.py` (th
 | ID | Tests | Before the fix |
 |---|---|---|
 | V20 | P `test_subcase_menu_names_the_subcase_shown_after_a_solve` | The menu has entry 0 instead of 2 |
-| V21 | P `test_copy_of_a_solid_property_keeps_cordm`, H `test_copied_cards_are_whole_and_only_their_own_values_are_exempt` | 9.76 / 9.97 Hz (copy) and 10.09 / 10.37 Hz (only this element) instead of 29.907 Hz |
+| V21 | P `test_copy_of_a_solid_property_keeps_cordm` | 9.76 / 9.97 Hz (copy) and 10.09 / 10.37 Hz (only this element) instead of 29.907 Hz |
 | V22 | H `test_modes_are_matched_if_only_one_solve_has_equal_frequencies`, `test_mac_of_a_group_and_single_modes` | Modes matched as 2, 1, 3, 4 with a MAC of about 0.5 |
 | V23 | P `test_nodal_lines_of_equal_frequencies_are_turned_onto_the_shown_mode`, `test_nodal_line_of_a_solve_with_equal_frequencies_is_turned_onto_a_single_mode`, `test_no_nodal_line_if_only_the_solve_shown_has_equal_frequencies` | MAC of the shapes as drawn 0.0061 and 0.921; a line without a warning in the third case |
 | V24 | H `test_results_with_settings_from_python_are_not_nominal`, P `test_results_with_changes_from_python_say_so` | The solve is nominal; the page shows no changes |
@@ -51,14 +51,15 @@ the comment at each test has the finding. "P" is `tests/test_viewer_page.py` (th
 | V27 | P `test_unstable_modes_are_marked_in_the_solves`, `test_rigid_modes_of_the_reference_solve_are_marked`, H `test_solves_come_with_flags_of_their_modes` | "0 Hz" in the list and the legend, "0" in the comparison |
 | V28 | P `test_late_answer_does_not_replace_newer_model_checks` | Mass 146.19 instead of 202.58; "Not available" for a late error |
 | V29 | H `test_size_of_kept_results_has_element_forces_and_stresses` | 48,000 instead of 72,960 bytes |
-| V30 | P `test_card_with_unusual_values_can_be_copied`, H as for V21 | "NU must be above -1 and at most 0.5.", "RHO must be 0 or above." |
+| V30 | P `test_card_with_unusual_values_can_be_copied` | "NU must be above -1 and at most 0.5.", "RHO must be 0 or above." |
 | V31 | P `test_element_panel_can_be_read_in_a_small_window_with_a_sweep` | 51 px high instead of at least 139 px |
 | V32 | P `test_error_map_of_a_sweep_without_errors_has_one_color`, `test_error_map_starts_at_the_smallest_error_that_counts` | 6 colors for 6 negligible errors; "from 0 % or less" |
 | V33 | P `test_a_picture_that_cannot_be_made_says_why` | No message in the page, only an uncaught error |
 
-Five more tests hold what the fixes must not break; two of them, about copies (P `test_copies_do_not_depend_on_their_source`,
-`test_copy_of_a_composite_has_its_plies`), were written with the fix and were not run before it. The others are P
-`test_checks_of_results_arrive_after_an_edit`, `test_error_map_of_a_sweep_with_errors_has_a_scale` and H
+Six more tests hold what the fixes must do besides or must not break. P `test_checks_of_results_arrive_after_an_edit` and
+`test_error_map_of_a_sweep_with_errors_has_a_scale` also passed before the fixes. The others were only run with the fix: for V21 and
+V30, P `test_copies_do_not_depend_on_their_source`, `test_copy_of_a_composite_has_its_plies` and H
+`test_copied_cards_are_whole_and_only_their_own_values_are_exempt`; for V24, H
 `test_results_without_changes_are_nominal_and_models_of_results_are_as_before`.
 
 Behavior that changed with the fixes:

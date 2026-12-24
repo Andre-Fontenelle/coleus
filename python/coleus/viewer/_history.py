@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pprint
+from pathlib import Path
 from typing import Any, NamedTuple
 
 import numpy as np
@@ -88,12 +89,15 @@ def _name(title: str) -> str:
     return title.replace(" ", " #")
 
 
-def as_python(settings: Settings, file: str) -> str:
-    """Code that solves the model with these settings."""
+def as_python(settings: Settings, path: Path | None) -> str:
+    """Code that solves the model with these settings, from any folder."""
     text = f"settings = {pprint.pformat(settings, width=100, sort_dicts=False)}\n"
-    if file:
-        text += f"model = coleus.read_bdf_file({file!r})\nresults = model.solve(settings)\n"
-    return text
+    if path is None:
+        return (
+            f"{text}# The model in the viewer was not read from a file, so it is missing here. With the same one as `model`:\n"
+            "# results = model.solve(settings)\n"
+        )
+    return f"import coleus\n\n{text}model = coleus.read_bdf_file({str(path)!r})\nresults = model.solve(settings)\n"
 
 
 class Modes(NamedTuple):

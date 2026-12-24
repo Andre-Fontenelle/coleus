@@ -117,9 +117,9 @@ def test_changes_can_be_taken_out(page) -> None:  # U5
     settings["cards"].clear()
     assert page.viewer.settings["cards"] == THIN["cards"]  # it was a copy
     text = get(page.url + "api/changes")[2].decode()
-    assert "read_bdf_file('viewer_shells.bdf')" in text
+    assert f"read_bdf_file({str(DECKS / 'viewer_shells.bdf')!r})" in text  # in full since V25
     scope: dict[str, Any] = {}
-    exec(text.splitlines()[0], scope)
+    exec(text, scope)
     assert scope["settings"] == page.viewer.settings
     results = coleus.read_bdf_file(DECKS / "viewer_shells.bdf").solve(page.viewer.settings)
     shown = page.solve()["subcases"]
@@ -447,3 +447,42 @@ def test_copied_cards_are_whole_and_only_their_own_values_are_exempt() -> None:
     plies = [model.card_values("PCOMP 13", {"added": {"PCOMP 13": n}, "copied": {"PCOMP 13": "PCOMP 12"}}) for n in (4, 2, 5)]
     assert plies[0] == model.card_values("PCOMP 12") and [v[1] for v in plies[1][2:]] == [v[1] for v in plies[0][2:8]]
     assert [v[1] for v in plies[2][-3:]] == [None, None, 0.0]
+
+
+# V25, medium; reviewers' B4. "Copy changes" gave code that does not run. Steps: show a file of another folder, change T,
+# "Copy changes", and run the text. Seen: "name 'coleus' is not defined"; with the import, "Cannot open BDF file"; and in
+# a folder that has another file of that name, the frequencies of the wrong model without a word. Cause: the text had no
+# import, and only the name of the file.
+@pytest.mark.parametrize("name", ["deck.bdf", "it's a \"wing\" ü.bdf", "back\\slash.bdf"])
+def test_copied_changes_run_anywhere(tmp_path: Path, monkeypatch, name) -> None:
+    if os.name == "nt" and set(name) & set('"\\'):
+        pytest.skip("Windows does not allow these characters in a file name")
+    models, elsewhere = tmp_path / "models", tmp_path / "elsewhere"
+    models.mkdir()
+    elsewhere.mkdir()
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    (models / name).write_text(deck)
+    (elsewhere / name).write_text(deck.replace("MAT1,1,7.+10", "MAT1,1,1.+10"))
+    monkeypatch.chdir(tmp_path)
+    with coleus.viewer.show(Path("models") / name, block=False, open_browser=False) as viewer:
+        page = Page(viewer)
+        page.change(THIN)
+        text = get(page.url + "api/changes")[2].decode()
+        expected = page.solve()["subcases"][0]["frequencies"]
+    (elsewhere / "changes.py").write_text(f"{text}\nprint([float(f) for f in results[0].result.frequencies_hz])\n", "utf-8")
+    p = subprocess.run([sys.executable, "changes.py"], cwd=elsewhere, capture_output=True, text=True, timeout=60)
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout) == pytest.approx(expected, rel=1e-9)
+
+
+# V25, medium; reviewers' B4. For a model without a file, the text was the settings alone, as if that were all of it.
+def test_copied_changes_of_a_model_without_a_file_say_what_is_missing() -> None:
+    model = coleus.read_bdf_str((DECKS / "viewer_shells.bdf").read_text())
+    with coleus.viewer.show(model, block=False, open_browser=False) as viewer:
+        page = Page(viewer)
+        page.change(THIN)
+        text = get(page.url + "api/changes")[2].decode()
+    scope: dict[str, Any] = {}
+    exec(text, scope)
+    assert scope["settings"] == THIN and "results" not in scope
+    assert "not read from a file" in text and "model.solve(settings)" in text

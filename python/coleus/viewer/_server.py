@@ -88,6 +88,8 @@ class Solver:
                 self.model = None
             else:
                 self._add_run({}, [], server.subcases)
+        # In full, as the working directory can change.
+        self.path = self.model.path.absolute() if self.model is not None and self.model.path else None
         self._list_cards()
 
     def _list_cards(self) -> None:
@@ -731,7 +733,7 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send_json(self.server.solver.progress())
         if url.path == "/api/changes":
             solver = self.server.solver
-            return self._send(200, as_python(solver.settings, solver.file).encode(), "text/plain; charset=utf-8")
+            return self._send(200, as_python(solver.settings, solver.path).encode(), "text/plain; charset=utf-8")
         if m := re.fullmatch(r"/api/runs/(\d+)/(\d+)", url.path, re.ASCII):
             return self._send_json(self.server.solver.comparison(int(m[1]), int(m[2])))
         if m := re.fullmatch(r"/api/runs/(\d+)/(\d+)/(mode|similar)/(\d+)", url.path, re.ASCII):

@@ -1341,3 +1341,31 @@ def test_error_map_of_a_sweep_with_errors_has_a_scale(show) -> None:
     legend, colors = _error_map(page)
     assert re.match(r"Worst mode, from 0\.00\d+ % or less \(dark\) to 0\.00\d+ % \(bright\)\. Dots: full solves\.", legend)
     assert len(set(colors)) == len(colors) > 2
+
+
+# V33, low; reviewers' B26. If a picture or GIF could not be made, the reason only went to the console, also "The image is
+# too large.", which was written for the user. Steps: make `toBlob` give null, as browsers do for a canvas that is too
+# large, and copy the image; or make the download throw, and save a GIF. Seen: an uncaught error in the page, and no error
+# box. Cause: neither the buttons nor the commands of the palette caught it.
+@pytest.mark.parametrize("command", [False, True], ids=["button", "palette"])
+@pytest.mark.parametrize(
+    ("button", "title", "reason"),
+    [("#copy-image", "Copy image", "The image is too large."), ("#save-gif", "Save GIF", "No room to save this.")], ids=["picture", "GIF"],
+)
+def test_a_picture_that_cannot_be_made_says_why(show, command, button, title, reason) -> None:
+    page = show(coleus.run_bdf_str(SHELLS)[:1])
+    page.evaluate("""() => {
+        HTMLCanvasElement.prototype.toBlob = (done) => done(null);
+        navigator.clipboard.write = async ([item]) => { await item.getType("image/png"); }; // never the real clipboard
+        HTMLAnchorElement.prototype.click = () => { throw new Error("No room to save this."); };
+    }""")
+    if command:
+        choose(page, title)
+    else:
+        page.click(button)
+    for _ in range(100):
+        page.wait_for_timeout(100)
+        if page.errors or error(page):
+            break
+    assert (error(page), page.errors) == (reason, [])
+    assert page.locator(button).is_enabled()

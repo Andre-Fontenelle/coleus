@@ -687,6 +687,9 @@ function resize() {
   c.style.height = `${$("view").clientHeight}px`;
   relabel();
 }
+/** Runs `copyImage` or `saveGif`, and shows why if there is no picture. */
+const makePicture = (make) => make().catch(showError);
+
 // ---- events --------------------------------------------------------------------------------
 
 $("subcase").onchange = (e) => { state.subcase = Number(e.target.value); showModes(); showInfo(); refresh(); };
@@ -718,8 +721,8 @@ $("edges").onchange = (e) => { view.uniforms.uEdges.value = e.target.checked; re
 $("grids").onchange = (e) => { view.uniforms.uShowGrids.value = e.target.checked; redraw(); };
 $("grid-labels").onchange = $("element-labels").onchange = relabel;
 $("toggle-all").onclick = () => { if (state.mesh) toggleAll(); };
-$("copy-image").onclick = () => { if (state.mesh) copyImage(); };
-$("save-gif").onclick = () => { if (state.shape) saveGif(); };
+$("copy-image").onclick = () => { if (state.mesh) makePicture(copyImage); };
+$("save-gif").onclick = () => { if (state.shape) makePicture(saveGif); };
 for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups], ["mass", () => { showOverview(); markMode(); }]]) {
   for (const input of document.querySelectorAll(`input[name="${name}"]`)) input.onchange = handler;
 }
@@ -799,8 +802,8 @@ const COMMANDS = [
   { title: "Next mode", keys: "Mod+ArrowRight", available: () => state.info !== null && state.mode < current().frequencies.length - 1, run: () => setMode(state.mode + 1) },
   { title: "Previous mode", keys: "Mod+ArrowLeft", available: () => state.info !== null && state.mode > 0, run: () => setMode(state.mode - 1) },
   { title: () => (state.cut.on ? "Turn off section cut" : "Section cut"), words: "plane slice clip inside", available: hasMesh, run: () => toggleCut() },
-  { title: "Copy image", words: "screenshot picture clipboard png", available: hasMesh, run: copyImage },
-  { title: "Save GIF", words: "animation export download", available: () => hasShape() && !$("save-gif").disabled, run: saveGif },
+  { title: "Copy image", words: "screenshot picture clipboard png", available: hasMesh, run: () => makePicture(copyImage) },
+  { title: "Save GIF", words: "animation export download", available: () => hasShape() && !$("save-gif").disabled, run: () => makePicture(saveGif) },
   { title: "Picture options", words: "caption background image gif", available: hasMesh, options: PICTURE_OPTIONS },
   { title: () => ($("controls").hidden ? "Show the sidebar" : "Hide the sidebar"), words: "controls collapse", run: () => toggleControls() },
   { title: "Fit the model in the window", words: "view zoom reset", available: hasMesh, run: () => { flight = null; view.fit(); relabel(); } },

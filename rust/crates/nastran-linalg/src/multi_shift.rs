@@ -17,7 +17,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 
-use faer::{Mat, MatRef, Par, Side};
+use faer::{Mat, MatRef, Par};
 use nastran_core::{
     CancellationToken, EigrlCard, Inertia, NastranError, ReadActivity, ReadProgress, SturmStatus,
 };
@@ -35,6 +35,7 @@ use crate::lanczos::{
 };
 use crate::multifrontal_ldlt::{MultifrontalLdlt, MultifrontalSymbolic};
 use crate::ordering::OrderingKind;
+use crate::par_mat::{mul, sym_eigen, tmul};
 use crate::rect_csc::UnionSymPattern;
 use crate::sym_csc::SymCsc;
 
@@ -456,12 +457,12 @@ impl GlobalLockedPool {
         k_aa.spmv_dense(x_all.as_ref(), kx.as_mut());
         m_aa.spmv_dense(x_all.as_ref(), mx.as_mut());
 
-        let k_proj = symmetrize_dense((x_all.transpose() * &kx).as_ref());
-        let m_proj = symmetrize_dense((x_all.transpose() * &mx).as_ref());
+        let k_proj = symmetrize_dense(tmul(x_all.as_ref(), kx.as_ref()).as_ref());
+        let m_proj = symmetrize_dense(tmul(x_all.as_ref(), mx.as_ref()).as_ref());
 
         // Handle any near-dependent columns gracefully via equilibrated M-basis reduction
         let (rr_lams, rr_vecs) = dense_generalized_eigh_spd(k_proj.as_ref(), m_proj.as_ref())?;
-        let phi_all = &x_all * &rr_vecs;
+        let phi_all = mul(x_all.as_ref(), rr_vecs.as_ref());
 
         let mut ord: Vec<usize> = (0..rr_lams.len()).collect();
         ord.sort_by(|&a, &b| rr_lams[a].total_cmp(&rr_lams[b]));
@@ -500,15 +501,15 @@ fn shift_invert_rayleigh_ritz(
     };
     let (_, y) = fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mx_store.as_ref(), true)?;
     let y = y.unwrap();
-    let h = symmetrize_dense((mx.transpose() * &y).as_ref());
-    let g = symmetrize_dense((x.transpose() * &mx).as_ref());
+    let h = symmetrize_dense(tmul(mx.as_ref(), y.as_ref()).as_ref());
+    let g = symmetrize_dense(tmul(x.as_ref(), mx.as_ref()).as_ref());
     let (theta, v) = graded_generalized_eigh(h.as_ref(), g.as_ref())?;
     let lams: Vec<f64> =
         theta.iter().map(|&t| if t == 0.0 { f64::INFINITY } else { sigma + 1.0 / t }).collect();
     let mut ord: Vec<usize> = (0..lams.len()).collect();
     ord.sort_by(|&a, &b| lams[a].total_cmp(&lams[b]));
     let v = Mat::<f64>::from_fn(v.nrows(), ord.len(), |r, c| v[(r, ord[c])]);
-    Ok((ord.iter().map(|&i| lams[i]).collect(), x * &v, &y * &v))
+    Ok((ord.iter().map(|&i| lams[i]).collect(), mul(x.as_ref(), v.as_ref()), mul(y.as_ref(), v.as_ref())))
 }
 
 /// Backward error of one eigenpair: `(global, mode_relative)`. `global` is relative to
@@ -715,12 +716,12 @@ fn run_single_shift_lanczos(
         let q_mat = hstack(n_store, &q_active);
         let mq_mat = hstack(n_store, &mq_active);
         let aq_mat = hstack(n_store, &aq_active);
-        let h = symmetrize_dense((mq_mat.transpose() * &aq_mat).as_ref());
-        let eig = h.self_adjoint_eigen(Side::Lower).map_err(|_| {
+        let h = symmetrize_dense(tmul(mq_mat.as_ref(), aq_mat.as_ref()).as_ref());
+        let eig = sym_eigen(h.as_ref()).ok_or_else(|| {
             NastranError::fatal_2101("READ", "Dense Rayleigh-Ritz eigensolve failed in Lanczos.")
         })?;
-        let s = eig.S().column_vector();
-        let u = eig.U();
+        let s = &eig.s;
+        let u = eig.u.as_ref();
 
         let mut ritz_ord: Vec<usize> = (0..active_dim).collect();
         match focus {
@@ -744,8 +745,8 @@ fn run_single_shift_lanczos(
         // for good, but the global Rayleigh-Ritz separates the two once both are locked.
         let n_check = check_count.min(ritz_ord.len());
         let u_check = Mat::<f64>::from_fn(active_dim, n_check, |r, c| u[(r, ritz_ord[c])]);
-        let y_check = &q_mat * &u_check;
-        let mut res = &aq_mat * &u_check;
+        let y_check = mul(q_mat.as_ref(), u_check.as_ref());
+        let mut res = mul(aq_mat.as_ref(), u_check.as_ref());
         for c in 0..n_check {
             let theta = s[ritz_ord[c]];
             for r in 0..n_store {
@@ -828,8 +829,8 @@ fn run_single_shift_lanczos(
                     u_lock[(r, dst)] = u[(r, src)];
                 }
             }
-            let y_lock = &q_mat * &u_lock;
-            let my_lock = &mq_mat * &u_lock;
+            let y_lock = mul(q_mat.as_ref(), u_lock.as_ref());
+            let my_lock = mul(mq_mat.as_ref(), u_lock.as_ref());
             let new_lams = pool.try_lock_candidates(
                 fac,
                 s_vec,
@@ -869,8 +870,8 @@ fn run_single_shift_lanczos(
                         u_rem[(r, dst)] = u[(r, src)];
                     }
                 }
-                let y_rem = &q_mat * &u_rem;
-                let my_rem = &mq_mat * &u_rem;
+                let y_rem = mul(q_mat.as_ref(), u_rem.as_ref());
+                let my_rem = mul(mq_mat.as_ref(), u_rem.as_ref());
                 let new_lams = pool.try_lock_candidates(
                     fac,
                     s_vec,
@@ -920,9 +921,9 @@ fn run_single_shift_lanczos(
                     }
                 }
                 // `Q`, `M Q` and `A Q` turn together, so no new solves are needed.
-                q_active.push(&q_mat * &u_keep);
-                mq_active.push(&mq_mat * &u_keep);
-                aq_active.push(&aq_mat * &u_keep);
+                q_active.push(mul(q_mat.as_ref(), u_keep.as_ref()));
+                mq_active.push(mul(mq_mat.as_ref(), u_keep.as_ref()));
+                aq_active.push(mul(aq_mat.as_ref(), u_keep.as_ref()));
             }
 
             let (qr, mqr) = deflate_and_orthonormalize(

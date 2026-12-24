@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use faer::{Mat, MatRef, Par, Side};
+use faer::{Mat, MatRef, Par};
 use nastran_core::{CancellationToken, EigrlCard, NastranError, SturmStatus};
 
 use crate::dense_solvers::{
@@ -23,6 +23,7 @@ use crate::dense_solvers::{
 };
 use crate::faer_spd::{FaerRegLdlt, FaerSpdCholesky, FaerSymbolic};
 use crate::ordering::OrderingKind;
+use crate::par_mat::{mul, sym_eigen, tmul};
 use crate::rect_csc::{UnionSymPattern, extract_dense_principal_block};
 use crate::sym_csc::SymCsc;
 
@@ -384,12 +385,12 @@ pub(crate) fn stage2_lobpcg_diagnose(
         let z_sub = z.subcols(0, z_rank);
         let mut az = Mat::<f64>::zeros(n, z_rank);
         k_sigma_eq.spmv_dense(z_sub, az.as_mut());
-        let h = symmetrize_dense((z_sub.transpose() * &az).as_ref());
-        let Ok(eig) = h.self_adjoint_eigen(Side::Lower) else {
+        let h = symmetrize_dense(tmul(z_sub.as_ref(), az.as_ref()).as_ref());
+        let Some(eig) = sym_eigen(h.as_ref()) else {
             break;
         };
-        let s = eig.S().column_vector();
-        let u = eig.U();
+        let s = &eig.s;
+        let u = eig.u.as_ref();
         // Keep the `b` smallest algebraic eigenvalues (catches both negative AND ~0 pivots!)
         let mut idx: Vec<usize> = (0..z_rank).collect();
         idx.sort_by(|&a, &c| s[a].total_cmp(&s[c]));
@@ -414,7 +415,7 @@ pub(crate) fn stage2_lobpcg_diagnose(
                 u_keep[(r, dst)] = u[(r, src)];
             }
         }
-        x = z_sub * &u_keep;
+        x = mul(z_sub.as_ref(), u_keep.as_ref());
         orthonormalize_euclidean(&mut x);
     }
 
@@ -609,10 +610,10 @@ pub(crate) fn dgks_m_orthogonalize(
                 continue;
             }
             // C = Q^T * (M V)
-            let c = q.transpose() * mv.as_ref();
+            let c = tmul(q.as_ref(), mv.as_ref());
             // V -= Q * C,  MV -= MQ * C
-            let dq = q * &c;
-            let dmq = mq * &c;
+            let dq = mul(q.as_ref(), c.as_ref());
+            let dmq = mul(mq.as_ref(), c.as_ref());
             for col in 0..v.ncols() {
                 for r in 0..v.nrows() {
                     v[(r, col)] -= dq[(r, col)];
@@ -723,12 +724,12 @@ pub(crate) fn m_orthonormalize_block(
         }
     }
 
-    let g = symmetrize_dense((vs.transpose() * &mvs).as_ref());
-    let Ok(eig) = g.self_adjoint_eigen(Side::Lower) else {
+    let g = symmetrize_dense(tmul(vs.as_ref(), mvs.as_ref()).as_ref());
+    let Some(eig) = sym_eigen(g.as_ref()) else {
         return (Mat::zeros(n, 0), Mat::zeros(n, 0));
     };
-    let s = eig.S().column_vector();
-    let u = eig.U();
+    let s = &eig.s;
+    let u = eig.u.as_ref();
     let smax = (0..kc).map(|i| s[i]).fold(0.0f64, f64::max);
     if smax <= 1e-300 {
         return (Mat::zeros(n, 0), Mat::zeros(n, 0));
@@ -744,7 +745,7 @@ pub(crate) fn m_orthonormalize_block(
             t[(r, dst)] = u[(r, src)] * inv_sqrt;
         }
     }
-    let q_out = &vs * &t;
+    let q_out = mul(vs.as_ref(), t.as_ref());
     // Recompute M * q_out fresh so mq never accumulates floating-point subtraction drift
     let mq_out = apply_mass(m_aa, m_idx_opt, q_out.as_ref());
     // Dividing by a small `sqrt(s)` magnifies round-off by `smax / s`, up to 1e-4 here. A second
@@ -1178,12 +1179,12 @@ pub fn sparse_step8_lanczos(
         let q_mat = hstack(n_store, &q_active);
         let mq_mat = hstack(n_store, &mq_active);
         let aq_mat = hstack(n_store, &aq_active);
-        let h = symmetrize_dense((mq_mat.transpose() * &aq_mat).as_ref());
-        let eig = h.self_adjoint_eigen(Side::Lower).map_err(|_| {
+        let h = symmetrize_dense(tmul(mq_mat.as_ref(), aq_mat.as_ref()).as_ref());
+        let eig = sym_eigen(h.as_ref()).ok_or_else(|| {
             NastranError::fatal_2101("READ", "Dense Rayleigh-Ritz eigensolve failed in Lanczos.")
         })?;
-        let s = eig.S().column_vector();
-        let u = eig.U();
+        let s = &eig.s;
+        let u = eig.u.as_ref();
 
         // Sort Ritz values descending by theta (largest theta => smallest lambda = sigma + 1/theta)
         let mut ritz_ord: Vec<usize> = (0..active_dim).collect();
@@ -1206,8 +1207,8 @@ pub fn sparse_step8_lanczos(
                 for r in 0..active_dim {
                     u_col[(r, 0)] = u[(r, col_i)];
                 }
-                let y = &q_mat * &u_col;
-                let ay = &aq_mat * &u_col;
+                let y = mul(q_mat.as_ref(), u_col.as_ref());
+                let ay = mul(aq_mat.as_ref(), u_col.as_ref());
                 let mut res_v = Mat::<f64>::zeros(n_store, 1);
                 for r in 0..n_store {
                     res_v[(r, 0)] = ay[(r, 0)] - theta * y[(r, 0)];
@@ -1269,8 +1270,8 @@ pub fn sparse_step8_lanczos(
                     u_lock[(r, dst)] = u[(r, src)];
                 }
             }
-            let mut y_lock = &q_mat * &u_lock;
-            let mut my_lock = &mq_mat * &u_lock;
+            let mut y_lock = mul(q_mat.as_ref(), u_lock.as_ref());
+            let mut my_lock = mul(mq_mat.as_ref(), u_lock.as_ref());
             dgks_m_orthogonalize(&mut y_lock, &mut my_lock, &q_locked, &mq_locked);
             let (ql, mql) =
                 m_orthonormalize_block(m_aa, m_idx_opt, m_scale, y_lock.as_ref(), my_lock.as_ref());
@@ -1292,8 +1293,8 @@ pub fn sparse_step8_lanczos(
                         u_rem[(r, dst)] = u[(r, src)];
                     }
                 }
-                let mut y_rem = &q_mat * &u_rem;
-                let mut my_rem = &mq_mat * &u_rem;
+                let mut y_rem = mul(q_mat.as_ref(), u_rem.as_ref());
+                let mut my_rem = mul(mq_mat.as_ref(), u_rem.as_ref());
                 dgks_m_orthogonalize(&mut y_rem, &mut my_rem, &q_locked, &mq_locked);
                 let (ql, mql) =
                     m_orthonormalize_block(m_aa, m_idx_opt, m_scale, y_rem.as_ref(), my_rem.as_ref());
@@ -1327,8 +1328,8 @@ pub fn sparse_step8_lanczos(
                         u_keep[(r, dst)] = u[(r, src)];
                     }
                 }
-                let mut yk = &q_mat * &u_keep;
-                let mut myk = &mq_mat * &u_keep;
+                let mut yk = mul(q_mat.as_ref(), u_keep.as_ref());
+                let mut myk = mul(mq_mat.as_ref(), u_keep.as_ref());
                 dgks_m_orthogonalize(&mut yk, &mut myk, &q_locked, &mq_locked);
                 let (qk, mqk) =
                     m_orthonormalize_block(m_aa, m_idx_opt, m_scale, yk.as_ref(), myk.as_ref());
@@ -1417,8 +1418,8 @@ pub fn sparse_step8_lanczos(
                         u_keep[(r, dst)] = u[(r, src)];
                     }
                 }
-                let mut yk = &q_mat * &u_keep;
-                let mut myk = &mq_mat * &u_keep;
+                let mut yk = mul(q_mat.as_ref(), u_keep.as_ref());
+                let mut myk = mul(mq_mat.as_ref(), u_keep.as_ref());
                 dgks_m_orthogonalize(&mut yk, &mut myk, &q_locked, &mq_locked);
                 let (qk, mqk) =
                     m_orthonormalize_block(m_aa, m_idx_opt, m_scale, yk.as_ref(), myk.as_ref());
@@ -1536,10 +1537,10 @@ pub fn sparse_step8_lanczos(
     let mut kx = Mat::<f64>::zeros(na, n_cand);
     k_aa.spmv_dense(x_full.as_ref(), kx.as_mut());
 
-    let k_proj = symmetrize_dense((x_full.transpose() * &kx).as_ref());
-    let m_proj = symmetrize_dense((x_full.transpose() * &mx).as_ref());
+    let k_proj = symmetrize_dense(tmul(x_full.as_ref(), kx.as_ref()).as_ref());
+    let m_proj = symmetrize_dense(tmul(x_full.as_ref(), mx.as_ref()).as_ref());
     let (rr_lams, rr_vecs) = dense_generalized_eigh_spd(k_proj.as_ref(), m_proj.as_ref())?;
-    let phi_all = &x_full * &rr_vecs;
+    let phi_all = mul(x_full.as_ref(), rr_vecs.as_ref());
 
     // 5. Sort ascending, classify RB modes, apply band/ND filter & RB-safe residual gate
     let mut order: Vec<usize> = (0..rr_lams.len()).collect();

@@ -1,0 +1,151 @@
+//! Dense products and small factorizations for the sparse solver, without `faer`'s own threads.
+//!
+//! On x86, `faer` shares every product above a small size between all threads, which then wait
+//! for each other in spin loops. If one of them is not running, because there are more threads
+//! than processors or another program is busy, all the others burn time until it is back. With
+//! twice as many threads as processors, that made the solver more than 10 times slower.
+//!
+//! Here each task computes one slice of rows on its own, and `rayon` threads without work sleep.
+//! The slices depend only on the size of the matrices, so results do not depend on the number
+//! of threads.
+
+use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::linalg::cholesky::llt::factor as llt;
+use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
+use faer::linalg::matmul::matmul;
+use faer::{Accum, Mat, MatRef, Par, Spec};
+use rayon::prelude::*;
+
+/// Rows of one task.
+const ROWS: usize = 4096;
+/// Multiply-adds below which a product is not worth sharing.
+const MIN_SHARED: usize = 1 << 20;
+/// Largest matrix that is factored on one thread.
+const MAX_SEQ_DIM: usize = 512;
+
+fn par_for_dim(n: usize) -> Par {
+    if n <= MAX_SEQ_DIM { Par::Seq } else { faer::get_global_parallelism() }
+}
+
+fn is_shared(rows: usize, a: usize, b: usize) -> bool {
+    rows > ROWS && rows.saturating_mul(a).saturating_mul(b) >= MIN_SHARED
+}
+
+/// `A B`, for a tall `A`.
+pub fn mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
+    let mut out = Mat::<f64>::zeros(a.nrows(), b.ncols());
+    if is_shared(a.nrows(), a.ncols(), b.ncols()) {
+        out.as_mut().par_row_chunks_mut(ROWS).zip(a.par_row_chunks(ROWS)).for_each(|(o, a)| {
+            matmul(o, Accum::Replace, a, b, 1.0, Par::Seq);
+        });
+    } else {
+        matmul(out.as_mut(), Accum::Replace, a, b, 1.0, Par::Seq);
+    }
+    out
+}
+
+/// `A^T B`, for tall `A` and `B`.
+pub fn tmul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
+    assert_eq!(a.nrows(), b.nrows());
+    let part = |a: MatRef<'_, f64>, b: MatRef<'_, f64>| {
+        let mut out = Mat::<f64>::zeros(a.ncols(), b.ncols());
+        matmul(out.as_mut(), Accum::Replace, a.transpose(), b, 1.0, Par::Seq);
+        out
+    };
+    if !is_shared(a.nrows(), a.ncols(), b.ncols()) {
+        return part(a, b);
+    }
+    // Added in order, whichever task finishes first.
+    let parts: Vec<Mat<f64>> =
+        a.par_row_chunks(ROWS).zip(b.par_row_chunks(ROWS)).map(|(a, b)| part(a, b)).collect();
+    let mut parts = parts.into_iter();
+    let mut out = parts.next().unwrap();
+    for p in parts {
+        out += &p;
+    }
+    out
+}
+
+/// Eigenvalues in ascending order, and the eigenvectors in the columns of `u`.
+pub(crate) struct SymEigen {
+    pub s: Vec<f64>,
+    pub u: Mat<f64>,
+}
+
+/// Eigendecomposition of a symmetric matrix from its lower triangle, or `None` without convergence.
+pub(crate) fn sym_eigen(a: MatRef<'_, f64>) -> Option<SymEigen> {
+    let n = a.nrows();
+    let par = par_for_dim(n);
+    let mut s = faer::diag::Diag::<f64>::zeros(n);
+    let mut u = Mat::<f64>::zeros(n, n);
+    let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(n, ComputeEigenvectors::Yes, par, Spec::default()));
+    self_adjoint_evd(a, s.as_mut(), Some(u.as_mut()), par, MemStack::new(&mut mem), Spec::default()).ok()?;
+    Some(SymEigen { s: s.column_vector().iter().copied().collect(), u })
+}
+
+/// `L` of `A = L L^T` from the lower triangle, zero above the diagonal, or `None` if `A` is not
+/// positive definite.
+pub(crate) fn cholesky(a: MatRef<'_, f64>) -> Option<Mat<f64>> {
+    let n = a.nrows();
+    let par = par_for_dim(n);
+    let mut l = Mat::<f64>::from_fn(n, n, |i, j| if i >= j { a[(i, j)] } else { 0.0 });
+    let mut mem = MemBuffer::new(llt::cholesky_in_place_scratch::<f64>(n, par, Spec::default()));
+    llt::cholesky_in_place(l.as_mut(), Default::default(), par, MemStack::new(&mut mem), Spec::default()).ok()?;
+    for j in 1..n {
+        for i in 0..j {
+            l[(i, j)] = 0.0;
+        }
+    }
+    Some(l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tall(n: usize, k: usize, seed: usize) -> Mat<f64> {
+        Mat::from_fn(n, k, |i, j| (((i * 31 + j * 17 + seed) % 101) as f64 - 50.0) / 7.0)
+    }
+
+    fn max_diff(a: &Mat<f64>, b: &Mat<f64>) -> f64 {
+        assert_eq!((a.nrows(), a.ncols()), (b.nrows(), b.ncols()));
+        (a - b).norm_max()
+    }
+
+    #[test]
+    fn products_match_faer_and_do_not_depend_on_the_number_of_threads() {
+        // Shared and not shared, with an incomplete last slice, and empty.
+        for (n, p, q) in [(3 * ROWS + 123, 40, 7), (3 * ROWS, 30, 30), (500, 6, 7), (ROWS + 1, 0, 3), (0, 2, 2)] {
+            let (a, b, c) = (tall(n, p, 1), tall(n, q, 2), tall(p, q, 3));
+            let run = |threads: usize| {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                pool.install(|| (tmul(a.as_ref(), b.as_ref()), mul(a.as_ref(), c.as_ref())))
+            };
+            let (t1, m1) = run(1);
+            let (t5, m5) = run(5);
+            assert!(t1 == t5 && m1 == m5);
+            assert!(max_diff(&t1, &(a.transpose() * &b)) <= 1e-9 * n.max(1) as f64);
+            assert!(max_diff(&m1, &(&a * &c)) <= 1e-9);
+        }
+    }
+
+    #[test]
+    fn small_factorizations_reproduce_the_matrix() {
+        let b = tall(60, 20, 5);
+        let mut a = b.transpose() * &b;
+        for i in 0..20 {
+            a[(i, i)] += 1.0;
+        }
+        let l = cholesky(a.as_ref()).unwrap();
+        assert!(max_diff(&(&l * l.transpose()), &a) <= 1e-9 * a.norm_max());
+        assert_eq!(l[(0, 1)], 0.0);
+
+        let e = sym_eigen(a.as_ref()).unwrap();
+        assert!(e.s.windows(2).all(|w| w[0] <= w[1]));
+        let us = Mat::<f64>::from_fn(20, 20, |i, j| e.u[(i, j)] * e.s[j]);
+        assert!(max_diff(&(&us * e.u.transpose()), &a) <= 1e-9 * a.norm_max());
+
+        a[(3, 3)] = -1.0;
+        assert!(cholesky(a.as_ref()).is_none());
+    }
+}

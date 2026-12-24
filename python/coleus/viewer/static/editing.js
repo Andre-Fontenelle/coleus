@@ -38,7 +38,7 @@ export const SETTINGS = {
   grdpnt: { title: "Mass reference point (GRDPNT)", format: (v) => (v > 0 ? `Grid #${v}` : v === -1 ? "Origin (-1)" : "Origin") },
   title: { title: "Title", format: shorten },
 };
-const isSetting = (key) => !["cards", "added"].includes(key);
+const isSetting = (key) => !["cards", "added", "copied"].includes(key);
 
 /** The palette's list of settings, each with its value and, if changed, that of the deck. */
 export function settingOptions() {
@@ -114,7 +114,7 @@ export function cardCommand(title) {
 const resetCards = {
   title: "Reset all properties, materials and elements", words: "undo file values remove new", stay: true,
   available: () => { const { cards, added } = state.info.model.settings; return Boolean(cards ?? added); },
-  run: () => edit((all) => { delete all.cards; delete all.added; }),
+  run: () => edit((all) => { delete all.cards; delete all.added; delete all.copied; }),
 };
 
 export const propertyOptions = () => [...state.info.model.properties.map(cardCommand), resetCards];
@@ -198,10 +198,16 @@ export const NEW_MATERIALS = [["MAT1", "Isotropic"], ["MAT8", "Orthotropic shell
 /** The ID after the highest one of the cards `titles`. */
 const nextId = (titles) => titles.reduce((a, title) => Math.max(a, Number(title.split(" ")[1])), 0) + 1;
 
-/** Adds the card `name` to `settings`, as a copy of the card `source` if there is one. */
+/**
+ * Adds the card `name` to `settings`, as a copy of the card `source` if there is one. The server copies all that the file has
+ * on the card, also what cannot be edited, and the present values go on top. So a later change to the source does not
+ * change the copy.
+ */
 async function addCard(settings, name, source) {
   const values = source ? (await getJson(`/api/card/${source.replace(" ", "/")}`))[0].values : [];
   (settings.added ??= {})[name] = name.startsWith("PCOMP") ? Math.max(1, values.filter((v) => /^Ply \d+ T$/.test(v.name)).length) : 0;
+  const original = settings.copied?.[source] ?? (source in settings.added ? undefined : source);
+  if (original) (settings.copied ??= {})[name] = original;
   // A new MAT1 has no G yet from which a blank E or NU could follow, so the copy gets the number.
   const value = (v) => v.value ?? (/^(E|NU)$/.test(v.name) ? v.implied : null);
   (settings.cards ??= {})[name] = Object.fromEntries(values.filter((v) => v.value !== null || v.can_be_blank).map((v) => [v.name, value(v)]));
@@ -231,7 +237,7 @@ export function addOptions(kinds, existing, editor) {
 }
 
 /** Takes a new card out again. */
-export const removeCard = (name) => edit((all) => { delete all.added[name]; delete all.cards?.[name]; })
+export const removeCard = (name) => edit((all) => { delete all.added[name]; delete all.copied?.[name]; delete all.cards?.[name]; })
   .catch((e) => { throw new Error(`${withHash(name)} is still in use. ${e.message}`); });
 
 /** The values on `cards`, which `load` reads again. */
@@ -301,6 +307,8 @@ function valueOptions(cards, load) {
           if (!Number.isInteger(n) || n < 1) throw new Error("The number of plies must be a whole number above 0.");
           await change((all) => {
             all.added[name] = n;
+            // Plies that come back later are new ones, not those of the file. All values are listed, so nothing else is lost.
+            if (n < plies) delete all.copied?.[name];
             for (const key of Object.keys(all.cards?.[name] ?? {})) if (Number(/^Ply (\d+) /.exec(key)?.[1]) > n) delete all.cards[name][key];
           });
         },

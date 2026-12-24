@@ -603,6 +603,7 @@ impl PyModel {
     fn settings_from(&self, given: Option<&Bound<'_, PyDict>>) -> PyResult<Settings> {
         let mut s = Settings::default();
         let Some(given) = given else { return Ok(s) };
+        let mut copied: BTreeMap<String, String> = BTreeMap::new();
         for (key, v) in given {
             let key: String = key.extract()?;
             let bad = |what: &str| PyValueError::new_err(format!("{key} must be {what}."));
@@ -638,11 +639,21 @@ impl PyModel {
                     let added: BTreeMap<String, usize> = v.extract().map_err(|_| bad("numbers of plies by card"))?;
                     for (title, plies) in added {
                         let (card, id) = split_title(&title)?;
-                        s.changes.added.push(NewCard { card: card.into(), id, plies });
+                        s.changes.added.push(NewCard { card: card.into(), id, plies, copy_of: None });
                     }
                 }
+                "copied" => copied = v.extract().map_err(|_| bad("the title of a card of the file by new card"))?,
                 _ => return Err(PyValueError::new_err(format!("unknown setting: {key}"))),
             }
+        }
+        for (title, source) in copied {
+            let ((card, id), (kind, from)) = (split_title(&title)?, split_title(&source)?);
+            let new = s.changes.added.iter_mut().find(|n| n.card == card && n.id == id);
+            let new = new.ok_or_else(|| PyValueError::new_err(format!("{title} is in \"copied\" but not in \"added\".")))?;
+            if kind != card {
+                return Err(PyValueError::new_err(format!("{title} cannot be a copy of {source}.")));
+            }
+            new.copy_of = Some(from);
         }
         Ok(s)
     }

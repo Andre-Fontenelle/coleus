@@ -1506,3 +1506,158 @@ def test_no_nodal_line_if_only_the_solve_shown_has_equal_frequencies(show) -> No
     settled(page)
     page.wait_for_function("nastranViewer.view.uniforms.uLineCount.value === 1")
     assert page.errors == []
+
+
+# Column of two CHEXA of an orthotropic material, whose stiff axis is along the column only because of CORDM.
+ORTHOTROPIC = """SOL 103
+CEND
+METHOD = 1
+SPC = 1
+BEGIN BULK
+EIGRL,1,,,4
+CORD2R,5,0,0.,0.,0.,1.,0.,0.
+,0.,0.,1.
+SPC1,1,123456,1,2,3,4
+GRID,1,,0.,0.,0.
+GRID,2,,1.,0.,0.
+GRID,3,,1.,1.,0.
+GRID,4,,0.,1.,0.
+GRID,5,,0.,0.,3.
+GRID,6,,1.,0.,3.
+GRID,7,,1.,1.,3.
+GRID,8,,0.,1.,3.
+GRID,9,,0.,0.,6.
+GRID,10,,1.,0.,6.
+GRID,11,,1.,1.,6.
+GRID,12,,0.,1.,6.
+MAT9,1,1.+11,3.+9,3.+9,0.,0.,0.,1.+10
+,3.+9,0.,0.,0.,1.+10,0.,0.,0.
+,5.+9,0.,0.,5.+9,0.,5.+9,1600.
+MAT9,2,1.+11,3.+9,3.+9,0.,0.,0.,1.+10
+,3.+9,0.,0.,0.,1.+10,0.,0.,0.
+,5.+9,0.,0.,5.+9,0.,5.+9,1600.
+PSOLID,1,1,5
+CHEXA,1,1,1,2,3,4,5,6
+,7,8
+CHEXA,2,1,5,6,7,8,9,10
+,11,12
+ENDDATA
+"""
+
+
+# V21, medium; reviewers' A2. Copies of a PSOLID lost CORDM without a word, so an identical copy had other frequencies.
+# Steps: a PSOLID with CORDM 5 and a MAT9; "Copy PSOLID #1", assign the copy to all elements and solve; or, in the panel
+# of CHEXA 1, choose the equal MAT9 #2 for "Only CHEXA #1". Seen: 29.9 Hz became 10.1 Hz in the reviewer's run of the
+# second. Cause: the page made copies from the values that can be edited, and CORDM is not one of them.
+@pytest.mark.parametrize("how", ["copy", "only this element"])
+def test_copy_of_a_solid_property_keeps_cordm(show, how) -> None:
+    model = coleus.read_bdf_str(ORTHOTROPIC)
+    expected = model.solve()[0].result.frequencies_hz
+    page = show(model)
+    if how == "copy":
+        choose(page, "Add property", "Copy PSOLID #1")
+        enter(page, "2")
+        close_palette(page)
+        choose(page, "Assign property", "PSOLID #2")
+        choose(page, "All elements of PSOLID #1", typed="PSOLID #1")
+    else:
+        select(page, "CHEXA #1")
+        page.locator("#info button.id", has_text=re.compile("^1$")).last.click()
+        choose(page, "MAT9 #2", "Only CHEXA #1")
+    settled(page)
+    if page.locator("#palette").is_visible():
+        close_palette(page)
+    solve(page)
+    assert error(page) is None and "PSOLID 2" in info(page)["model"]["properties"]
+    assert info(page)["subcases"][0]["frequencies"] == pytest.approx(list(expected), rel=1e-6)
+    # Copied out of the viewer, the changes give the same.
+    assert model.solve(info(page)["model"]["settings"])[0].result.frequencies_hz == pytest.approx(expected, rel=1e-6)
+
+
+# V30, low; reviewers' A9. A card with a value that the solver takes and the rules for editing do not could not be
+# copied. Steps: "Copy MAT1 #1" of a MAT1 with E 7.+10 and G 2.+10, from which NU follows as 0.75, or with NU 0.6 or RHO
+# -1. on the card. Seen: "NU must be above -1 and at most 0.5." and "RHO must be 0 or above.", and no new card. Cause: a
+# copy was sent as if each of its values had been typed.
+@pytest.mark.parametrize(("card", "name", "value"), [("7.+10,2.+10,,2700.", "NU", 0.75), ("7.+10,,.6,2700.", "NU", 0.6), ("7.+10,,.33,-1.", "RHO", -1.0)])
+def test_card_with_unusual_values_can_be_copied(show, card, name, value) -> None:
+    page = show(coleus.read_bdf_str(SHELLS.replace("MAT1,1,7.+10,,.33,2700.", f"MAT1,1,{card}")))
+    choose(page, "Add material", "Copy MAT1 #1")
+    page.locator("#palette p", has_text="Enter saves").wait_for()
+    page.fill("#palette input", "7")
+    page.press("#palette input", "Enter")
+    settled(page)
+    assert page.locator("#palette p.error").count() == 0, page.locator("#palette p.error").text_content()
+    values = {v["name"]: v["value"] for v in json.loads(get(page.url + "api/card/MAT1/7")[2])[0]["values"]}
+    assert values[name] == pytest.approx(value)
+    # What is typed is still checked.
+    choose(page, name)
+    enter(page, "-2")
+    assert f"{name} must be" in page.locator("#palette p.error").text_content()
+
+
+# V21 and V30, for the fix, written after it. A copy must not change without notice after it was made: neither when its
+# source is edited, reset or removed later, nor by undo and redo. A copy of a copy is as whole as the first.
+def test_copies_do_not_depend_on_their_source(show) -> None:
+    page = show(coleus.read_bdf_str(ORTHOTROPIC.replace("MAT9,2,1.+11", "MAT9,2,2.+11")))
+
+    def copy(source: str, pid: str) -> None:
+        choose(page, "Add property", f"Copy PSOLID #{source}")
+        enter(page, pid)
+        close_palette(page)
+
+    def solid(pid: int) -> dict[str, Any]:
+        """All that is on the card, also what cannot be edited."""
+        settings = info(page)["model"]["settings"]
+        cards = {"CHEXA 1": {"PID": pid}}
+        values = model.element_info(1, {**settings, "cards": {**settings.get("cards", {}), **cards}})["property"]["values"]
+        return {name: int(v) for name, v in values}
+
+    model = coleus.read_bdf_str(ORTHOTROPIC.replace("MAT9,2,1.+11", "MAT9,2,2.+11"))
+    choose(page, "Edit property", "PSOLID #1", "MID", "MAT9 #2")
+    settled(page)
+    close_palette(page)
+    copy("1", "2")
+    copy("2", "3")
+    assert solid(1) == solid(2) == solid(3) == {"MID": 2, "CORDM": 5}
+    # The source goes back to the values of the file, and the first copy is removed.
+    choose(page, "Edit property", "PSOLID #1", "Reset to the file's values")
+    settled(page)
+    close_palette(page)
+    assert solid(1) == {"MID": 1, "CORDM": 5} and solid(2) == solid(3) == {"MID": 2, "CORDM": 5}
+    choose(page, "Edit property", "PSOLID #2", "Remove PSOLID #2")
+    settled(page)
+    close_palette(page)
+    settings = info(page)["model"]["settings"]
+    assert solid(3) == {"MID": 2, "CORDM": 5} and list(settings["added"]) == list(settings["copied"]) == ["PSOLID 3"]
+    # Back through all of it, and forward again.
+    steps = 5
+    for _ in range(steps):
+        choose(page, "Undo last change")
+        settled(page)
+    assert info(page)["model"]["settings"] == {}
+    for _ in range(steps):
+        choose(page, "Redo")
+        settled(page)
+    assert info(page)["model"]["settings"] == settings
+    choose(page, "Edit property", "Reset all properties, materials and elements")
+    settled(page)
+    assert info(page)["model"]["settings"] == {} and error(page) is None and page.errors == []
+
+
+# V21, for the fix, written after it. The plies of a copied PCOMP come with it, and their number can be changed.
+def test_copy_of_a_composite_has_its_plies(show) -> None:
+    page = show(coleus.read_bdf_str(SHELLS))
+
+    def values(pid: int) -> dict[str, Any]:
+        return {v["name"]: v["value"] for v in json.loads(get(f"{page.url}api/card/PCOMP/{pid}")[2])[0]["values"]}
+
+    choose(page, "Add property", "Copy PCOMP #12")
+    enter(page, "20")
+    assert values(20) == values(12) and "Ply 4 T" in values(20)
+    for n in ("3", "5"):
+        choose(page, "Number of plies")
+        enter(page, n)
+        assert sum(name.endswith(" T") for name in values(20)) == int(n)
+        assert values(20)["Ply 3 THETA"] == values(12)["Ply 3 THETA"]
+    # The fourth is a new one, not that of the source again.
+    assert values(20)["Ply 4 T"] is None and info(page)["model"]["incomplete"]["PCOMP 20"]

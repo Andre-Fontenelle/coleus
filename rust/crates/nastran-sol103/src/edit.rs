@@ -223,6 +223,8 @@ pub struct NewCard {
     pub id: u32,
     /// Number of plies of a `PCOMP`.
     pub plies: usize,
+    /// The card of the unchanged model that it starts as, with all that is on it, instead of a blank one.
+    pub copy_of: Option<u32>,
 }
 
 /// What to change in a model.
@@ -272,6 +274,8 @@ const MATERIALS: [&str; 4] = ["MAT1", "MAT2", "MAT8", "MAT9"];
 /// Materials of shells.
 const SHELL_MATERIALS: &str = "MAT1 or MAT2 or MAT8";
 
+const NEW_PLY: Ply = Ply { mid: 0, t: f64::NAN, theta_deg: 0.0 };
+
 /// Whether a term of a stiffness matrix, such as `G11`, is on the diagonal.
 fn is_diagonal(name: &str) -> bool {
     let digits = name.trim_start_matches('G').as_bytes();
@@ -280,7 +284,7 @@ fn is_diagonal(name: &str) -> bool {
 
 impl AnyCard {
     /// A card with the defaults of NASTRAN, on which the fields without a default are not set.
-    fn new(NewCard { card, id, plies }: &NewCard) -> Option<Self> {
+    fn new(NewCard { card, id, plies, .. }: &NewCard) -> Option<Self> {
         const NO: f64 = f64::NAN;
         let id = *id;
         Some(match card.as_str() {
@@ -315,12 +319,34 @@ impl AnyCard {
             "PBUSH" => Self::PBush(PBush { pid: id, k: [0.0; 6], m: 0.0 }),
             "PSHELL" => Self::PShell(PShell { mid1: None, mid2: None, mid3: None, ..PShell::isotropic(id, 0, NO) }),
             "PCOMP" => {
-                let ply = Ply { mid: 0, t: NO, theta_deg: 0.0 };
-                Self::PComp(PComp { pid: id, z0: None, nsm: 0.0, plies: vec![ply; *plies] })
+                Self::PComp(PComp { pid: id, z0: None, nsm: 0.0, plies: vec![NEW_PLY; *plies] })
             }
             "PSOLID" => Self::PSolid(PSolid { pid: id, mid: 0, cordm: None }),
             _ => return None,
         })
+    }
+
+    /// This property or material with another ID and, for a `PCOMP`, number of plies.
+    fn renamed(mut self, id: u32, plies: usize) -> Option<Self> {
+        *(match &mut self {
+            Self::Mat1(c) => &mut c.mat.mid,
+            Self::Mat8(c) => &mut c.mid,
+            Self::Mat2(c) => &mut c.mid,
+            Self::Mat9(c) => &mut c.mid,
+            Self::PBar(c) => &mut c.pid,
+            Self::PBeam(c) => &mut c.pid,
+            Self::PRod(c) => &mut c.pid,
+            Self::PElas(c) => &mut c.pid,
+            Self::PBush(c) => &mut c.pid,
+            Self::PShell(c) => &mut c.pid,
+            Self::PComp(c) => {
+                c.plies.resize(plies, NEW_PLY);
+                &mut c.pid
+            }
+            Self::PSolid(c) => &mut c.pid,
+            _ => return None,
+        }) = id;
+        Some(self)
     }
 
     /// Names of the fields that must be set but are not.
@@ -684,7 +710,7 @@ pub fn all_cards(model: &Model, materials: bool) -> Vec<(&'static str, u32)> {
 pub fn edited(model: &Model, changes: &Changes) -> Result<Model, String> {
     let mut out = model.clone();
     for new in &changes.added {
-        let NewCard { card, id, plies } = new;
+        let NewCard { card, id, plies, copy_of } = new;
         let same_ids: &[&str] = if card.starts_with("MAT") { &MATERIALS } else { &PROPERTIES };
         if !(1..=99_999_999).contains(id) {
             return Err("The ID must be from 1 to 99999999.".into());
@@ -695,7 +721,13 @@ pub fn edited(model: &Model, changes: &Changes) -> Result<Model, String> {
         if card == "PCOMP" && !(1..=1000).contains(plies) {
             return Err("The number of plies must be from 1 to 1000.".into());
         }
-        AnyCard::new(new).ok_or_else(|| format!("Cannot add a {card}."))?.put(&mut out);
+        let start = match copy_of {
+            None => AnyCard::new(new),
+            Some(source) => AnyCard::get(model, card, *source)
+                .ok_or_else(|| format!("There is no {card} {source} in the file to copy."))?
+                .renamed(*id, *plies),
+        };
+        start.ok_or_else(|| format!("Cannot add a {card}."))?.put(&mut out);
     }
     let mut cards: Vec<&CardEdit> = changes.cards.iter().collect();
     cards.sort_by_key(|c| order(&c.card));
@@ -703,12 +735,16 @@ pub fn edited(model: &Model, changes: &Changes) -> Result<Model, String> {
     for CardEdit { card, id, values } in cards {
         let c = AnyCard::get_at(&out, card, *id, at.get(id).copied());
         let mut c = c.ok_or_else(|| format!("There is no {card} {id}."))?;
+        let new = changes.added.iter().find(|n| n.card == *card && n.id == *id);
+        let is_copy = new.is_some_and(|n| n.copy_of.is_some());
         for (name, value) in values {
             let mut fields = c.fields();
             let field = fields.iter_mut().find(|f| f.name == *name);
             let field = field.ok_or_else(|| format!("{card} {id} has no value {name} to change."))?;
             // What a blank stands for anyway can be stated, also if it would not be accepted as a new value.
-            let same = matches!(field.slot, Slot::Blank(_, Some(implied)) if *value == Some(implied));
+            // The same goes for what a copy has from its source.
+            let same = matches!(field.slot, Slot::Blank(_, Some(implied)) if *value == Some(implied))
+                || is_copy && field.slot.get() == *value;
             if let Some(v) = value.filter(|_| !same) {
                 let of = if matches!(field.rule, Rule::Card(_)) { format!(" of {card} {id}") } else { String::new() };
                 field.rule.check(v, &out).map_err(|e| format!("{name}{of} {e}."))?;
@@ -721,8 +757,7 @@ pub fn edited(model: &Model, changes: &Changes) -> Result<Model, String> {
         if let AnyCard::Mat1(c) = &mut c {
             c.settle(&out)?;
         }
-        let is_new = || changes.added.iter().any(|n| n.card == *card && n.id == *id);
-        if matches!(&c, AnyCard::PShell(p) if p.mid1.is_none() && p.mid2.is_none()) && !is_new() {
+        if matches!(&c, AnyCard::PShell(p) if p.mid1.is_none() && p.mid2.is_none()) && new.is_none() {
             return Err("MID1 and MID2 cannot both be blank.".into());
         }
         c.put(&mut out);

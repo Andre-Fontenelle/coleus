@@ -291,7 +291,9 @@ class Model:
         `settings` replaces values of the deck in all subcases. Its `cards` replaces values on
         element, property and material cards, as in `{"MAT1 1": {"E": 7e10}}`; `None` makes one blank.
         Its `added` holds the titles of new property and material cards, each with the number of plies
-        for a `PCOMP` and 0 for others, as in `{"MAT1 5": 0}`. Their values go in `cards`."""
+        for a `PCOMP` and 0 for others, as in `{"MAT1 5": 0}`. Their values go in `cards`.
+        `copied` can name the card of the file that such a card starts as, as in `{"MAT1 5": "MAT1 1"}`:
+        the values of the file, with all that is on the card, instead of a blank one."""
     def sweep(
         self,
         vary: dict[str, dict[str, tuple[float, float]]],

@@ -22,6 +22,13 @@ FAMILY = {"PCOMP": "PSHELL"}
 FAMILY_OF = {element: FAMILY.get(card, card) for card, elements in ELEMENTS_OF.items() for element in elements}
 
 Settings = dict[str, Any]
+# The settings about cards; the others are solve settings.
+CARDS = ("cards", "added", "copied")
+
+
+def new_cards(settings: Settings) -> Settings:
+    """Only the part of the settings that adds cards."""
+    return {key: settings[key] for key in ("added", "copied") if settings.get(key)}
 
 
 def list_changes(settings: Settings, original: dict[str, dict[str, Any]], deck: dict[str, list[Any]]) -> list[dict[str, Any]]:
@@ -32,7 +39,7 @@ def list_changes(settings: Settings, original: dict[str, dict[str, Any]], deck: 
     """
     out: list[dict[str, Any]] = []
     for key, value in settings.items():
-        if key not in ("cards", "added"):
+        if key not in CARDS:
             same = all(v == deck[key][0] for v in deck[key])
             out.append({"setting": key, "value": value, "file": deck[key][0] if same else None, "varies": not same})
     added = settings.get("added", {})
@@ -59,7 +66,7 @@ def list_changes(settings: Settings, original: dict[str, dict[str, Any]], deck: 
 def difference(before: Settings, after: Settings) -> str:
     """What was changed, in a few words, for undoing it."""
     parts = []
-    plain = [k for k in before.keys() | after.keys() if k not in ("cards", "added") and before.get(k, ...) != after.get(k, ...)]
+    plain = [k for k in before.keys() | after.keys() if k not in CARDS and before.get(k, ...) != after.get(k, ...)]
     if plain:
         parts.append("solve settings")
     old, new = before.get("added", {}), after.get("added", {})

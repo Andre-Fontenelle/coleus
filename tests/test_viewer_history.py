@@ -412,3 +412,38 @@ def test_mac_of_a_group_and_single_modes() -> None:
     assert np.allclose(_history.mac(group, single), expected, atol=1e-9)
     close = _history.mac(single, _result(group.phi_g, [2.0, 2.0001, 3.0]))
     assert close[0, 0] < 0.6
+
+
+def _composite() -> str:
+    """The shells, with the plies of PCOMP 12 written one by one, and a PSOLID that has a CORDM."""
+    deck = (DECKS / "viewer_shells.bdf").read_text()
+    return deck.replace("BEGIN BULK", "BEGIN BULK\nMAT9,9,1.+11,3.+9,3.+9,0.,0.,0.,1.+10\n,3.+9,0.,0.,0.,1.+10,0.,0.,0.\n,5.+9,0.,0.,5.+9,0.,5.+9,1600.\nPSOLID,30,9,3")
+
+
+# V21, medium, and V30, low; reviewers' A2 and A9. The settings had no way to say that a card is a copy, so all that
+# cannot be edited (CORDM of a PSOLID) was lost, and all that is not accepted as a new value was refused. The tests of
+# the copies made in the page are in test_viewer_page.py. This one is about `copied` in the settings that the page sends,
+# and those of `Model.solve`: seen before the fix, "unknown setting: copied".
+def test_copied_cards_are_whole_and_only_their_own_values_are_exempt() -> None:
+    model = coleus.read_bdf_str(_composite().replace("MAT1,1,7.+10,,.33,2700.", "MAT1,1,7.+10,,.6,-1."))
+    solid = {"added": {"PSOLID 31": 0}, "copied": {"PSOLID 31": "PSOLID 30"}}
+    assert model.incomplete(solid) == {} and model.card_values("PSOLID 31", solid) == model.card_values("PSOLID 30")
+    assert model.card_values("PSOLID 31", {**solid, "cards": {"PSOLID 31": {"MID": 1}}})[0][1] == 1
+    metal = {"added": {"MAT1 7": 0}, "copied": {"MAT1 7": "MAT1 1"}}
+    model.validate({**metal, "cards": {"MAT1 7": {"NU": 0.6, "RHO": -1.0}}})
+    for values, message in (({"NU": 0.61}, "NU must be"), ({"RHO": -1.1}, "RHO must be"), ({"E": 0.0}, "E must be")):
+        with pytest.raises(ValueError, match=message):
+            model.validate({**metal, "cards": {"MAT1 7": values}})
+    with pytest.raises(ValueError, match="NU must be"):  # not for the original, nor for a card that is not a copy
+        model.validate({"cards": {"MAT1 1": {"NU": 0.6}}})
+    with pytest.raises(ValueError, match="NU must be"):
+        model.validate({"added": {"MAT1 7": 0}, "cards": {"MAT1 7": {"E": 7e10, "NU": 0.6}}})
+    for copied, message in (
+        ({"MAT1 8": "MAT1 1"}, "MAT1 8"), ({"MAT1 7": "MAT1 99"}, "MAT1 99"), ({"MAT1 7": "MAT8 2"}, "MAT8 2"), ({"MAT1 7": 1}, "copied"),
+    ):  # fmt: skip
+        with pytest.raises(ValueError, match=message):
+            model.validate({"added": {"MAT1 7": 0}, "copied": copied})
+    # Plies are added and taken away at the end, as for a new card.
+    plies = [model.card_values("PCOMP 13", {"added": {"PCOMP 13": n}, "copied": {"PCOMP 13": "PCOMP 12"}}) for n in (4, 2, 5)]
+    assert plies[0] == model.card_values("PCOMP 12") and [v[1] for v in plies[1][2:]] == [v[1] for v in plies[0][2:8]]
+    assert [v[1] for v in plies[2][-3:]] == [None, None, 0.0]

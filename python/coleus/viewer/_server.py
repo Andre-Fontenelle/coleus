@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import numpy as np
 
 from .._progress import Progress
-from ._history import ELEMENTS_OF, FAMILY, FAMILY_OF, Modes, Run, as_python, difference, equal_to, list_changes, pair, turned
+from ._history import CARDS, ELEMENTS_OF, FAMILY, FAMILY_OF, Modes, Run, as_python, difference, equal_to, list_changes, new_cards, pair, turned
 
 STATIC = Path(__file__).parent / "static"
 # The wheel carries its own copy; a source checkout uses the one in the repository.
@@ -91,7 +91,7 @@ class Solver:
         self._list_cards()
 
     def _list_cards(self) -> None:
-        added = {"added": self.settings.get("added", {})}
+        added = new_cards(self.settings)
         self.materials = self.model.materials(added) if self.model else []
         self.properties = self.model.properties(added) if self.model else []
 
@@ -373,18 +373,18 @@ class Solver:
                 raise ValueError("the results are from different runs")
             self.model.validate(settings)
             deck = self.model.settings
-            added = settings.get("added", {})
+            added, copied = new_cards(settings), settings.get("copied", {})
             cards = {}
             changed = settings.get("cards", {})
-            original = self.model.values_of(list(changed), {"added": added})
+            original = self.model.values_of(list(changed), added)
             for title, values in changed.items():
-                if kept := {name: v for name, v in values.items() if v != original[title][name]}:
+                # A copy lists all of its values, so that they can be read without its source.
+                if kept := {name: v for name, v in values.items() if title in copied or v != original[title][name]}:
                     cards[title] = kept
-            new = {k: v for k, v in settings.items() if k not in ("cards", "added") and any(v != d for d in deck[k])}
+            new = {k: v for k, v in settings.items() if k not in CARDS and any(v != d for d in deck[k])}
             if cards:
                 new["cards"] = cards
-            if added:
-                new["added"] = added
+            new |= added
             if new == self.settings:
                 self._set(new)
             else:

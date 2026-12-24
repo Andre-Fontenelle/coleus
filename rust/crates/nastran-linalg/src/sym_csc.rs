@@ -195,6 +195,25 @@ impl SymCsc<u32> {
         sum_sq.sqrt()
     }
 
+    /// The same matrix without the stored entries that are exactly zero.
+    pub fn without_zeros(&self) -> Self {
+        let nnz = self.values.iter().filter(|&&v| v != 0.0).count();
+        let mut col_ptr = Vec::with_capacity(self.nrows + 1);
+        let mut row_idx = Vec::with_capacity(nnz);
+        let mut values = Vec::with_capacity(nnz);
+        col_ptr.push(0);
+        for j in 0..self.nrows {
+            for idx in self.col_ptr[j] as usize..self.col_ptr[j + 1] as usize {
+                if self.values[idx] != 0.0 {
+                    row_idx.push(self.row_idx[idx]);
+                    values.push(self.values[idx]);
+                }
+            }
+            col_ptr.push(values.len() as u32);
+        }
+        Self { nrows: self.nrows, col_ptr, row_idx, values }
+    }
+
     /// Symmetric sparse-dense matrix multiply: `out = A * x`.
     pub fn spmv_dense(&self, x: MatRef<'_, f64>, mut out: MatMut<'_, f64>) {
         assert_eq!(x.nrows(), self.nrows);
@@ -348,5 +367,36 @@ impl SymCsc<usize> {
             None,
             &self.row_idx,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use faer::Mat;
+
+    #[test]
+    fn without_zeros_keeps_products_bitwise_equal() {
+        // Stored zeros on and off the diagonal, and an empty last column.
+        let a = SymCsc::<u32> {
+            nrows: 4,
+            col_ptr: vec![0, 3, 5, 7, 8],
+            row_idx: vec![0, 1, 3, 1, 2, 2, 3, 3],
+            values: vec![2.5, 0.0, -0.7, 0.0, 0.3, 1.1, 0.0, 0.0],
+        };
+        let c = a.without_zeros();
+        assert_eq!(c.col_ptr, [0, 2, 3, 4, 4]);
+        assert_eq!(c.row_idx, [0, 3, 2, 2]);
+        assert_eq!(c.values, [2.5, -0.7, 0.3, 1.1]);
+
+        let x = Mat::<f64>::from_fn(4, 3, |i, j| 0.1 + (i * 3 + j) as f64 / 7.0);
+        let (mut ya, mut yc) = (Mat::<f64>::zeros(4, 3), Mat::<f64>::zeros(4, 3));
+        a.spmv_dense(x.as_ref(), ya.as_mut());
+        c.spmv_dense(x.as_ref(), yc.as_mut());
+        for j in 0..3 {
+            for i in 0..4 {
+                assert_eq!(ya[(i, j)].to_bits(), yc[(i, j)].to_bits());
+            }
+        }
     }
 }

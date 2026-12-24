@@ -986,6 +986,11 @@ pub fn sparse_step8_multi_shift_lanczos(
         ));
     }
 
+    // `M_aa` is stored on the pattern of `K_aa`, which `build_shifted` relies on. Every product
+    // with `M` uses a copy without the stored zeros: with lumped mass they are nearly all of it.
+    let m_full = m_aa;
+    let m_compact = m_full.without_zeros();
+    let m_aa = &m_compact;
     let k_diag = k_aa.diagonal();
     let m_diag = m_aa.diagonal();
     let k_rmax = sym_row_max(k_aa);
@@ -1077,7 +1082,7 @@ pub fn sparse_step8_multi_shift_lanczos(
     let ordering = symbolic.stats.ordering;
     let mut engine = ShiftEngine {
         k_aa,
-        m_aa,
+        m_aa: m_full,
         union,
         k_diag: &k_diag,
         m_diag: &m_diag,

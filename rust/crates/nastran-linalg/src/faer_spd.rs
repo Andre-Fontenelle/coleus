@@ -15,7 +15,7 @@ use faer::sparse::linalg::cholesky::{
 use faer::{Conj, MatMut, Par, Side, Spec};
 use nastran_core::NastranError;
 
-use crate::factor::{MemoryBudgetEstimate, SpdFactor};
+use crate::factor::{MemoryBudgetEstimate, SpdFactor, factor_par};
 use crate::ordering::{OrderingKind, Permutation, compute_custom_ordering};
 use crate::sym_csc::SymCsc;
 
@@ -218,7 +218,6 @@ fn estimate_symbolic_bytes_usize(s: &SymbolicCholesky<usize>) -> usize {
 pub struct FaerSpdCholesky {
     symbolic: FaerSymbolic,
     l_values: Vec<f64>,
-    par: Par,
     estimate: MemoryBudgetEstimate,
 }
 
@@ -230,6 +229,7 @@ impl FaerSpdCholesky {
         par: Par,
         memory_budget_bytes: Option<usize>,
     ) -> Result<Self, NastranError> {
+        let par = factor_par(par);
         let estimate = symbolic.memory_estimate(par);
         estimate.check_budget("DCMP", memory_budget_bytes)?;
 
@@ -284,7 +284,6 @@ impl FaerSpdCholesky {
         Ok(Self {
             symbolic,
             l_values,
-            par,
             estimate,
         })
     }
@@ -305,8 +304,8 @@ impl FaerSpdCholesky {
     /// Allocate a reusable `MemBuffer` sized for multi-RHS `FBS` of width `rhs_ncols`.
     pub fn solve_scratch_buffer(&self, rhs_ncols: usize) -> MemBuffer {
         let req = match &self.symbolic.inner {
-            SymbolicInner::U32(sym) => sym.solve_in_place_scratch::<f64>(rhs_ncols, self.par),
-            SymbolicInner::Usize(sym) => sym.solve_in_place_scratch::<f64>(rhs_ncols, self.par),
+            SymbolicInner::U32(sym) => sym.solve_in_place_scratch::<f64>(rhs_ncols, Par::Seq),
+            SymbolicInner::Usize(sym) => sym.solve_in_place_scratch::<f64>(rhs_ncols, Par::Seq),
         };
         MemBuffer::new(req)
     }
@@ -317,11 +316,11 @@ impl FaerSpdCholesky {
         match &self.symbolic.inner {
             SymbolicInner::U32(sym) => {
                 let llt = LltRef::new(sym, &self.l_values);
-                llt.solve_in_place_with_conj(Conj::No, rhs, self.par, stack);
+                llt.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, stack);
             }
             SymbolicInner::Usize(sym) => {
                 let llt = LltRef::new(sym, &self.l_values);
-                llt.solve_in_place_with_conj(Conj::No, rhs, self.par, stack);
+                llt.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, stack);
             }
         }
     }
@@ -353,7 +352,6 @@ impl SpdFactor for FaerSpdCholesky {
 pub struct FaerRegLdlt<'a> {
     symbolic: &'a FaerSymbolic,
     l_values: Vec<f64>,
-    par: Par,
 }
 
 impl<'a> FaerRegLdlt<'a> {
@@ -362,6 +360,7 @@ impl<'a> FaerRegLdlt<'a> {
         a_eq: &SymCsc<u32>,
         par: Par,
     ) -> Result<Self, NastranError> {
+        let par = factor_par(par);
         let mut l_values = vec![0.0f64; symbolic.stats.nnz_factor];
         let params: Spec<LdltParams, f64> = Spec::default();
         let reg = LdltRegularization {
@@ -403,7 +402,6 @@ impl<'a> FaerRegLdlt<'a> {
         Ok(Self {
             symbolic,
             l_values,
-            par,
         })
     }
 
@@ -411,15 +409,15 @@ impl<'a> FaerRegLdlt<'a> {
         match &self.symbolic.inner {
             SymbolicInner::U32(sym) => {
                 let mut buf =
-                    MemBuffer::new(sym.solve_in_place_scratch::<f64>(rhs.ncols(), self.par));
+                    MemBuffer::new(sym.solve_in_place_scratch::<f64>(rhs.ncols(), Par::Seq));
                 let ldlt = faer::sparse::linalg::cholesky::LdltRef::new(sym, &self.l_values);
-                ldlt.solve_in_place_with_conj(Conj::No, rhs, self.par, MemStack::new(&mut buf));
+                ldlt.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, MemStack::new(&mut buf));
             }
             SymbolicInner::Usize(sym) => {
                 let mut buf =
-                    MemBuffer::new(sym.solve_in_place_scratch::<f64>(rhs.ncols(), self.par));
+                    MemBuffer::new(sym.solve_in_place_scratch::<f64>(rhs.ncols(), Par::Seq));
                 let ldlt = faer::sparse::linalg::cholesky::LdltRef::new(sym, &self.l_values);
-                ldlt.solve_in_place_with_conj(Conj::No, rhs, self.par, MemStack::new(&mut buf));
+                ldlt.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, MemStack::new(&mut buf));
             }
         }
     }

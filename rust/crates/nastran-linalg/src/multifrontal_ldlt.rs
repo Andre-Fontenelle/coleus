@@ -24,7 +24,7 @@ use faer::sparse::linalg::cholesky::{
 use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use nastran_core::{Inertia, NastranError};
 
-use crate::factor::{IndefiniteFactor, MemoryBudgetEstimate};
+use crate::factor::{IndefiniteFactor, MemoryBudgetEstimate, factor_par};
 use crate::ordering::{OrderingKind, compute_custom_ordering};
 use crate::sym_csc::SymCsc;
 
@@ -316,7 +316,6 @@ pub struct MultifrontalLdlt {
     total_delayed_pivots: usize,
     inertia: Option<Inertia>,
     estimate: MemoryBudgetEstimate,
-    par: Par,
 }
 
 impl MultifrontalLdlt {
@@ -339,6 +338,7 @@ impl MultifrontalLdlt {
         par: Par,
         memory_budget_bytes: Option<usize>,
     ) -> Result<Self, NastranError> {
+        let par = factor_par(par);
         let n = sym.nrows;
         assert_eq!(a.nrows, n);
 
@@ -887,7 +887,6 @@ impl MultifrontalLdlt {
             total_delayed_pivots,
             inertia,
             estimate,
-            par,
         })
     }
 
@@ -988,7 +987,7 @@ impl IndefiniteFactor for MultifrontalLdlt {
                     l21,
                     xf1.as_ref(),
                     -1.0,
-                    self.par,
+                    Par::Seq,
                 );
             }
 
@@ -1061,7 +1060,7 @@ impl IndefiniteFactor for MultifrontalLdlt {
                     l21.transpose(),
                     xf2.as_ref(),
                     -1.0,
-                    self.par,
+                    Par::Seq,
                 );
             }
 

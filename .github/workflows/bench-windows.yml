@@ -26,12 +26,11 @@ jobs:
           set -euo pipefail
           mkdir -p out
           git worktree add ../base "$BASE_REF"
-          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
-          cargo build --release --locked -p phase5-bench --manifest-path ../base/rust/Cargo.toml
-          cp "$RUNNER_TEMP/target/release/phase5-bench.exe" out/base.exe
-          rm "$RUNNER_TEMP/target/release/phase5-bench.exe"
-          cargo build --release --locked -p phase5-bench --manifest-path rust/Cargo.toml
-          cp "$RUNNER_TEMP/target/release/phase5-bench.exe" out/stage1.exe
+          # Separate target directories: in a shared one, Cargo takes the second for up to date.
+          cargo build --release --locked -p phase5-bench --manifest-path ../base/rust/Cargo.toml --target-dir "$RUNNER_TEMP/base"
+          cargo build --release --locked -p phase5-bench --manifest-path rust/Cargo.toml --target-dir "$RUNNER_TEMP/stage1"
+          cp "$RUNNER_TEMP/base/release/phase5-bench.exe" out/base.exe
+          cp "$RUNNER_TEMP/stage1/release/phase5-bench.exe" out/stage1.exe
           if cmp -s out/base.exe out/stage1.exe; then echo "same binary"; exit 1; fi
       - uses: actions/upload-artifact@v7
         with:

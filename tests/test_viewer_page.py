@@ -1291,3 +1291,18 @@ def test_checks_of_results_arrive_after_an_edit(show) -> None:
     page.wait_for_function("nastranViewer.state.info.revision[0] === 1")
     page.evaluate("window.held[0].resolve()")
     page.wait_for_function("nastranViewer.state.checks.has(1)")
+
+
+# V31, low; reviewers' B6. In a sweep in a window of 900x650 the panel of the selected element shrank to its heading: 49
+# of its 532 px were visible. Steps: open a sweep in such a window and select an element. Cause: in a narrow view the
+# panel left 300 px free, most of the height that the charts above leave to the view.
+def test_element_panel_can_be_read_in_a_small_window_with_a_sweep(show) -> None:
+    page = show(shells_sweep())
+    for size in ({"width": 900, "height": 650}, {"width": 900, "height": 560}):
+        page.set_viewport_size(size)
+        select(page, "CQUAD4 #101")
+        panel_box, view_box = page.locator("#info").bounding_box(), page.locator("#stage").bounding_box()
+        # As much as there is below its top, up to the height of about six rows.
+        room = view_box["y"] + view_box["height"] - panel_box["y"]
+        assert panel_box["height"] >= min(140, room - 12) - 1, size
+        assert panel_box["height"] <= room, size

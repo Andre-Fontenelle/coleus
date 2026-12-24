@@ -290,7 +290,8 @@ kbd { font: 11px system-ui, sans-serif; color: var(--muted); }
   .wide-only, #copy-image:not(.telling) span, #save-gif:not(.telling) span { position: absolute; clip-path: inset(50%); }
   #open-palette kbd { margin-left: 0; }
   #legend { width: min(250px, calc(100% - 24px)); }
-  #info { width: min(290px, calc(100% - 24px)); max-height: calc(100% - 300px); }
+  /* Below a sweep there can be too little height to keep clear of the legend: some rows matter more. */
+  #info { width: min(290px, calc(100% - 24px)); max-height: max(100% - 300px, min(160px, 100% - 162px)); }
   #error { right: 12px; top: 150px; }
 }
 

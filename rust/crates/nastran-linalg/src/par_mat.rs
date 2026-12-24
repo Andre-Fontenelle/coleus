@@ -67,6 +67,61 @@ pub fn tmul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
     out
 }
 
+/// Removes the part of `v` in the space of the `M`-orthonormal blocks `q`, and updates `mv = M v`.
+///
+/// This is classical Gram-Schmidt against all blocks at once, twice, because one pass leaves
+/// round-off behind. Each pass goes through the memory of `q` and `mq` only once.
+pub(crate) fn m_orthogonalize(v: &mut Mat<f64>, mv: &mut Mat<f64>, q: &[Mat<f64>], mq: &[Mat<f64>]) {
+    let (n, k) = (v.nrows(), v.ncols());
+    let blocks: Vec<(&Mat<f64>, &Mat<f64>)> = q.iter().zip(mq).filter(|(q, _)| q.ncols() > 0).collect();
+    let p: usize = blocks.iter().map(|(q, _)| q.ncols()).sum();
+    if n == 0 || k == 0 || p == 0 {
+        return;
+    }
+    let starts: Vec<usize> = (0..n).step_by(ROWS).collect();
+    let min_len = if is_shared(n, p, k) { 1 } else { starts.len() };
+    for _pass in 0..2 {
+        // C = Q^T (M V), added in order.
+        let parts: Vec<Mat<f64>> = starts
+            .par_iter()
+            .with_min_len(min_len)
+            .map(|&start| {
+                let rows = ROWS.min(n - start);
+                let mv = mv.as_ref().subrows(start, rows);
+                let mut c = Mat::<f64>::zeros(p, k);
+                let mut at = 0;
+                for (q, _) in &blocks {
+                    let q = q.as_ref().subrows(start, rows);
+                    let c = c.as_mut().subrows_mut(at, q.ncols());
+                    matmul(c, Accum::Replace, q.transpose(), mv, 1.0, Par::Seq);
+                    at += q.ncols();
+                }
+                c
+            })
+            .collect();
+        let mut parts = parts.into_iter();
+        let mut c = parts.next().unwrap();
+        for part in parts {
+            c += &part;
+        }
+        // V -= Q C,  MV -= MQ C
+        v.as_mut()
+            .par_row_chunks_mut(ROWS)
+            .zip(mv.as_mut().par_row_chunks_mut(ROWS))
+            .zip(&starts)
+            .with_min_len(min_len)
+            .for_each(|((mut v, mut mv), &start)| {
+                let (mut at, rows) = (0, v.nrows());
+                for (q, mq) in &blocks {
+                    let c = c.as_ref().subrows(at, q.ncols());
+                    matmul(v.as_mut(), Accum::Add, q.as_ref().subrows(start, rows), c, -1.0, Par::Seq);
+                    matmul(mv.as_mut(), Accum::Add, mq.as_ref().subrows(start, rows), c, -1.0, Par::Seq);
+                    at += q.ncols();
+                }
+            });
+    }
+}
+
 /// Eigenvalues in ascending order, and the eigenvectors in the columns of `u`.
 pub(crate) struct SymEigen {
     pub s: Vec<f64>,
@@ -76,6 +131,9 @@ pub(crate) struct SymEigen {
 /// Eigendecomposition of a symmetric matrix from its lower triangle, or `None` without convergence.
 pub(crate) fn sym_eigen(a: MatRef<'_, f64>) -> Option<SymEigen> {
     let n = a.nrows();
+    if n == 0 {
+        return Some(SymEigen { s: vec![], u: Mat::zeros(0, 0) });
+    }
     let par = par_for_dim(n);
     let mut s = faer::diag::Diag::<f64>::zeros(n);
     let mut u = Mat::<f64>::zeros(n, n);
@@ -141,6 +199,43 @@ mod tests {
             assert!(t1 == t5 && m1 == m5);
             assert!(max_diff(&t1, &(a.transpose() * &b)) <= 1e-9 * n.max(1) as f64);
             assert!(max_diff(&m1, &(&a * &c)) <= 1e-9);
+        }
+    }
+
+    #[test]
+    fn m_orthogonalize_removes_all_blocks_whatever_the_number_of_threads() {
+        for (n, sizes) in [(3 * ROWS + 123, vec![7, 0, 5, 7]), (300, vec![3, 2]), (300, vec![])] {
+            let p: usize = sizes.iter().sum();
+            let mass = |a: &Mat<f64>| Mat::from_fn(n, a.ncols(), |i, j| a[(i, j)] * (1.0 + (i % 5) as f64));
+            // An M-orthonormal basis, cut into blocks.
+            let a = Mat::<f64>::from_fn(n, p, |i, j| ((i * (j + 2)) as f64 * 0.37).sin());
+            let e = sym_eigen(tmul(a.as_ref(), mass(&a).as_ref()).as_ref()).unwrap();
+            let basis = mul(a.as_ref(), Mat::from_fn(p, p, |i, j| e.u[(i, j)] / e.s[j].sqrt()).as_ref());
+            let mut at = 0;
+            let q: Vec<Mat<f64>> = sizes
+                .iter()
+                .map(|&c| {
+                    at += c;
+                    basis.as_ref().subcols(at - c, c).to_owned()
+                })
+                .collect();
+            let mq: Vec<Mat<f64>> = q.iter().map(mass).collect();
+
+            let v0 = tall(n, 7, 4);
+            let run = |threads: usize| {
+                let (mut v, mut mv) = (v0.clone(), mass(&v0));
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                pool.install(|| m_orthogonalize(&mut v, &mut mv, &q, &mq));
+                (v, mv)
+            };
+            let (v, mv) = run(1);
+            assert!((v.clone(), mv.clone()) == run(5));
+            assert!(max_diff(&mv, &mass(&v)) <= 1e-10);
+            let size = tmul(v0.as_ref(), mass(&v0).as_ref()).norm_max().sqrt();
+            assert!(tmul(basis.as_ref(), mv.as_ref()).norm_max() <= 1e-13 * size);
+            // Only parts along the basis were removed.
+            let c = tmul(basis.as_ref(), mass(&v0).as_ref());
+            assert!(max_diff(&(&v + mul(basis.as_ref(), c.as_ref())), &v0) <= 1e-10);
         }
     }
 

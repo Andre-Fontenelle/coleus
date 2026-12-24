@@ -30,12 +30,12 @@ use crate::factor::IndefiniteFactor;
 use crate::faer_spd::{FaerSpdCholesky, FaerSymbolic};
 use crate::lanczos::{
     DetRng, Stage2Diagnosis, analyze_mass_structure, apply_mass, build_equilibration_vec,
-    deflate_and_orthonormalize, dgks_m_orthogonalize, eval_mechanism_ratios, format_dominant_dofs, hstack,
+    deflate_and_orthonormalize, eval_mechanism_ratios, format_dominant_dofs, hstack,
     mean_diag_ratio, stage2_lobpcg_diagnose, sym_row_max,
 };
 use crate::multifrontal_ldlt::{MultifrontalLdlt, MultifrontalSymbolic};
 use crate::ordering::OrderingKind;
-use crate::par_mat::{mul, sym_eigen, tmul};
+use crate::par_mat::{m_orthogonalize, mul, sym_eigen, tmul};
 use crate::rect_csc::UnionSymPattern;
 use crate::sym_csc::SymCsc;
 
@@ -362,8 +362,8 @@ impl GlobalLockedPool {
             }
 
             // Double-pass DGKS orthogonalization against global pool + already accepted in batch
-            dgks_m_orthogonalize(&mut v, &mut mv, &self.q_blocks, &self.mq_blocks);
-            dgks_m_orthogonalize(&mut v, &mut mv, &accepted_q, &accepted_mq);
+            m_orthogonalize(&mut v, &mut mv, &self.q_blocks, &self.mq_blocks);
+            m_orthogonalize(&mut v, &mut mv, &accepted_q, &accepted_mq);
             // Recompute mv fresh to avoid drift when sin(theta) is small
             mv = apply_mass(m_aa, m_idx_opt, v.as_ref());
 
@@ -754,7 +754,7 @@ fn run_single_shift_lanczos(
             }
         }
         let mut m_res = apply_mass(m_aa, m_idx_opt, res.as_ref());
-        dgks_m_orthogonalize(&mut res, &mut m_res, &pool.q_blocks, &pool.mq_blocks);
+        m_orthogonalize(&mut res, &mut m_res, &pool.q_blocks, &pool.mq_blocks);
         let res_norm: Vec<f64> = (0..n_check)
             .map(|c| (0..n_store).map(|r| res[(r, c)] * m_res[(r, c)]).sum::<f64>().max(1e-300).sqrt())
             .collect();

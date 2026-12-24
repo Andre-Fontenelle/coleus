@@ -14,6 +14,7 @@ pub mod ordering;
 pub mod par_mat;
 pub mod rect_csc;
 pub mod sym_csc;
+mod tree_solve;
 
 pub use assembly::{ElemEval, assemble_batched_ema};
 pub use dense_solvers::{

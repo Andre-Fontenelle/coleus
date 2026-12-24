@@ -23,7 +23,7 @@ use crate::dense_solvers::{
 };
 use crate::faer_spd::{FaerRegLdlt, FaerSpdCholesky, FaerSymbolic};
 use crate::ordering::OrderingKind;
-use crate::par_mat::{mul, sym_eigen, tmul};
+use crate::par_mat::{m_orthogonalize, mul, sym_eigen, tmul};
 use crate::rect_csc::{UnionSymPattern, extract_dense_principal_block};
 use crate::sym_csc::SymCsc;
 
@@ -596,37 +596,9 @@ fn apply_shift_invert(
     }
 }
 
-/// Double-pass DGKS $M$-orthogonalization of `v` against `(q_basis, mq_basis)`,
-/// updating `v` and `mv = M * v` consistently.
-pub(crate) fn dgks_m_orthogonalize(
-    v: &mut Mat<f64>,
-    mv: &mut Mat<f64>,
-    q_basis: &[Mat<f64>],
-    mq_basis: &[Mat<f64>],
-) {
-    for _pass in 0..2 {
-        for (q, mq) in q_basis.iter().zip(mq_basis.iter()) {
-            if q.ncols() == 0 {
-                continue;
-            }
-            // C = Q^T * (M V)
-            let c = tmul(q.as_ref(), mv.as_ref());
-            // V -= Q * C,  MV -= MQ * C
-            let dq = mul(q.as_ref(), c.as_ref());
-            let dmq = mul(mq.as_ref(), c.as_ref());
-            for col in 0..v.ncols() {
-                for r in 0..v.nrows() {
-                    v[(r, col)] -= dq[(r, col)];
-                    mv[(r, col)] -= dmq[(r, col)];
-                }
-            }
-        }
-    }
-}
-
 /// Deflate `(v, mv)` against the bases in `against` and `M`-orthonormalize the rest.
 ///
-/// When a block lies (almost) entirely in the deflated space, what is left after DGKS is
+/// When a block lies (almost) entirely in the deflated space, what is left after the projection is
 /// round-off. Normalizing it alone would bring back copies of the vectors just removed. In
 /// that case the normalized block is deflated once more, and columns that lose most of their
 /// norm are dropped, so a truly exhausted space returns zero columns.
@@ -643,7 +615,7 @@ pub(crate) fn deflate_and_orthonormalize(
     };
     let before = col_m2(&v, &mv);
     for (q, mq) in against {
-        dgks_m_orthogonalize(&mut v, &mut mv, q, mq);
+        m_orthogonalize(&mut v, &mut mv, q, mq);
     }
     let after = col_m2(&v, &mv);
     // M-norm reduced below 1e-8 of the original: fewer than half of the digits are left.
@@ -654,7 +626,7 @@ pub(crate) fn deflate_and_orthonormalize(
     }
     let (mut q2, mut mq2) = (q, mq);
     for (qb, mqb) in against {
-        dgks_m_orthogonalize(&mut q2, &mut mq2, qb, mqb);
+        m_orthogonalize(&mut q2, &mut mq2, qb, mqb);
     }
     mq2 = apply_mass(m_aa, m_idx_opt, q2.as_ref());
     let left = col_m2(&q2, &mq2);
@@ -1080,8 +1052,8 @@ pub fn sparse_step8_lanczos(
         let (mut v, _) =
             apply_shift_invert(&fac, &s_vec, m_aa, m_idx_opt, mr.as_ref(), solve_buf, false);
         let mut mv = apply_mass(m_aa, m_idx_opt, v.as_ref());
-        dgks_m_orthogonalize(&mut v, &mut mv, q_locked, mq_locked);
-        dgks_m_orthogonalize(&mut v, &mut mv, q_active, mq_active);
+        m_orthogonalize(&mut v, &mut mv, q_locked, mq_locked);
+        m_orthogonalize(&mut v, &mut mv, q_active, mq_active);
         m_orthonormalize_block(m_aa, m_idx_opt, m_scale, v.as_ref(), mv.as_ref())
     };
 
@@ -1128,8 +1100,8 @@ pub fn sparse_step8_lanczos(
             }
         }
         let mut mv_next = apply_mass(m_aa, m_idx_opt, v_next.as_ref());
-        dgks_m_orthogonalize(&mut v_next, &mut mv_next, &q_locked, &mq_locked);
-        dgks_m_orthogonalize(&mut v_next, &mut mv_next, &q_active, &mq_active);
+        m_orthogonalize(&mut v_next, &mut mv_next, &q_locked, &mq_locked);
+        m_orthogonalize(&mut v_next, &mut mv_next, &q_active, &mq_active);
         let (mut q_new, mut mq_new) =
             m_orthonormalize_block(m_aa, m_idx_opt, m_scale, v_next.as_ref(), mv_next.as_ref());
 
@@ -1272,7 +1244,7 @@ pub fn sparse_step8_lanczos(
             }
             let mut y_lock = mul(q_mat.as_ref(), u_lock.as_ref());
             let mut my_lock = mul(mq_mat.as_ref(), u_lock.as_ref());
-            dgks_m_orthogonalize(&mut y_lock, &mut my_lock, &q_locked, &mq_locked);
+            m_orthogonalize(&mut y_lock, &mut my_lock, &q_locked, &mq_locked);
             let (ql, mql) =
                 m_orthonormalize_block(m_aa, m_idx_opt, m_scale, y_lock.as_ref(), my_lock.as_ref());
             n_locked += ql.ncols();
@@ -1295,7 +1267,7 @@ pub fn sparse_step8_lanczos(
                 }
                 let mut y_rem = mul(q_mat.as_ref(), u_rem.as_ref());
                 let mut my_rem = mul(mq_mat.as_ref(), u_rem.as_ref());
-                dgks_m_orthogonalize(&mut y_rem, &mut my_rem, &q_locked, &mq_locked);
+                m_orthogonalize(&mut y_rem, &mut my_rem, &q_locked, &mq_locked);
                 let (ql, mql) =
                     m_orthonormalize_block(m_aa, m_idx_opt, m_scale, y_rem.as_ref(), my_rem.as_ref());
                 n_locked += ql.ncols();
@@ -1330,7 +1302,7 @@ pub fn sparse_step8_lanczos(
                 }
                 let mut yk = mul(q_mat.as_ref(), u_keep.as_ref());
                 let mut myk = mul(mq_mat.as_ref(), u_keep.as_ref());
-                dgks_m_orthogonalize(&mut yk, &mut myk, &q_locked, &mq_locked);
+                m_orthogonalize(&mut yk, &mut myk, &q_locked, &mq_locked);
                 let (qk, mqk) =
                     m_orthonormalize_block(m_aa, m_idx_opt, m_scale, yk.as_ref(), myk.as_ref());
                 if qk.ncols() > 0 {
@@ -1358,8 +1330,8 @@ pub fn sparse_step8_lanczos(
                 }
             }
             let mut mr_blk = apply_mass(m_aa, m_idx_opt, r_blk.as_ref());
-            dgks_m_orthogonalize(&mut r_blk, &mut mr_blk, &q_locked, &mq_locked);
-            dgks_m_orthogonalize(&mut r_blk, &mut mr_blk, &q_active, &mq_active);
+            m_orthogonalize(&mut r_blk, &mut mr_blk, &q_locked, &mq_locked);
+            m_orthogonalize(&mut r_blk, &mut mr_blk, &q_active, &mq_active);
             let (qr, mqr) =
                 m_orthonormalize_block(m_aa, m_idx_opt, m_scale, r_blk.as_ref(), mr_blk.as_ref());
             if qr.ncols() > 0 {
@@ -1420,7 +1392,7 @@ pub fn sparse_step8_lanczos(
                 }
                 let mut yk = mul(q_mat.as_ref(), u_keep.as_ref());
                 let mut myk = mul(mq_mat.as_ref(), u_keep.as_ref());
-                dgks_m_orthogonalize(&mut yk, &mut myk, &q_locked, &mq_locked);
+                m_orthogonalize(&mut yk, &mut myk, &q_locked, &mq_locked);
                 let (qk, mqk) =
                     m_orthonormalize_block(m_aa, m_idx_opt, m_scale, yk.as_ref(), myk.as_ref());
                 if qk.ncols() > 0 {
@@ -1446,8 +1418,8 @@ pub fn sparse_step8_lanczos(
                 }
             }
             let mut mr_blk = apply_mass(m_aa, m_idx_opt, r_blk.as_ref());
-            dgks_m_orthogonalize(&mut r_blk, &mut mr_blk, &q_locked, &mq_locked);
-            dgks_m_orthogonalize(&mut r_blk, &mut mr_blk, &q_active, &mq_active);
+            m_orthogonalize(&mut r_blk, &mut mr_blk, &q_locked, &mq_locked);
+            m_orthogonalize(&mut r_blk, &mut mr_blk, &q_active, &mq_active);
             let (qr, mqr) =
                 m_orthonormalize_block(m_aa, m_idx_opt, m_scale, r_blk.as_ref(), mr_blk.as_ref());
             if qr.ncols() > 0 {

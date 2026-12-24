@@ -73,8 +73,8 @@ jobs:
               for threads in (1, 4, 8, 16):
                   order = ("base", "stage1") if rep % 2 == 0 else ("stage1", "base")
                   for version in order:
-                      # The old code takes minutes with too many threads: once is enough.
-                      if (version, threads) in stopped or (version == "base" and threads > 4 and rep > 0):
+                      # The old code takes minutes with too many threads, as earlier runs showed.
+                      if (version, threads) in stopped or (version == "base" and threads > 4):
                           continue
                       log = pathlib.Path("logs", f"{version}_t{threads}_r{rep}.txt")
                       cmd = [str(pathlib.Path("exe", version + ".exe").resolve()), "shell",

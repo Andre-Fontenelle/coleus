@@ -645,6 +645,8 @@ fn run_single_shift_lanczos(
     let mut locked_in_window = 0usize;
     let mut total_locked_this_shift = 0usize;
     let mut stall_projects = 0usize;
+    // Whether the current stall was already answered with a fresh random block.
+    let mut refreshed = false;
     let mut best_unconv_lam: Option<f64> = None;
 
     let in_window = |lam: f64| -> bool {
@@ -853,6 +855,29 @@ fn run_single_shift_lanczos(
             stall_projects += 1;
         } else if total_locked_this_shift > prev_total {
             stall_projects = 0;
+            refreshed = false;
+        }
+
+        // A block of width `b` sees at most `b` copies of a repeated eigenvalue. The others, such
+        // as the rigid-body modes of several loose parts, enter only through round-off, too
+        // inaccurate to converge, and block every mode above them. New random vectors contain
+        // them, so restart from a fresh block before giving up on this shift.
+        // Keeping the old basis would carry the inaccuracy along and stall again.
+        if stall_projects >= 2 && !refreshed && !exhausted && !is_last_step && locked_in_window < goal {
+            refreshed = true;
+            stall_projects = 0;
+            q_active.clear();
+            mq_active.clear();
+            aq_active.clear();
+            let (qf, mqf) = make_fresh_block(rng, fac, pool, &q_active, &mq_active)?;
+            if qf.ncols() == 0 {
+                break;
+            }
+            let (aqf, _) = fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mqf.as_ref(), false)?;
+            q_active.push(qf);
+            mq_active.push(mqf);
+            aq_active.push(aqf);
+            continue;
         }
 
         if locked_in_window >= goal || exhausted || is_last_step || stall_projects >= 4 {
@@ -1125,10 +1150,9 @@ pub fn sparse_step8_multi_shift_lanczos(
     let mut first_fac_opt: Option<(ShiftFactor, Vec<f64>)>;
     let mut cached_v2: Option<(f64, usize)> = None;
 
-    // With V2 and no ND, count the modes below V2 first: every search below then knows how many
-    // modes to look for instead of guessing.
+    // With V2, count the modes below it first: every search below then knows how many modes to
+    // look for, instead of guessing or looking for ND modes when fewer exist below V2.
     if let Some(v2) = eigrl.v2.filter(|&v2| v2 > 0.0)
-        && nd_req_opt.is_none()
         && let Some((s_v2, nu_v2, fac_v2, _)) =
             engine.probe_sturm_count(freq_to_eig_bound(v2, sigma_base_neg, false), 1.0)?
     {
@@ -1316,7 +1340,8 @@ pub fn sparse_step8_multi_shift_lanczos(
     // PHASE B: Initial Shift + Multi-Shift Marching
     // =========================================================================
     let target_with_guard = if let Some((_, nu_v2)) = cached_v2 {
-        nu_v2.saturating_sub(nu_low).min(mass_info.rank_bound)
+        let in_band = nu_v2.saturating_sub(nu_low).min(mass_info.rank_bound);
+        nd_req_opt.map_or(in_band, |nd| in_band.min(nd + b.min(4)))
     } else if eigrl.v2.is_some() && nd_req_opt.is_none() {
         mass_info.rank_bound.min(200)
     } else {
@@ -1377,7 +1402,7 @@ pub fn sparse_step8_multi_shift_lanczos(
 
     // Multi-shift interior jump if Shift 0 stalled before reaching `nd_target` (e.g. stiffly
     // grounded spectrum where lambda_1 >> sigma_low and relative gaps at sigma_low are tiny!)
-    if pool.len() < nd_target
+    if pool.len() < nd_target.min(target_with_guard)
         && let Some(est_lam) = best_unconv_shift0
         && est_lam > sigma_low
         && sigma_v2_opt.is_none_or(|sv2| est_lam < sv2)
@@ -1531,7 +1556,9 @@ pub fn sparse_step8_multi_shift_lanczos(
                         win_low: sigma_low,
                         win_high: s_v2_used,
                     },
-                    want_in_band.saturating_sub(cur_in_band) + b,
+                    // Exactly the missing modes: the window holds no more, so a larger goal could
+                    // not be met and the search would run on to its step limit.
+                    want_in_band.saturating_sub(cur_in_band),
                     &mut fac_v2,
                     &sv_v2,
                     k_aa,
@@ -1754,7 +1781,7 @@ pub fn sparse_step8_multi_shift_lanczos(
                     win_low: a - pad,
                     win_high: b_hi + pad,
                 },
-                missing + 2,
+                missing, // no more than the interval holds, or the search could not finish early
                 &mut fac_res,
                 &sv_res,
                 k_aa,
@@ -2212,5 +2239,83 @@ mod tests {
             let rel = (ls - ld).abs() / ld.abs().max(1.0);
             assert!(rel < 1e-10, "mode {i}: sparse={ls} vs dense={ld} (rel={rel:.2e})");
         }
+    }
+
+    /// Solve for `loose` free spring chains (one zero mode each) next to one grounded
+    /// oscillator per entry of `lams`. Returns the output and the block steps at each shift.
+    fn solve_parts(loose: usize, lams: &[f64], nd: Option<usize>, v2: Option<f64>) -> (ReadOutput, Vec<usize>) {
+        const LINKS: usize = 12;
+        let mut kt: Vec<(u32, u32, f64)> = Vec::new();
+        for part in 0..loose {
+            let stiff = 1e10 * (1.0 + 0.13 * part as f64);
+            for link in 0..LINKS {
+                let i = (part * (LINKS + 1) + link) as u32;
+                kt.extend([(i, i, stiff), (i + 1, i + 1, stiff), (i + 1, i, -stiff)]);
+            }
+        }
+        let n_loose = loose * (LINKS + 1);
+        kt.extend(lams.iter().enumerate().map(|(i, &lam)| ((n_loose + i) as u32, (n_loose + i) as u32, lam)));
+        let n = n_loose + lams.len();
+        let mt: Vec<_> = (0..n as u32).map(|i| (i, i, 1.0)).collect();
+        let k = SymCsc::<u32>::from_triplets(n, &kt, false);
+        let m = SymCsc::<u32>::from_triplets(n, &mt, false);
+        let union = UnionSymPattern::build(&k, &m);
+        let sample = union.build_shifted(&k, &m, -1.0, None);
+        let sym = FaerSymbolic::analyze(&sample, default_core_ordering()).unwrap();
+        let labels: Vec<String> = (0..n).map(|i| format!("DOF{i}")).collect();
+        let nbid: Vec<u32> = (0..n as u32).collect();
+        let eigrl = EigrlCard { v1: None, v2, nd, maxset: 7, norm: nastran_core::NormMethod::Mass };
+        let steps = std::cell::RefCell::new(Vec::<usize>::new());
+        let sink = |p: ReadProgress| {
+            if let ReadActivity::Searching { shift, iteration } = p.activity {
+                let mut steps = steps.borrow_mut();
+                let len = steps.len().max(shift);
+                steps.resize(len, 0);
+                steps[shift - 1] = iteration;
+            }
+        };
+        let out = sparse_step8_multi_shift_lanczos(
+            &k, &m, &union, sym, &eigrl, &nbid, &labels, None, 24, Par::Seq, 103, None,
+            &CancellationToken::new(), &sink,
+        )
+        .unwrap();
+        (out, steps.into_inner())
+    }
+
+    fn hz(lam: f64) -> f64 {
+        lam.sqrt() / std::f64::consts::TAU
+    }
+
+    /// The rigid-body modes of several loose parts repeat far more often than the block is wide.
+    #[test]
+    fn many_zero_modes_do_not_need_extra_shifts() {
+        let lams: Vec<f64> = (0..1500).map(|i| 1.0e4 * (1.0 + 0.002 * i as f64)).collect();
+        let v2 = hz(1.0e4 * (1.0 + 0.002 * 59.5));
+        for (nd, v2, want) in [(None, Some(v2), 84), (Some(84), None, 84)] {
+            let (out, steps) = solve_parts(24, &lams, nd, v2);
+            assert_eq!(out.sturm_status, SturmStatus::Verified, "{}", out.sturm_detail);
+            assert_eq!(out.eigenvalues.len(), want);
+            for (got, exact) in out.eigenvalues[24..].iter().zip(&lams) {
+                assert!((got - exact).abs() < 1e-8 * exact, "{got} vs {exact}");
+            }
+            assert_eq!(steps.len(), 1, "steps per shift: {steps:?}");
+        }
+    }
+
+    /// `ND` larger than the number of modes below `V2` must not cost a search beyond `V2`.
+    #[test]
+    fn nd_beyond_v2_takes_no_more_steps_than_v2_alone() {
+        let lams: Vec<f64> = (0..1500).map(|i| 1.0e4 * (1.0 + 0.02 * i as f64)).collect();
+        let v2 = Some(hz(1.0e4 * (1.0 + 0.02 * 39.5)));
+        let (alone, steps_alone) = solve_parts(0, &lams, None, v2);
+        let (both, steps_both) = solve_parts(0, &lams, Some(200), v2);
+        assert_eq!(both.sturm_status, SturmStatus::Verified, "{}", both.sturm_detail);
+        assert_eq!(both.eigenvalues.len(), 40);
+        assert_eq!(both.eigenvalues, alone.eigenvalues);
+        assert_eq!(steps_both, steps_alone);
+        // Fewer modes than V2 allows: ND still decides.
+        let (few, _) = solve_parts(0, &lams, Some(10), v2);
+        assert_eq!(few.sturm_status, SturmStatus::Verified, "{}", few.sturm_detail);
+        assert_eq!(few.eigenvalues.len(), 10);
     }
 }

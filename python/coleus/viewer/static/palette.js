@@ -92,7 +92,8 @@ export function createPalette(dialog, commands, search, openKeys) {
     trail.hidden = names.length === 0;
     trail.replaceChildren(...["Commands", ...names].map((name, i) => {
       if (i === names.length) return Object.assign(document.createElement("span"), { textContent: name });
-      return Object.assign(document.createElement("button"), { type: "button", textContent: name, onclick: () => { show(path.slice(0, i), names[i]); input.focus(); } });
+      const onclick = () => { show(path.slice(0, i), names[i]); input.focus(); };
+      return Object.assign(document.createElement("button"), { type: "button", textContent: name, onclick });
     }));
   };
   /** Lists the options of the last command in `to`, or all commands. Selects the one called `selected`. */
@@ -146,9 +147,13 @@ export function createPalette(dialog, commands, search, openKeys) {
   const span = (className, textContent) => Object.assign(document.createElement("span"), { className, textContent });
   const update = () => {
     const typed = input.value;
-    shown = parent?.search ? parent.search(typed).filter(usable) : parent ? filter(text(parent.options).filter(usable), typed) : [...search(typed), ...filter(commands.filter(usable), typed)];
+    if (parent?.search) shown = parent.search(typed).filter(usable);
+    else if (parent) shown = filter(text(parent.options).filter(usable), typed);
+    else shown = [...search(typed), ...filter(commands.filter(usable), typed)];
     list.replaceChildren(...shown.map((command, i) => {
-      const row = Object.assign(document.createElement("div"), { id: `command-${i}`, role: "option", className: command.changed?.() ? "changed" : "", onclick: () => run(command) });
+      const row = Object.assign(document.createElement("div"), {
+        id: `command-${i}`, role: "option", className: command.changed?.() ? "changed" : "", onclick: () => run(command),
+      });
       row.append(span("title", text(command.title)));
       if (command.detail) row.append(span("detail", text(command.detail)));
       if (command.options || command.search) row.append(span("detail", "›"));
@@ -195,7 +200,8 @@ export function createPalette(dialog, commands, search, openKeys) {
     }
     const open = pressed(e, openKeys);
     // While the palette is open, keys such as Cmd+Left belong to its text field.
-    const command = open || dialog.open ? null : commands.flatMap((c) => [c, ...(Array.isArray(c.options) ? c.options : [])]).find((c) => c.keys && pressed(e, c.keys));
+    const all = () => commands.flatMap((c) => [c, ...(Array.isArray(c.options) ? c.options : [])]);
+    const command = open || dialog.open ? null : all().find((c) => c.keys && pressed(e, c.keys));
     if (!open && !command) return;
     e.preventDefault();
     e.stopPropagation();

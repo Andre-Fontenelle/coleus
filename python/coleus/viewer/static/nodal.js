@@ -13,7 +13,11 @@ const NOMINAL = "#1a7f37";
 const COLORS = ["#d81b60", "#2563eb", "#e07a00", "#7c3aed", "#0891b2", "#8b4513", "#111827", "#b91c1c"];
 
 /** A solve keeps its color, whichever is shown. */
-export const runColor = (run) => (run.nominal ? NOMINAL : COLORS[state.info.model.runs.filter((r) => !r.nominal).findIndex((r) => r.number === run.number) % COLORS.length]);
+export function runColor(run) {
+  if (run.nominal) return NOMINAL;
+  const others = state.info.model.runs.filter((r) => !r.nominal);
+  return COLORS[others.findIndex((r) => r.number === run.number) % COLORS.length];
+}
 
 let wanted = "";
 let found = null; // { key, lines, missing }

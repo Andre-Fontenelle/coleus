@@ -2,7 +2,7 @@
 
 import * as THREE from "three";
 import { drawCg } from "./checks.js";
-import { $ } from "./common.js";
+import { $, themeColor } from "./common.js";
 import { NONE } from "./data.js";
 import { state, view } from "./state.js";
 
@@ -135,7 +135,7 @@ export function drawLabels(now, animated) {
   ctx.textAlign = "center";
   ctx.lineJoin = "round";
   ctx.lineWidth = 3 * ratio;
-  ctx.strokeStyle = "#12161ccc";
+  ctx.strokeStyle = `${themeColor("bg")}cc`;
   // Grid IDs are plain text above the grid, element IDs are on a tag at the element's center.
   const draw = (items, ids, position, tag) => {
     for (const i of items) {
@@ -147,7 +147,7 @@ export function drawLabels(now, animated) {
         ctx.fillStyle = "#ffd479";
         ctx.fillRect(x - w / 2, y - 10.5 * ratio, w, 13.5 * ratio);
       } else ctx.strokeText(ids[i], x, y);
-      ctx.fillStyle = tag ? "#12161c" : "#ffffff";
+      ctx.fillStyle = tag ? themeColor("bg") : "#ffffff";
       ctx.fillText(ids[i], x, y);
     }
   };

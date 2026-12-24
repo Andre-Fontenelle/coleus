@@ -70,9 +70,13 @@ export function settingOptions() {
     setting("coupmass", "param coupmass lumped coupled consistent", toggled),
     setting("autospc", "param autospc", toggled),
     setting("k6rot", "param k6rot", typed("PARAM,K6ROT.")),
-    setting("grdpnt", "param grdpnt grid", typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT). -1 also is the origin, but leaves the mass properties out of the .f06 file.")),
+    setting("grdpnt", "param grdpnt grid", typed("ID of a grid, or 0 for the origin (PARAM,GRDPNT). "
+      + "-1 also is the origin, but leaves the mass properties out of the .f06 file.")),
     setting("title", "name", typed("Shown at the top of the page. Without one, the name of the file is.", (text) => text.trim())),
-    { title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).some(isSetting), run: () => edit((all) => { for (const key of Object.keys(all).filter(isSetting)) delete all[key]; }) },
+    {
+      title: "Reset to the file's values", words: "undo", stay: true, available: () => Object.keys(settings).some(isSetting),
+      run: () => edit((all) => { for (const key of Object.keys(all).filter(isSetting)) delete all[key]; }),
+    },
     solveNow(),
   ];
 }
@@ -82,7 +86,8 @@ export function settingOptions() {
 /** What to know about a value before changing it. */
 const VALUE_HINTS = [
   [/^MAT1 /, /^G$/, "Used for torsion and transverse shear only."],
-  [/^MAT2 /, /^G/, "Term of the stiffness matrix for the directions 1, 2 and 12 (shear). For MID3 of a PSHELL, G11, G12 and G22 are the transverse shear moduli and the others must be 0."],
+  [/^MAT2 /, /^G/, "Term of the stiffness matrix for the directions 1, 2 and 12 (shear). For MID3 of a PSHELL, G11, G12 and G22 are the "
+    + "transverse shear moduli and the others must be 0."],
   [/^MAT9 /, /^G/, "Term of the stiffness matrix for x, y, z, xy, yz and zx, in this order, in the axes of CORDM of the PSOLID."],
   [/^PSHELL /, /^Z/, "For stresses only, so it does not change the modes."],
   [/^PELAS /, /^GE$/, "Damping, which does not change the modes."],
@@ -171,7 +176,11 @@ function assignOptions(title, typed) {
       else if (groups[of[e]].name === name) already++;
       else found.push(e);
     });
-    const left = [others && `${count(others, "element")} of other types left out`, already && `${already.toLocaleString("en-US")} already ${already === 1 ? "has" : "have"} it`, missingIds(ranges)];
+    const left = [
+      others && `${count(others, "element")} of other types left out`,
+      already && `${already.toLocaleString("en-US")} already ${already === 1 ? "has" : "have"} it`,
+      missingIds(ranges),
+    ];
     if (left.some(Boolean) || found.length) {
       // The number can also be that of a property to replace, which then comes first.
       (found.length || already ? out : last).push({
@@ -184,7 +193,8 @@ function assignOptions(title, typed) {
   const used = groups.filter((g) => g.count && g.name !== name && g.card && mesh.elem_type.some((t, e) => of[e] === g.index && suits[t]));
   for (const g of used.sort((a, b) => a.order - b.order)) {
     if (!g.name.toLowerCase().includes(words)) continue;
-    out.push({ title: `All elements of ${g.name}`, back: true, detail: count(g.count, "element"), run: () => assign(Array.from(of.keys()).filter((e) => of[e] === g.index)) });
+    const run = () => assign(Array.from(of.keys()).filter((e) => of[e] === g.index));
+    out.push({ title: `All elements of ${g.name}`, back: true, detail: count(g.count, "element"), run });
   }
   return [...out, ...last];
 }
@@ -201,7 +211,8 @@ export const assignCommand = (title) => ({
 
 /** Cards that can be added, with what they are for. */
 export const NEW_PROPERTIES = [
-  ["PSHELL", "Shell"], ["PCOMP", "Composite shell"], ["PSOLID", "Solid"], ["PBAR", "CBAR"], ["PBEAM", "CBEAM"], ["PROD", "Rod"], ["PELAS", "Spring"], ["PBUSH", "CBUSH"],
+  ["PSHELL", "Shell"], ["PCOMP", "Composite shell"], ["PSOLID", "Solid"], ["PBAR", "CBAR"],
+  ["PBEAM", "CBEAM"], ["PROD", "Rod"], ["PELAS", "Spring"], ["PBUSH", "CBUSH"],
 ];
 export const NEW_MATERIALS = [["MAT1", "Isotropic"], ["MAT8", "Orthotropic shell"], ["MAT2", "Anisotropic shell"], ["MAT9", "Anisotropic solid"]];
 
@@ -280,7 +291,10 @@ function valueOptions(cards, load) {
       return {
         ...command, prompt: `${v.name === "PID" ? "Property" : "Material"} for ${v.name === "PID" ? withHash(card) : v.name}`,
         options: [
-          ...targets.map((t) => { const id = Number(t.split(" ")[1]); return { title: withHash(t), words: String(id), back: true, detail: status(t, id), run: () => set(id) }; }),
+          ...targets.map((t) => {
+            const id = Number(t.split(" ")[1]);
+            return { title: withHash(t), words: String(id), back: true, detail: status(t, id), run: () => set(id) };
+          }),
           ...(v.can_be_blank ? [{ title: "None (blank)", back: true, detail: v.value === null ? "current" : "", run: () => set(null) }] : []),
         ],
       };
@@ -302,7 +316,10 @@ function valueOptions(cards, load) {
   };
   const [{ title: name, added, plies, values }] = cards;
   const pid = values.find((v) => v.name === "PID");
-  const property = pid && state.info.model.properties.find((t) => { const [card, id] = t.split(" "); return Number(id) === pid.value && pid.kind.split(" or ").includes(card); });
+  const property = pid && state.info.model.properties.find((t) => {
+    const [card, id] = t.split(" ");
+    return Number(id) === pid.value && pid.kind.split(" or ").includes(card);
+  });
   const link = property && cardCommand(property);
   const edited = () => state.info.model.settings.cards ?? {};
   const fromFile = cards.filter((c) => !c.added);

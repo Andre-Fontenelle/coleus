@@ -129,7 +129,6 @@ input { accent-color: var(--accent); }
 #history ul:not(.runs) li > div { display: flex; justify-content: space-between; gap: 12px; }
 #history ul:not(.runs) button { padding: 0; border: 0; background: none; color: var(--accent); text-align: left; }
 #history ul:not(.runs) button:hover { text-decoration: underline; }
-#history .elements { display: flex; flex-wrap: wrap; gap: 0 6px; }
 #history .now { font-variant-numeric: tabular-nums; text-align: right; overflow-wrap: anywhere; }
 #history .file { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 #history .run { display: grid; grid-template-columns: 1fr auto; gap: 0 12px; width: 100%; padding: 5px 8px; text-align: left; }

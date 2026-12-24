@@ -6,7 +6,9 @@ import { cardCommand, chooseMid, choosePid, elementsWith } from "./editing.js";
 import { app, canEdit, current, hasEnergies, isDrawnMode, isRigid, isUnstable, state } from "./state.js";
 
 /** An ID in the panel that opens the palette with `command` to choose another. */
-const idButton = (textContent, command) => el("button", { type: "button", className: "id", title: `Change ${command.prompt}`, textContent, onclick: () => app.palette.open([command]) });
+const idButton = (textContent, command) => el("button", {
+  type: "button", className: "id", title: `Change ${command.prompt}`, textContent, onclick: () => app.palette.open([command]),
+});
 
 const CP_NAMES = [
   ["rectangular", "X", "Y", "Z"], ["cylindrical", "R", "θ (deg)", "Z"], ["spherical", "R", "θ (deg)", "φ (deg)"],
@@ -19,7 +21,8 @@ function energyRow(e) {
     if (!isDrawnMode()) return "…"; // `energy` is that of another mode
     if (!state.energy) return "not computed yet (color by strain energy)";
     const p = state.energy.percent[e];
-    return el("span", { title: "The energy depends on how the mode shape is scaled; the percentage does not" }, `${short(p)} % (energy ${short((p / 100) * state.energy.total)})`);
+    const text = `${short(p)} % (energy ${short((p / 100) * state.energy.total)})`;
+    return el("span", { title: "The energy depends on how the mode shape is scaled; the percentage does not" }, text);
   }
   return "none (no stiffness)";
 }
@@ -27,8 +30,11 @@ function energyRow(e) {
 /** Heading of a card, which leads to all its values. `users` says what a change affects. */
 function heading(title, text, users) {
   if (!canEdit()) return el("h2", { textContent: text });
-  return el("h2", { className: "with-action" }, text,
-    el("button", { type: "button", textContent: "Edit", title: `Change the values of ${withHash(title)}${users ? `, which ${users}` : ""}`, ariaLabel: `Edit ${withHash(title)}`, onclick: () => app.palette.open([cardCommand(title)]) }));
+  const name = withHash(title);
+  return el("h2", { className: "with-action" }, text, el("button", {
+    type: "button", textContent: "Edit", title: `Change the values of ${name}${users ? `, which ${users}` : ""}`, ariaLabel: `Edit ${name}`,
+    onclick: () => app.palette.open([cardCommand(title)]),
+  }));
 }
 
 /**
@@ -64,7 +70,8 @@ function propertyCard({ title, values }, materials, solved, choose, how) {
       const material = names.get(ply[1]) ?? `MID ${ply[1]}`;
       const before = new Map(solved).get(name);
       const cells = [name.slice(4), choose ? idButton(material, choose(`${name} MID`, Number(ply[1]))) : material, num(Number(ply[2])), ply[3]];
-      plies.push(el("tr", before !== undefined && before !== v ? { className: "changed", title: `Solved with ${before}` } : {}, ...cells.map((c) => el("td", {}, c))));
+      const changed = before !== undefined && before !== v;
+      plies.push(el("tr", changed ? { className: "changed", title: `Solved with ${before}` } : {}, ...cells.map((c) => el("td", {}, c))));
     }
     else rows.push([name, v]);
   }
@@ -119,6 +126,8 @@ export function showInfo() {
       ...(app.isDrawn(e) ? [] : [["Not drawn", "inside the model"]]),
     ]),
     ...cards,
-    ...(state.info.sweep?.energies === false ? [el("p", { textContent: "A saved sweep has no element values. They are there while the sweep itself is shown, from Python." })] : []),
+    ...(state.info.sweep?.energies === false ? [
+      el("p", { textContent: "A saved sweep has no element values. They are there while the sweep itself is shown, from Python." }),
+    ] : []),
   );
 }

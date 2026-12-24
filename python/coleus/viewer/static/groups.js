@@ -127,7 +127,11 @@ function groupRow(r) {
   const { members } = r, many = members.length > 1;
   const same = (key) => members.every((g) => g[key] === members[0][key]);
   const fill = el("div", { className: "fill" });
-  const slider = el("div", { className: "slider", tabIndex: 0, role: "slider", title: `${many ? `${r.name}: ${count(members.length, "property", "properties")}` : r.name}. Click to hide or show, drag for the opacity.`, ariaLabel: `Opacity of ${r.name}`, ariaValueMin: 0, ariaValueMax: 100 }, fill);
+  const what = many ? `${r.name}: ${count(members.length, "property", "properties")}` : r.name;
+  const slider = el("div", {
+    className: "slider", tabIndex: 0, role: "slider", title: `${what}. Click to hide or show, drag for the opacity.`,
+    ariaLabel: `Opacity of ${r.name}`, ariaValueMin: 0, ariaValueMax: 100,
+  }, fill);
   const color = el("input", { type: "color", title: many ? "Change color of all" : "Change color", ariaLabel: `Color of ${r.name}` });
   const value = el("span", { className: "value" });
   r.middle = el("span");
@@ -141,7 +145,10 @@ function groupRow(r) {
     };
     color.before(r.arrow);
   } else if (members[0].card && canEdit()) {
-    const edit = el("button", { type: "button", className: "edit", title: `Edit ${r.name}`, ariaLabel: `Edit ${r.name}`, onclick: () => app.palette.open([cardCommand(r.name.replace("#", ""))]) });
+    const edit = el("button", {
+      type: "button", className: "edit", title: `Edit ${r.name}`, ariaLabel: `Edit ${r.name}`,
+      onclick: () => app.palette.open([cardCommand(r.name.replace("#", ""))]),
+    });
     edit.innerHTML = '<svg viewBox="0 0 20 20" aria-hidden="true"><path d="m4 16 .8-3.6L13.5 3.7l2.8 2.8-8.7 8.7z"/></svg>';
     r.middle.before(edit);
   }

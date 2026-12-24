@@ -1,7 +1,7 @@
 // Panel for a sweep over one or two material properties: how every mode moves, and what is known about it.
 // A mode is followed by its shape. What belongs together was decided by `track_modes` in Rust.
 
-import { el, withHash } from "./common.js";
+import { el, short, themeColor, withHash } from "./common.js";
 import { RAMPS } from "./scene.js";
 
 const NS = "http://www.w3.org/2000/svg";
@@ -11,7 +11,6 @@ const svgEl = (tag, attributes = {}, text) => {
   if (text !== undefined) e.textContent = text;
   return e;
 };
-const short = (v) => Number(v.toPrecision(4)).toString();
 /** Errors below one in a million are only round-off. */
 const NEGLIGIBLE = 1e-6;
 /** A fraction as a percentage with two digits. */
@@ -95,10 +94,12 @@ export class SweepPanel {
     this.otherNote = el("p");
     this.tip = el("div", { id: "sweep-tip", hidden: true });
     document.body.append(this.tip);
+    const axes = () => segmented("sweep-axis", "Horizontal axis", [[0, `Along ${first.label}`], [1, `Along ${second.label}`]],
+      (v) => { this.axis = v; this.draw(); });
     this.root.replaceChildren(
       el("header", {}, el("strong", { textContent: `${this.axes.map((a) => a.name).join(" and ")} of ${cards}`, title: file }),
         ...this.sliders.map((s) => s.row),
-        ...(second ? [segmented("sweep-axis", "Horizontal axis", [[0, `Along ${first.label}`], [1, `Along ${second.label}`]], (v) => { this.axis = v; this.draw(); })] : [])),
+        ...(second ? [axes()] : [])),
       el("div", { className: "charts" },
         el("div", {}, this.lines, this.note),
         el("div", {}, segmented("sweep-side", "Second chart", [
@@ -156,7 +157,8 @@ export class SweepPanel {
     });
     const lost = !this.points[this.point].track.includes(this.wanted);
     this.note.textContent = lost
-      ? `Track ${this.names.get(this.wanted)} is not among the ${this.points[this.point].track.length} modes found here; mode ${this.mode + 1} is shown instead.`
+      ? `Track ${this.names.get(this.wanted)} is not among the ${this.points[this.point].track.length} modes found here; `
+        + `mode ${this.mode + 1} is shown instead.`
       : `Each line follows one mode shape, numbered as at ${this.at(this.nominal)}. Dashed: the shape changes a lot.`;
     this.drawLines();
     if (this.side === "sensitivity") this.drawSensitivity();
@@ -325,13 +327,16 @@ export class SweepPanel {
         `${what}\n${this.at(point)}`, () => this.moveTo([i, j]));
       if (point === this.point) present = cell;
       s.append(cell);
-      if (error && v === null) s.append(svgEl("circle", { cx: x + cw / 2, cy: y + ch / 2, r: 2.5, fill: "#e4e8ed", "pointer-events": "none" }));
+      if (error && v === null) s.append(svgEl("circle", { cx: x + cw / 2, cy: y + ch / 2, r: 2.5, fill: themeColor("text"), "pointer-events": "none" }));
     });
     present.classList.add("now");
     s.append(present); // above its neighbors
     for (let k = 0; k < n; k += every[0]) s.append(svgEl("text", { x: left + (k + 0.5) * cw, y: below + 14, "text-anchor": "middle" }, this.tick(0, k)));
-    for (let k = 0; second && k < rows; k += every[1]) s.append(svgEl("text", { x: left - 5, y: top + (rows - 0.5 - k) * ch + 4, "text-anchor": "end" }, this.tick(1, k)));
-    s.append(svgEl("text", { x: left + (w - left) / 2, y: below + 29, "text-anchor": "middle" }, second ? `${first.label}, with ${second.label} upwards` : first.label));
+    for (let k = 0; second && k < rows; k += every[1]) {
+      s.append(svgEl("text", { x: left - 5, y: top + (rows - 0.5 - k) * ch + 4, "text-anchor": "end" }, this.tick(1, k)));
+    }
+    const label = second ? `${first.label}, with ${second.label} upwards` : first.label;
+    s.append(svgEl("text", { x: left + (w - left) / 2, y: below + 29, "text-anchor": "middle" }, label));
     this.otherNote.textContent = exact ? `Worst mode, below ${Number((100 * NEGLIGIBLE).toPrecision(1))} % at every point. Dots: full solves.` : error
       ? `Worst mode, from ${percent(lo)} or less (dark) to ${percent(hi)} (bright). Dots: full solves.`
       : `Track ${this.names.get(this.wanted)}, from ${short(lo)} Hz (dark) to ${short(hi)} Hz (bright).`;
@@ -365,7 +370,10 @@ export class SweepPanel {
     values.forEach((v, mode) => {
       const on = mode === this.mode;
       const y = top + mode * row;
-      if (mode % every === 0 || on) s.append(svgEl("text", { x: left - 6, y: y + row / 2 + 4, "text-anchor": "end", class: on ? "on" : "" }, this.names.get(track[mode])));
+      if (mode % every === 0 || on) {
+        const at = { x: left - 6, y: y + row / 2 + 4, "text-anchor": "end", class: on ? "on" : "" };
+        s.append(svgEl("text", at, this.names.get(track[mode])));
+      }
       const text = v === null ? "unknown" : percent(v);
       const width = Math.max(1, ((right - left) * Math.abs(v ?? 0)) / max);
       s.append(svgEl("rect", { class: `bar${v < 0 ? " falls" : ""}${on ? " on" : ""}`, x: left, y: y + row * 0.15, width, height: row * 0.7 }));

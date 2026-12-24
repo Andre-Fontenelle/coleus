@@ -3,7 +3,7 @@
 
 import * as THREE from "three";
 import { dropChecks, loadChecks, showChecks, showMarks } from "./checks.js";
-import { $, checked, count, el, frequency, runName, short } from "./common.js";
+import { $, checked, count, el, frequency, short } from "./common.js";
 import { NONE, getJson, loadEnergy, loadMesh, loadMode, postJson, sameMesh } from "./data.js";
 import {
   NEW_MATERIALS, NEW_PROPERTIES, addOptions, assignCommand, cardCommand, elementOptions, materialOptions, propertyOptions, settingOptions,
@@ -12,17 +12,15 @@ import { makeGroups, regroup, showGroups, showShares, toggleAll } from "./groups
 import { copyChanges, markLines, markRow, showHistory, step } from "./history.js";
 import { showInfo } from "./info.js";
 import { drawLabels, labels, point } from "./labels.js";
+import { coloring, colorModel, showLegend } from "./legend.js";
 import { createPalette, describeKeys } from "./palette.js";
-import { dropLines, runColor, runLines } from "./nodal.js";
+import { dropLines } from "./nodal.js";
 import { PERIOD, PICTURE_OPTIONS, copyImage, saveGif } from "./pictures.js";
 import { showProgress } from "./progress.js";
-import { COLOR, FLAT, NODAL, RAMPS, STYLE } from "./scene.js";
 import {
   app, canEdit, canSolve, current, energyUsable, hasEnergies, isDrawnMode, isRigid, isSolved, isSolving, isUnstable, state, view,
 } from "./state.js";
 
-/** Components below this fraction of the mode's peak are round-off. */
-const NEGLIGIBLE = 1e-6;
 /** The panels between the sidebar and the view. At most one is open. */
 const PANELS = ["history", "overview", "checks"];
 let dirty = true;
@@ -353,86 +351,21 @@ function openPanel(name) {
 
 const togglePanel = (name) => openPanel($(name).hidden ? name : null);
 
-// ---- color and legend -----------------------------------------------------------------------
+// ---- color --------------------------------------------------------------------------------
 
+/** Colors the model by what is chosen, and brings all that depends on it in line. */
 function applyColor() {
-  const u = view.uniforms;
-  const choice = $("color").value;
-  const { shape, energy } = state;
-  const signed = ["0", "1", "2"].includes(choice);
+  const choice = $("color").value, signed = ["0", "1", "2"].includes(choice);
   // Magnitude and strain energy are never negative, so the other styles have no use there.
   for (const input of document.querySelectorAll('input[name="style"]')) input.disabled = !signed;
   $("style").hidden = choice === "group";
   if (!signed) document.querySelector('input[name="style"][value="gradient"]').checked = true;
-  const style = STYLE[checked("style").toUpperCase()];
-  u.uStyle.value = style;
-
-  const legend = [];
-  if (choice === "group" || !shape) {
-    u.uColorMode.value = COLOR.GROUP;
-  } else if (choice === "energy") {
-    const usable = energyUsable();
-    u.uColorMode.value = COLOR.ENERGY;
-    u.uRange.value = usable ? energy.max : 0;
-    view.setEnergy(usable ? energy.percent : null);
-    const title = el("div", { className: "with-action" }, el("strong", { textContent: "Strain energy" }));
-    if (usable) {
-      title.append(el("button", { type: "button", id: "find-element", title: "Select the element with the highest strain energy in this mode, and zoom in on it", onclick: findElement },
-        el("span", { textContent: "Find element" })));
-    }
-    legend.push(title);
-    if (isRigid()) legend.push(el("p", { textContent: "Not meaningful for a rigid-body mode." }));
-    else if (isUnstable()) legend.push(el("p", { textContent: "Not defined for an unstable mode." }));
-    else if (!energy) legend.push(el("p", { textContent: "Computing…" }));
-    else {
-      legend.push(bar(RAMPS.sequential), ticks("0 %", `${short(energy.max)} %`), swatch(FLAT.neutral, "No strain energy"));
-    }
-  } else {
-    const component = Number(choice);
-    const [low, high] = [-shape.lowest[component], shape.highest[component]];
-    const max = Math.max(low, high) < NEGLIGIBLE ? 0 : Math.max(low, high);
-    const text = (v) => short(v * shape.peak);
-    // Half a cycle later every grid has moved the other way, so both signs reach the larger peak.
-    const [up, down] = checked("shape") === "animated" ? [max, max] : [high, low];
-    u.uColorMode.value = COLOR.DISPLACEMENT;
-    u.uComponent.value = component;
-    u.uRange.value = max;
-    legend.push(el("strong", { textContent: $("color").selectedOptions[0].textContent }));
-    const solves = runLines();
-    view.setNodalLines(solves ? runColor(solves.shown) : NODAL.line, solves?.lines.map((l) => ({ color: runColor(l.run), shape: l.shape })) ?? [], component);
-    if (solves) {
-      const row = (run, i) => {
-        const [f, ...flags] = [run.frequencies, run.rigid, run.unstable].map((of) => of[state.subcase][i]);
-        const text = frequency(f, ...flags, " Hz");
-        return swatch(runColor(run), `${runName(run)}: mode ${i + 1}, ${flags.some(Boolean) ? text.toLowerCase() : text}`);
-      };
-      legend.push(el("div", { textContent: "Nodal lines (wide: the solve shown)" }), ...[{ run: solves.shown, mode: state.mode }, ...solves.lines].sort((a, b) => a.run.number - b.run.number).map((l) => row(l.run, l.mode)));
-      if (solves.missing.length) legend.push(el("p", { textContent: `Without a line: ${solves.missing.map(({ run, why }) => `${runName(run).toLowerCase()} (${why})`).join(", ")}` }));
-    } else if (max === 0) legend.push(el("p", { textContent: "Zero in this mode." }));
-    else if (style === STYLE.NODAL) {
-      legend.push(swatch(NODAL.line, "Nodal line (zero displacement)"));
-      if (Math.min(low, high) < NEGLIGIBLE) legend.push(el("p", { textContent: "It does not change sign in this mode." }));
-    } else if (style === STYLE.FLAT) legend.push(swatch(FLAT.positive, `Positive, up to ${text(up)}`), swatch(FLAT.negative, `Negative, down to ${text(-down)}`));
-    else if (signed) legend.push(bar(RAMPS.diverging), ticks(text(-max), "0", text(max)));
-    else legend.push(bar(RAMPS.sequential), ticks("0", text(max)));
-  }
-  $("legend").replaceChildren(...legend);
-  $("legend").hidden = legend.length === 0;
+  const colors = coloring();
+  colorModel(colors);
+  showLegend(colors);
   markLines();
   showShares();
   redraw();
-}
-
-function bar(data) {
-  const c = el("canvas", { width: 256, height: 1 });
-  c.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(data), 256, 1), 0, 0);
-  return c;
-}
-const ticks = (...values) => el("div", { className: "ticks" }, ...values.map((v) => el("span", { textContent: v })));
-function swatch(color, text) {
-  const s = el("span", { className: "swatch" });
-  s.style.background = color;
-  return el("div", {}, s, text);
 }
 
 // ---- selection -----------------------------------------------------------------------------
@@ -641,7 +574,23 @@ function flyTo({ element: e, grid }) {
 const AXES = [
   ["X", [1, 0, 0], "#e8706a"], ["Y", [0, 1, 0], "#7fc97f"], ["Z", [0, 0, 1], "#6fa8dc"],
 ];
+const ISOMETRIC = [1, -1, 1];
 const gizmo = [];
+
+/** Turns the camera to look from `direction`. */
+function lookFrom(direction) {
+  flight = null;
+  view.view(direction);
+  relabel();
+}
+
+function fitModel() {
+  if (!state.mesh) return;
+  flight = null;
+  view.fit();
+  relabel();
+}
+
 {
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
   $("gizmo").append(svg);
@@ -655,7 +604,7 @@ const gizmo = [];
       const direction = axis.map((v) => v * sign);
       const button = el("button", {
         type: "button", textContent: sign > 0 ? name : "", title: `View from ${label}`, ariaLabel: `View from ${label}`,
-        onclick: () => { flight = null; view.view(direction); relabel(); },
+        onclick: () => lookFrom(direction),
       });
       button.style.background = color;
       if (sign < 0) button.style.opacity = 0.55;
@@ -665,8 +614,8 @@ const gizmo = [];
   }
   const button = (textContent, title, onclick) => el("button", { type: "button", textContent, title, onclick });
   $("gizmo").append(el("div", {},
-    button("Iso", "Isometric view", () => { flight = null; view.view([1, -1, 1]); relabel(); }),
-    button("Fit", "Fit the model in the window", () => { if (state.mesh) { flight = null; view.fit(); relabel(); } })));
+    button("Iso", "Isometric view", () => lookFrom(ISOMETRIC)),
+    button("Fit", "Fit the model in the window", fitModel)));
 }
 
 function drawGizmo() {
@@ -751,7 +700,10 @@ $("grid-labels").onchange = $("element-labels").onchange = relabel;
 $("toggle-all").onclick = () => { if (state.mesh) toggleAll(); };
 $("copy-image").onclick = () => { if (state.mesh) makePicture(copyImage); };
 $("save-gif").onclick = () => { if (state.shape) makePicture(saveGif); };
-for (const [name, handler] of [["shape", () => { applyColor(); relabel(); }], ["style", applyColor], ["grouping", showGroups], ["mass", () => { showOverview(); markMode(); }]]) {
+const CHOICES = {
+  shape: () => { applyColor(); relabel(); }, style: applyColor, grouping: showGroups, mass: () => { showOverview(); markMode(); },
+};
+for (const [name, handler] of Object.entries(CHOICES)) {
   for (const input of document.querySelectorAll(`input[name="${name}"]`)) input.onchange = handler;
 }
 view.controls.addEventListener("change", relabel);
@@ -776,17 +728,12 @@ function toggleControls(hide = !$("controls").hidden) {
 }
 
 const hasMesh = () => state.mesh !== null, hasShape = () => state.shape !== null;
-const lookFrom = (direction) => { flight = null; view.view(direction); relabel(); };
 
 /** The command palette, once it is made from the commands below. */
 let palette = null;
 
-/** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
-const COMMANDS = [
-  {
-    title: () => (isSolving() ? "Cancel solving" : "Solve for modes (SOL 103)"), words: "run analysis sol 103 normal modes eigenvalues frequencies solver",
-    available: () => hasMesh() && (isSolving() || canSolve()), run: () => (isSolving() ? cancelSolve() : solve()),
-  },
+/** The commands that change what is solved. */
+const EDITING = [
   {
     title: "Solve settings", words: "solution parameters param eigrl modes frequency wtmass coupmass autospc k6rot grdpnt title",
     available: () => hasMesh() && Boolean(state.info?.model.deck), options: settingOptions,
@@ -815,30 +762,65 @@ const COMMANDS = [
     title: "Add material", words: "new create copy mat1 mat8 mid", prompt: "Kind of material, or one to copy",
     available: () => canEdit(), options: () => addOptions(NEW_MATERIALS, state.info.model.materials, () => findCommand("Edit material")),
   },
-  ...["Solve settings", "Edit property", "Edit material", "Edit element", "Assign property", "Add property", "Add material"].map((title) => ({
-    title, words: "parameters param eigrl", available: () => hasMesh() && Boolean(state.info?.model.error),
+];
+
+/** What the palette offers. Add `keys` to any of these to give it a keyboard shortcut: see palette.js. */
+const COMMANDS = [
+  {
+    title: () => (isSolving() ? "Cancel solving" : "Solve for modes (SOL 103)"), words: "run analysis sol 103 normal modes eigenvalues frequencies solver",
+    available: () => hasMesh() && (isSolving() || canSolve()), run: () => (isSolving() ? cancelSolve() : solve()),
+  },
+  ...EDITING,
+  // Without a deck that can be solved they say why, in place of doing it.
+  ...EDITING.map(({ title, words }) => ({
+    title, words, available: () => hasMesh() && Boolean(state.info?.model.error),
     run: () => showError(new Error(`This cannot be solved: ${state.info.model.error}`)),
   })),
-  { title: "Undo last change", words: "revert back", keys: "Mod+Z", detail: () => state.info.model.undo ?? "", available: () => canEdit() && state.info.model.undo !== null, run: () => step(true) },
-  { title: "Redo", words: "again", keys: "Mod+Shift+Z", detail: () => state.info.model.redo ?? "", available: () => canEdit() && state.info.model.redo !== null, run: () => step(false) },
-  { title: () => ($("history").hidden ? "Changes and solves" : "Close changes and solves"), words: "history list compare mac frequencies nominal modified revert", available: () => canEdit(), run: () => togglePanel("history") },
+  {
+    title: "Undo last change", words: "revert back", keys: "Mod+Z", detail: () => state.info.model.undo ?? "",
+    available: () => canEdit() && state.info.model.undo !== null, run: () => step(true),
+  },
+  {
+    title: "Redo", words: "again", keys: "Mod+Shift+Z", detail: () => state.info.model.redo ?? "",
+    available: () => canEdit() && state.info.model.redo !== null, run: () => step(false),
+  },
+  {
+    title: () => ($("history").hidden ? "Changes and solves" : "Close changes and solves"),
+    words: "history list compare mac frequencies nominal modified revert", available: () => canEdit(), run: () => togglePanel("history"),
+  },
   { title: "Copy changes", words: "export python settings edits", available: () => canEdit() && state.info.model.changes.length > 0, run: copyChanges },
-  { title: "Reload file", words: "read again open bdf refresh", available: () => hasMesh() && !isSolving() && Boolean(state.info?.model.can_reload), run: reloadFile },
-  { title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass", available: () => hasMesh() && isSolved() && !state.sweep, run: () => togglePanel("overview") },
-  { title: () => ($("checks").hidden ? "Model checks" : "Close model checks"), words: "warnings problems autospc total mass center of gravity inertia matrix", available: () => hasMesh() && !state.sweep, run: () => togglePanel("checks") },
-  { title: "Find element with the highest strain energy", words: "maximum peak", available: () => hasShape() && hasEnergies() && !isRigid() && !isUnstable(), run: findHighestEnergy },
-  { title: "Next mode", keys: "Mod+ArrowRight", available: () => state.info !== null && state.mode < current().frequencies.length - 1, run: () => setMode(state.mode + 1) },
+  {
+    title: "Reload file", words: "read again open bdf refresh",
+    available: () => hasMesh() && !isSolving() && Boolean(state.info?.model.can_reload), run: reloadFile,
+  },
+  {
+    title: () => ($("overview").hidden ? "Mode overview" : "Close mode overview"), words: "table frequencies effective mass",
+    available: () => hasMesh() && isSolved() && !state.sweep, run: () => togglePanel("overview"),
+  },
+  {
+    title: () => ($("checks").hidden ? "Model checks" : "Close model checks"),
+    words: "warnings problems autospc total mass center of gravity inertia matrix",
+    available: () => hasMesh() && !state.sweep, run: () => togglePanel("checks"),
+  },
+  {
+    title: "Find element with the highest strain energy", words: "maximum peak",
+    available: () => hasShape() && hasEnergies() && !isRigid() && !isUnstable(), run: findHighestEnergy,
+  },
+  {
+    title: "Next mode", keys: "Mod+ArrowRight",
+    available: () => state.info !== null && state.mode < current().frequencies.length - 1, run: () => setMode(state.mode + 1),
+  },
   { title: "Previous mode", keys: "Mod+ArrowLeft", available: () => state.info !== null && state.mode > 0, run: () => setMode(state.mode - 1) },
   { title: () => (state.cut.on ? "Turn off section cut" : "Section cut"), words: "plane slice clip inside", available: hasMesh, run: () => toggleCut() },
   { title: "Copy image", words: "screenshot picture clipboard png", available: hasMesh, run: () => makePicture(copyImage) },
   { title: "Save GIF", words: "animation export download", available: () => hasShape() && !$("save-gif").disabled, run: () => makePicture(saveGif) },
   { title: "Picture options", words: "caption background image gif", available: hasMesh, options: PICTURE_OPTIONS },
   { title: () => ($("controls").hidden ? "Show the sidebar" : "Hide the sidebar"), words: "controls collapse", run: () => toggleControls() },
-  { title: "Fit the model in the window", words: "view zoom reset", available: hasMesh, run: () => { flight = null; view.fit(); relabel(); } },
+  { title: "Fit the model in the window", words: "view zoom reset", available: hasMesh, run: fitModel },
   {
     title: "Change view angle", words: "camera orientation isometric standard views +x -x +y -y +z -z", available: hasMesh,
     options: [
-      { title: "Isometric", run: () => lookFrom([1, -1, 1]) },
+      { title: "Isometric", run: () => lookFrom(ISOMETRIC) },
       ...AXES.flatMap(([name, axis]) => [1, -1].map((sign) => (
         { title: `From ${sign > 0 ? "+" : "−"}${name}`, words: `${sign > 0 ? "+" : "-"}${name}`, run: () => lookFrom(axis.map((v) => v * sign)) }))),
     ],
@@ -877,7 +859,10 @@ function searchNumber(typed) {
   found.push(...matchingCards(typed));
   const mode = Number(/^\s*(?:mode\s*)?#?(\d+)\s*$/i.exec(typed)?.[1]) - 1;
   const { frequencies, rigid, unstable } = current();
-  if (mode in frequencies) found.push({ title: `Mode ${mode + 1}`, detail: rigid[mode] ? "Rigid body" : unstable[mode] ? "Unstable" : `${short(frequencies[mode])} Hz`, run: () => setMode(mode) });
+  if (mode in frequencies) {
+    const detail = rigid[mode] ? "Rigid body" : unstable[mode] ? "Unstable" : `${short(frequencies[mode])} Hz`;
+    found.push({ title: `Mode ${mode + 1}`, detail, run: () => setMode(mode) });
+  }
   return found;
 }
 
@@ -894,7 +879,8 @@ function searchNumber(typed) {
 }
 
 Object.assign(app, {
-  applyColor, catchUp, changeSettings, drawModel, goTo, isDrawn, matches, palette, redraw, relabel, select, setMode, showError, showModel, solve, takeInfo,
+  applyColor, catchUp, changeSettings, drawModel, findElement, goTo, isDrawn, matches, palette, redraw, relabel, select, setMode,
+  showError, showModel, solve, takeInfo,
 });
 
 view.framing = framing;

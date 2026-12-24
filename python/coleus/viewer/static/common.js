@@ -12,6 +12,7 @@ export const checked = (name) => document.querySelector(`input[name="${name}"]:c
 export const num = (v) => (Number.isInteger(v) && Math.abs(v) < 2 ** 32 ? String(v) : String(Number(v.toPrecision(7))));
 /** Like `num`, but always with an exponent, as moduli and stiffnesses usually are written. */
 export const scientific = (v) => (v === 0 ? "0" : Number(v.toPrecision(7)).toExponential());
+/** Four digits, without zeros at the end. */
 export const short = (v) => (v === 0 ? "0" : Number(v.toPrecision(4)).toString());
 /** Four digits, also if the last ones are zeros, so that numbers below each other can be compared. */
 const fourDigits = (v) => (v === 0 || Number(v.toPrecision(4)) >= 1e4 ? short(v) : v.toPrecision(4));
@@ -24,6 +25,12 @@ export function changeInPercent(now, before) {
   const change = 100 * (now / before - 1), size = Math.abs(change);
   if (size < NO_CHANGE) return "0 %";
   return `${change > 0 ? "+" : "−"}${size < 1 ? size.toPrecision(2) : size.toFixed(1)} %`;
+}
+const themeColors = new Map();
+/** One of the colors at the top of style.css, for what is drawn on a canvas. */
+export function themeColor(name) {
+  if (!themeColors.has(name)) themeColors.set(name, getComputedStyle(document.documentElement).getPropertyValue(`--${name}`).trim());
+  return themeColors.get(name);
 }
 /** "1 grid" or "1,200 grids". */
 export const count = (n, one, many = `${one}s`) => `${n.toLocaleString("en-US")} ${n === 1 ? one : many}`;

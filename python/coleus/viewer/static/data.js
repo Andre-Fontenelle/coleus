@@ -20,7 +20,10 @@ async function request(url, options) {
 const at = (url, revision) => (revision ? `${url}${url.includes("?") ? "&" : "?"}revision=${revision}` : url);
 
 export const getJson = async (url, revision) => connected((await request(at(url, revision))).json());
-export const postJson = async (url, body, revision) => connected((await request(at(url, revision), { method: "POST", body: body && JSON.stringify(body) })).json());
+export async function postJson(url, body, revision) {
+  const answer = await request(at(url, revision), { method: "POST", body: body && JSON.stringify(body) });
+  return connected(answer.json());
+}
 const getBuffer = async (url, revision) => connected((await request(at(url, revision))).arrayBuffer());
 
 /** Whether two meshes from `loadMesh` are the same in every number. */

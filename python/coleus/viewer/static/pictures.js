@@ -15,7 +15,10 @@ const GIF_SIZE = 1200; // pixels, of the longer side at most
 
 /** What pictures have besides the view. */
 const options = { caption: true, dark: false };
-export const PICTURE_OPTIONS = [["Caption", "caption", "title text model mode frequency"], ["Dark background", "dark", "transparent white black"]].map(([title, key, words]) => (
+export const PICTURE_OPTIONS = [
+  ["Caption", "caption", "title text model mode frequency"],
+  ["Dark background", "dark", "transparent white black"],
+].map(([title, key, words]) => (
   { title, words, stay: true, detail: () => (options[key] ? "On" : "Off"), run: () => { options[key] = !options[key]; } }));
 
 /** The name of the model's file, without its extension. */
@@ -24,7 +27,11 @@ const modelName = () => (state.info.sweep?.file || state.info.model.file).replac
 /** Such as "wing-mode-3.png". */
 function fileName(extension) {
   const { subcases } = state.info;
-  const parts = [modelName() || current().title || "model", ...(isSolved() ? [...(subcases.length > 1 ? [state.sweep ? current().id : `subcase-${current().id}`] : []), `mode-${state.mode + 1}`] : [])];
+  const parts = [modelName() || current().title || "model"];
+  if (isSolved()) {
+    if (subcases.length > 1) parts.push(state.sweep ? current().id : `subcase-${current().id}`);
+    parts.push(`mode-${state.mode + 1}`);
+  }
   return `${parts.join("-").replace(/[^\p{L}\p{N}._-]+/gu, "-")}.${extension}`;
 }
 
@@ -45,7 +52,9 @@ export function caption() {
 
 /** `compose` with the legend and what `options` add. */
 function draw(ctx, legend, scale) {
-  compose(ctx, [view.canvas, $("labels")], legend, scale, { background: options.dark ? getComputedStyle(document.body).backgroundColor : null, caption: options.caption ? caption() : [] });
+  compose(ctx, [view.canvas, $("labels")], legend, scale, {
+    background: options.dark ? getComputedStyle(document.body).backgroundColor : null, caption: options.caption ? caption() : [],
+  });
 }
 
 /** Shows `text` on a button, and its own text again after a while if `done`. */

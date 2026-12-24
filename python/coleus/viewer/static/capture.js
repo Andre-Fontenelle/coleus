@@ -1,5 +1,7 @@
 // Pictures of the view: the model, its labels and the legend, on a transparent background.
 
+import { themeColor } from "./common.js";
+
 /** The legend as `{ image, x, y, width, height }` in CSS pixels of `container`; null if it is hidden. */
 export function drawLegend(legend, container, scale) {
   if (legend.hidden) return null;
@@ -59,15 +61,15 @@ function drawCaption(ctx, lines, scale) {
   const box = Math.min(room, Math.max(...widths) + 24);
   ctx.beginPath();
   ctx.roundRect(12.5, 12.5, box - 1, 17 * lines.length + 13, 7);
-  ctx.fillStyle = "#1b2129";
+  ctx.fillStyle = themeColor("panel");
   ctx.fill();
-  ctx.strokeStyle = "#303945";
+  ctx.strokeStyle = themeColor("line");
   ctx.lineWidth = 1;
   ctx.stroke();
   ctx.textAlign = "left";
   lines.forEach((line, i) => {
     ctx.font = font(i);
-    ctx.fillStyle = i ? "#b4bec9" : "#e4e8ed";
+    ctx.fillStyle = i ? "#b4bec9" : themeColor("text");
     ctx.fillText(line, 24, 31 + 17 * i, box - 24); // squeezed if it is too long
   });
   ctx.restore();

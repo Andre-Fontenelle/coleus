@@ -1,6 +1,6 @@
 // The panel with the model checks, and the marks on the model that belong to it.
 
-import { $, count, el, list, num } from "./common.js";
+import { $, count, el, list, num, themeColor } from "./common.js";
 import { getJson } from "./data.js";
 import { cardCommand } from "./editing.js";
 import { inWindow, point } from "./labels.js";
@@ -54,7 +54,9 @@ function withLinks(text) {
     const [whole, word, first, , id] = m;
     const kind = first ? "element" : word ?? "grid", at = m.index + whole.length - id.length;
     const [hit] = app.matches(`${kind} ${id}`) ?? [];
-    const card = canEdit() && (kind === "material" ? materials.find((t) => t.endsWith(` ${id}`)) : [...properties, ...materials].find((t) => t === `${kind.toUpperCase()} ${id}`));
+    const named = () => (kind === "material" ? materials.find((t) => t.endsWith(` ${id}`))
+      : [...properties, ...materials].find((t) => t === `${kind.toUpperCase()} ${id}`));
+    const card = canEdit() && named();
     if (!hit && !card) continue;
     const link = hit ? { title: `Select ${hit.name} and zoom in on it`, onclick: () => app.goTo(hit.hit) }
       : { title: `Show the values of ${card}`, onclick: () => app.palette.open([cardCommand(card)]) };
@@ -78,13 +80,16 @@ export function showChecks() {
   const group = ([directions, ids]) => {
     const input = el("input", { type: "checkbox", checked: marked.has(directions), title: "Mark these grids on the model" });
     input.onchange = () => { marked[input.checked ? "add" : "delete"](directions); showMarks(); };
-    const name = directions === "" ? "Scalar points" : directions === UNCONNECTED ? "Mark on the model" : [...directions].map((d) => (d < 4 ? `T${d}` : `R${d - 3}`)).join(" ");
+    const name = directions === "" ? "Scalar points" : directions === UNCONNECTED ? "Mark on the model"
+      : [...directions].map((d) => (d < 4 ? `T${d}` : `R${d - 3}`)).join(" ");
     const number = count(ids.length, directions === "" ? "point" : "grid");
     const row = directions === "" ? el("label", {}, el("span", { textContent: name }), number)
       : el("label", {}, input, el("span", { textContent: name }), number);
     const loose = isLoose([directions]) || directions === UNCONNECTED;
-    const links = !loose ? [] : ids.slice(0, MAX_LINKS).map((id) => (directions === "" ? el("span", { textContent: ` ${id} ` })
-      : el("button", { type: "button", textContent: id, title: `Select grid ${id} and zoom in on it`, onclick: () => app.goTo({ grid: state.mesh.gridIndex.get(id) }) })));
+    const link = (id) => (directions === "" ? el("span", { textContent: ` ${id} ` }) : el("button", {
+      type: "button", textContent: id, title: `Select grid ${id} and zoom in on it`, onclick: () => app.goTo({ grid: state.mesh.gridIndex.get(id) }),
+    }));
+    const links = loose ? ids.slice(0, MAX_LINKS).map(link) : [];
     if (loose && ids.length > MAX_LINKS) links.push(` and ${ids.length - MAX_LINKS} more`);
     return el("li", { className: loose ? "" : "usual" }, row, ...links);
   };
@@ -175,7 +180,7 @@ export function drawCg(ctx) {
     ctx.beginPath();
     ctx.moveTo(x, y);
     ctx.arc(x, y, r, (quarter * Math.PI) / 2, ((quarter + 1) * Math.PI) / 2);
-    ctx.fillStyle = quarter % 2 ? "#ffffff" : "#12161c";
+    ctx.fillStyle = quarter % 2 ? "#ffffff" : themeColor("bg");
     ctx.fill();
   }
   ctx.beginPath();

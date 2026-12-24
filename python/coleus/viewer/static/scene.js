@@ -1,6 +1,6 @@
-// WebGL scene. Vertex buffers hold only grid and element indices and never change after a mesh
-// is loaded: positions, mode shape, group colors and energies are textures the shaders look up,
-// so amplitude, animation and coloring only change uniforms. Picking draws the same geometry
+// WebGL scene. Vertex buffers hold only grid and element indices, and stay as they are after a mesh is
+// loaded, apart from those of the faces where a section plane cuts solids. Positions, mode shapes, looks
+// and energies are textures the shaders look up, so amplitude and animation only change uniforms. Picking draws the same geometry
 // with the same vertex shaders into an ID buffer, so it always matches the shape on screen.
 
 import * as THREE from "three";
@@ -347,7 +347,8 @@ export class SceneView {
       uSequential: { value: rampTexture(RAMPS.sequential) }, uDiverging: { value: rampTexture(RAMPS.diverging) },
       uPositive: { value: c(FLAT.positive) }, uNegative: { value: c(FLAT.negative) }, uNeutral: { value: c(FLAT.neutral) },
       uNodalLine: { value: c(NODAL.line) }, uNodalModel: { value: c(NODAL.model) },
-      uCut: { value: new THREE.Vector4(0, 0, 0, 1) }, uSelected: { value: NONE }, uSelectedCenter: { value: new THREE.Vector3() }, uSelectedGrid: { value: NONE }, uShowGrids: { value: false }, uOpaqueOnly: { value: false }, uEdges: { value: true },
+      uCut: { value: new THREE.Vector4(0, 0, 0, 1) }, uSelected: { value: NONE }, uSelectedCenter: { value: new THREE.Vector3() },
+      uSelectedGrid: { value: NONE }, uShowGrids: { value: false }, uOpaqueOnly: { value: false }, uEdges: { value: true },
     };
     this.resize();
   }

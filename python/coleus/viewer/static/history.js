@@ -28,7 +28,8 @@ function describe(change) {
     const suits = (t, pid) => of[t.split(" ")[0]].includes(of[change.family][0]) && Number(t.split(" ")[1]) === pid;
     const property = (pid) => withHash(properties.find((t) => suits(t, pid)) ?? `PID ${pid}`);
     const more = change.was.length > 3 ? ` and ${change.was.length - 3} more` : "";
-    return { name: `Property of ${count(change.elements, "element")}`, now: property(change.value), file: change.was.slice(0, 3).map(property).join(", ") + more };
+    const file = change.was.slice(0, 3).map(property).join(", ") + more;
+    return { name: `Property of ${count(change.elements, "element")}`, now: property(change.value), file };
   }
   const value = (v) => (v === null ? "blank" : cardNumber(change.card, change.name, v));
   return { name: `${withHash(change.card)} ${change.name}`, now: value(change.value), file: value(change.file) };
@@ -79,16 +80,19 @@ export async function copyChanges() {
 
 /** The first of the elements that got another property, to find them on the model. */
 function elementLinks({ elements, first }) {
-  const links = first.map((title) => button(`#${title.split(" ")[1]}`, `Select ${withHash(title)} and zoom in on it`, () => app.goTo(app.matches(title)[0].hit)));
-  return el("div", { className: "elements" }, el("span", {}, ...links.flatMap((link, i) => (i ? [", ", link] : [link])), elements > first.length ? ` and ${(elements - first.length).toLocaleString("en-US")} more` : ""));
+  const link = (title) => button(`#${title.split(" ")[1]}`, `Select ${withHash(title)} and zoom in on it`, () => app.goTo(app.matches(title)[0].hit));
+  const more = elements > first.length ? ` and ${(elements - first.length).toLocaleString("en-US")} more` : "";
+  return el("div", {}, el("span", {}, ...first.flatMap((title, i) => (i ? [", ", link(title)] : [link(title)])), more));
 }
 
 function changeRow(change) {
   const { name, now, file } = describe(change);
-  const title = change.card && canEdit() ? button(name, `Show the values of ${withHash(change.card)}`, () => app.palette.open([cardCommand(change.card)])) : el("span", { textContent: name });
+  const title = change.card && canEdit()
+    ? button(name, `Show the values of ${withHash(change.card)}`, () => app.palette.open([cardCommand(change.card)])) : el("span", { textContent: name });
+  const [undo, what] = change.new ? ["Remove", "Remove this card"] : ["Reset", "Go back to the value of the file"];
   return el("li", {}, el("div", {}, title, el("span", { className: "now", textContent: now })), ...(change.elements ? [elementLinks(change)] : []),
     el("div", { className: "file" }, el("span", { textContent: file === undefined ? "" : `file: ${file}` }),
-      button(change.new ? "Remove" : "Reset", change.new ? "Remove this card" : "Go back to the value of the file", attempt(() => reset(change)), { ariaLabel: `${change.new ? "Remove" : "Reset"} ${name}` })));
+      button(undo, what, attempt(() => reset(change)), { ariaLabel: `${undo} ${name}` })));
 }
 
 // ---- solves ----------------------------------------------------------------------------------
@@ -112,10 +116,13 @@ function runRow(run) {
   const { stale } = state.info.model, i = state.subcase;
   const first = run.frequencies[i]?.findIndex((f, k) => !run.rigid[i][k]) ?? -1;
   const here = run.shown && !stale;
-  const row = button("", here ? "The model as it is now" : `Go back to the model as it was solved here${run.kept ? "" : "; its results were dropped to save memory, so solve it again to see them"}`,
+  const dropped = run.kept ? "" : "; its results were dropped to save memory, so solve it again to see them";
+  const lowest = first < 0 ? "" : frequency(run.frequencies[i][first], false, run.unstable[i][first], " Hz");
+  const row = button("", here ? "The model as it is now" : `Go back to the model as it was solved here${dropped}`,
     attempt(() => goToRun(run)), { disabled: isSolving(), className: ["run", run.nominal ? "nominal" : "", run.shown ? "shown" : ""].join(" ") });
   row.dataset.number = run.number;
-  row.append(el("strong", {}, el("span", { className: "swatch", hidden: true }), runName(run)), el("span", { className: "first", textContent: first < 0 ? "" : frequency(run.frequencies[i][first], false, run.unstable[i][first], " Hz"), title: "Lowest frequency, without rigid-body modes" }),
+  row.append(el("strong", {}, el("span", { className: "swatch", hidden: true }), runName(run)),
+    el("span", { className: "first", textContent: lowest, title: "Lowest frequency, without rigid-body modes" }),
     el("span", { className: "text", textContent: runText(run) }));
   if (run.shown) row.setAttribute("aria-current", "true");
   return el("li", {}, row);
@@ -146,15 +153,20 @@ async function showComparison() {
     const f = c.frequencies[i], before = c.reference_frequencies[m.match], rigid = c.reference_rigid[m.match], alike = m.mac >= ALIKE;
     const change = c.rigid[i] || rigid || !(before > 0) || !(f > 0) ? "" : changeInPercent(f, before);
     const className = alike ? "" : "unlike", title = alike ? "" : "The shapes are not much alike, so this is probably another mode";
-    return [String(m.match + 1), frequency(before, rigid, c.reference_unstable[m.match]), change, m.mac.toFixed(2)].map((textContent) => el("td", { textContent, className, title }));
+    return [String(m.match + 1), frequency(before, rigid, c.reference_unstable[m.match]), change, m.mac.toFixed(2)]
+      .map((textContent) => el("td", { textContent, className, title }));
   };
+  const note = alone ? "Later solves are compared with this one." : c.known ? ""
+    : "The shapes were dropped to save memory, so these cannot be compared any more.";
+  const columns = ["Mode", "Hz", ...(alone ? [] : [c.nominal ? "Nominal" : `Solve ${c.reference}`, "Hz", "Change", "MAC"])];
+  const head = (textContent) => el("th", { textContent, title: textContent === "MAC" ? "How alike the shapes are, from 0 to 1" : "" });
+  const row = (m, i) => el("tr", { onclick: () => app.setMode(i) },
+    el("td", {}, button(String(i + 1), "", null, { ariaLabel: `Show mode ${i + 1}` })),
+    el("td", { textContent: frequency(c.frequencies[i], c.rigid[i], c.unstable[i]) }), ...cells(m, i));
   box.replaceChildren(
     el("h2", { textContent: heading }),
-    ...(alone ? [el("p", { textContent: "Later solves are compared with this one." })] : c.known ? [] : [el("p", { textContent: "The shapes were dropped to save memory, so these cannot be compared any more." })]),
-    el("table", {},
-      el("thead", {}, el("tr", {}, ...["Mode", "Hz", ...(alone ? [] : [c.nominal ? "Nominal" : `Solve ${c.reference}`, "Hz", "Change", "MAC"])].map((textContent) => el("th", { textContent, title: textContent === "MAC" ? "How alike the shapes are, from 0 to 1" : "" })))),
-      el("tbody", {}, ...c.modes.map((m, i) => el("tr", { onclick: () => app.setMode(i) },
-        el("td", {}, button(String(i + 1), "", null, { ariaLabel: `Show mode ${i + 1}` })), el("td", { textContent: frequency(c.frequencies[i], c.rigid[i], c.unstable[i]) }), ...cells(m, i))))));
+    ...(note ? [el("p", { textContent: note })] : []),
+    el("table", {}, el("thead", {}, el("tr", {}, ...columns.map(head))), el("tbody", {}, ...c.modes.map(row))));
   markRow();
 }
 
@@ -171,7 +183,10 @@ export function markLines() {
 
 /** Highlights the mode that is shown. */
 export function markRow() {
-  $("comparison").querySelectorAll("tbody tr").forEach((row, i) => { if (i === state.mode) row.setAttribute("aria-current", "true"); else row.removeAttribute("aria-current"); });
+  $("comparison").querySelectorAll("tbody tr").forEach((row, i) => {
+    if (i === state.mode) row.setAttribute("aria-current", "true");
+    else row.removeAttribute("aria-current");
+  });
 }
 
 // ---- both ------------------------------------------------------------------------------------
@@ -187,11 +202,14 @@ export function showHistory() {
     $("run-shown").classList.toggle("changed", !run.nominal);
   }
   if ($("history").hidden) return;
-  const copy = el("button", { type: "button", id: "copy-changes", title: "Copy the changes as Python code, for Model.solve", onclick: copyChanges, disabled: !changes.length }, el("span", { textContent: "Copy" }));
+  const copy = el("button", {
+    type: "button", id: "copy-changes", title: "Copy the changes as Python code, for Model.solve", onclick: copyChanges, disabled: !changes.length,
+  }, el("span", { textContent: "Copy" }));
   $("history-list").replaceChildren(
     el("h2", { textContent: "Changes from the file" }),
     el("div", { className: "tools" },
-      button("Undo", undo ? `Undo: ${undo}` : "", () => step(true), { disabled: undo === null }), button("Redo", redo ? `Redo: ${redo}` : "", () => step(false), { disabled: redo === null }),
+      button("Undo", undo ? `Undo: ${undo}` : "", () => step(true), { disabled: undo === null }),
+      button("Redo", redo ? `Redo: ${redo}` : "", () => step(false), { disabled: redo === null }),
       copy, button("Reset all", "Go back to the file in everything. This can be undone.", attempt(resetAll), { disabled: !changes.length })),
     ...(changes.length ? [] : [el("p", { textContent: "None. The model is as in the file." })]),
     el("ul", {}, ...changes.slice(0, MAX_LISTED).map(changeRow)),

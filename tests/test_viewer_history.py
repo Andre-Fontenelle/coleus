@@ -366,3 +366,49 @@ def test_size_of_kept_results_has_element_forces_and_stresses(page) -> None:
         assert sum(t.nbytes for t in tables) > 0.2 * (r.phi_g.nbytes + r.q_g.nbytes)
         expected += r.phi_g.nbytes + r.q_g.nbytes + sum(t.nbytes for t in tables)
     assert run.size() == pytest.approx(expected, rel=0.01)
+
+
+def _cantilever(i1: str = "1.-8") -> str:
+    """Line of bars whose bending modes come in pairs of equal frequency if I1 is 1.-8."""
+    bars = [f"GRID,{i + 1},,{i / 10},0.,0." for i in range(11)] + [f"CBAR,{i + 1},1,{i + 1},{i + 2},0.,1.,1." for i in range(10)]
+    head = ["SOL 103", "CEND", "METHOD = 1", "SPC = 1", "BEGIN BULK", "EIGRL,1,,,6", "MAT1,1,7.+10,,.33,2700."]
+    return "\n".join([*head, f"PBAR,1,1,1.-4,{i1},1.-8,2.-8", "SPC1,1,123456,1", *bars, "ENDDATA"])
+
+
+# V22, medium; reviewers' A3. The MAC and the matched modes were wrong if only one of two solves has equal frequencies.
+# Steps: a cantilever with I1 = I2; solve, change I1 by 2 %, solve. Seen: MACs of 0.50, 0.50, 0.59, 0.59 for bending
+# modes that are as good as the same; 0.5 is the limit for "probably another mode". Cause: groups of equal frequencies,
+# whose shapes are any mix of each other, were only turned onto a group of the other solve and not onto its single modes.
+def test_modes_are_matched_if_only_one_solve_has_equal_frequencies() -> None:
+    with coleus.viewer.show(coleus.read_bdf_str(_cantilever()), block=False, open_browser=False) as viewer:
+        page = Page(viewer)
+        pairs = page.solve()["subcases"][0]["frequencies"]
+        assert pairs[0] == pytest.approx(pairs[1], rel=1e-9) and pairs[2] == pytest.approx(pairs[3], rel=1e-9)
+        page.change({"cards": {"PBAR 1": {"I1": 1.02e-8}}})
+        apart = page.solve()["subcases"][0]["frequencies"]
+        assert apart[1] > 1.005 * apart[0]
+        modes = page.compare(2)["modes"][:4]
+        assert [m["match"] for m in modes] == [0, 1, 2, 3] and min(m["mac"] for m in modes) > 0.99
+        # The other way around, for the nodal lines.
+        for mode in range(4):
+            [other] = json.loads(get(f"{page.url}api/runs/1/0/similar/{mode}")[2])
+            assert other["mode"] == mode and other["mac"] > 0.99
+
+
+# V22, medium; reviewers' A3. The same with made-up shapes: a pair against two single modes in it, of which one leans out
+# of it, and one that has nothing to do with it. Seen: 0.51 and 0.41 for the first two. Modes that are only close in
+# frequency are different ones, so they are not turned: that passed before the fix too.
+def test_mac_of_a_group_and_single_modes() -> None:
+    phi = np.linalg.qr(np.random.default_rng(1).normal(size=(24, 4)))[0]
+    turn = lambda a, b, angle: np.cos(angle) * a + np.sin(angle) * b  # noqa: E731
+    mixed = np.column_stack([turn(phi[:, 0], phi[:, 1], 0.8), turn(phi[:, 1], phi[:, 0], -0.8), phi[:, 2]])
+    single = _result(np.column_stack([phi[:, 0], turn(phi[:, 1], phi[:, 3], 0.4), phi[:, 2]]), [1.9, 2.1, 3.0])
+    group = _result(mixed, [2.0, 2.0, 3.0])
+    expected = np.diag([1, np.cos(0.4) ** 2, 1])
+    # The translations and rotations have different weights, so make the shapes orthogonal as they are compared.
+    for r in (single, group):
+        r.phi_g[np.arange(24) % 6 > 2] /= 0.03
+    assert np.allclose(_history.mac(single, group), expected, atol=1e-9)
+    assert np.allclose(_history.mac(group, single), expected, atol=1e-9)
+    close = _history.mac(single, _result(group.phi_g, [2.0, 2.0001, 3.0]))
+    assert close[0, 0] < 0.6

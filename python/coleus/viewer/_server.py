@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 import numpy as np
 
 from .._progress import Progress
-from ._history import ELEMENTS_OF, FAMILY, FAMILY_OF, Modes, Run, as_python, difference, list_changes, pair
+from ._history import ELEMENTS_OF, FAMILY, FAMILY_OF, Modes, Run, as_python, difference, equal_to, list_changes, pair, turned
 
 STATIC = Path(__file__).parent / "static"
 # The wheel carries its own copy; a source checkout uses the one in the repository.
@@ -181,7 +181,11 @@ class Solver:
         }
 
     def similar(self, number: int, subcase: int, mode: int) -> list[dict[str, Any]]:
-        """For each other solve, its mode that is most like this one. None if results were dropped or it has too few modes."""
+        """For each other solve, its mode that is most like this one. None if results were dropped or it has too few modes.
+
+        `mixed` says that this mode is an arbitrary mix of more modes of equal frequency than the other solve
+        has, so that no shape of the other solve can be compared with it by itself.
+        """
         with self._lock:
             run, runs = self._run_with(number), list(self.runs)
         if mode >= len(run.modes[subcase].frequencies):
@@ -192,10 +196,19 @@ class Solver:
                 mac = None if other.subcases is None else run.compare(other, subcase)
                 best = None if mac is None else pair(mac)[mode]
                 out.append({"number": other.number, "mode": best and best[0], "mac": best and best[1]})
+                if best and run.subcases and other.subcases:
+                    mine, theirs = run.subcases[subcase].result, other.subcases[subcase].result
+                    out[-1]["mixed"] = len(equal_to(mine, mode)) > len(equal_to(theirs, best[0]))
         return out
 
-    def run_mode(self, number: int, subcase: int, mode: int) -> bytes:
-        """Mode shape of any solve whose results were kept."""
+    def run_mode(self, number: int, subcase: int, mode: int, like: tuple[int, int] | None = None) -> bytes:
+        """Mode shape of any solve whose results were kept. If the mode is one of several with the same
+        frequency, it is turned onto a mode of another solve, given as `like`."""
+        result = self._kept(number, subcase, mode)
+        return turned(result, mode, self._kept(like[0], subcase, like[1]), like[1]) if like else result.mode_bytes(mode)
+
+    def _kept(self, number: int, subcase: int, mode: int) -> Any:
+        """Results of a solve that has this mode."""
         with self._lock:
             subcases = self._run_with(number).subcases
         if subcases is None:
@@ -203,7 +216,7 @@ class Solver:
         result = subcases[subcase].result
         if mode >= result.n_modes:
             raise IndexError(f"mode {mode} out of range (n_modes = {result.n_modes})")
-        return result.mode_bytes(mode)
+        return result
 
     def _run_with(self, number: int) -> Run:
         run = next((run for run in self.runs if run.number == number), None)
@@ -566,13 +579,18 @@ def _model_checks(r: Any, settings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _revision(query: str) -> tuple[int, ...] | None:
-    """The one that a page sends with a request, as in `?revision=2,1`."""
-    given = parse_qs(query).get("revision")
+def _two_numbers(query: str, name: str) -> tuple[int, int] | None:
+    """Those in the query of a request, as in `?revision=2,1`."""
+    given = parse_qs(query).get(name)
     if given is None:
         return None
-    settings, results = map(int, given[0].split(","))
-    return settings, results
+    first, second = map(int, given[0].split(","))
+    return first, second
+
+
+def _revision(query: str) -> tuple[int, ...] | None:
+    """The one that a page sends with a request."""
+    return _two_numbers(query, "revision")
 
 
 def _title(r: Any) -> str:
@@ -720,7 +738,7 @@ class _Handler(BaseHTTPRequestHandler):
             place = int(m[1]), int(m[2]), int(m[4])
             if m[3] == "similar":
                 return self._send_json(self.server.solver.similar(*place))
-            return self._send(200, self.server.solver.run_mode(*place))
+            return self._send(200, self.server.solver.run_mode(*place, _two_numbers(url.query, "like")))
         if m := re.fullmatch(r"/api/card/([A-Z]+\d?)/(\d+)", url.path, re.ASCII):
             return self._send_json(self.server.solver.card(f"{m[1]} {int(m[2])}"))
         m = re.fullmatch(r"/api/(\d+)/(tables|checks|mesh|mode|energy|element)(?:/(\d+))?", url.path, re.ASCII)

@@ -1417,3 +1417,92 @@ def test_rigid_modes_of_the_reference_solve_are_marked(show) -> None:
     rows = [r.split("\t") for r in page.locator("#comparison tbody tr").all_inner_texts()]
     assert [(r[1], r[3], r[4]) for r in rows[:6]] == [("Rigid", "Rigid", "")] * 6
     assert all(float(r[3]) > 0 for r in rows[6:])
+
+
+def _square(cards: str = "PSHELL,1,1,.01,1,,1", n: int = 8) -> str:
+    """Simply supported square plate. Its modes 2 and 3 have the same frequency."""
+    k = n + 1
+    lines = ["SOL 103", "CEND", "METHOD = 1", "BEGIN BULK", "EIGRL,1,,,6", "MAT1,1,7.+10,,.3,2700.", cards]
+    lines += [f"GRID,{j * k + i + 1},,{i / n},{j / n},0.,,{126 if 0 < i < n and 0 < j < n else 1236}" for j in range(k) for i in range(k)]
+    lines += [f"CQUAD4,{j * n + i + 1},1,{j * k + i + 1},{j * k + i + 2},{j * k + i + k + 2},{j * k + i + k + 1}" for j in range(n) for i in range(n)]
+    return "\n".join([*lines, "ENDDATA"])
+
+
+def _show_lines_of_mode_2(page: Page) -> None:
+    page.click("#next-mode")
+    page.select_option("#color", "2")
+    page.locator("input[name=style][value=nodal]").check(force=True)
+    page.click("#run-shown")
+    settled(page)
+
+
+# How alike the shape shown and that of the first other line are, in the displacement that has the nodal lines.
+ALIKE = """() => {
+    const u = nastranViewer.view.uniforms, c = u.uComponent.value, a = u.uDisp.value.image.data, b = u.uLinesA.value.image.data;
+    let ab = 0, aa = 0, bb = 0;
+    for (let i = 0; i < a.length; i += 4) { ab += a[i + c] * b[i]; aa += a[i + c] ** 2; bb += b[i] ** 2; }
+    return ab ** 2 / (aa * bb);
+}"""
+
+
+# V23, medium; reviewers' A3 and B's round 2. The nodal lines of other solves were drawn from their shapes as they came
+# out, which are any mix of each other if their frequencies are equal. Steps: a simply supported square plate; solve, set
+# NSM of the PSHELL to 5, solve, and look at the nodal lines of mode 2. The added mass is uniform, so nothing moves.
+# Seen: the two lines crossed at nearly a right angle beside a listed MAC of 1.00; the shapes as drawn had 0.01. Cause:
+# the comparison turned such modes onto each other, and `run_mode` did not.
+def test_nodal_lines_of_equal_frequencies_are_turned_onto_the_shown_mode(show) -> None:
+    page = show(coleus.read_bdf_str(_square()))
+    solve(page)
+    set_value(page, "Edit property", "PSHELL #1", "NSM", "5")
+    close_palette(page)
+    solve(page)
+    _show_lines_of_mode_2(page)
+    page.wait_for_function("nastranViewer.view.uniforms.uLineCount.value === 1")
+    assert page.locator("#comparison tbody tr").nth(1).inner_text().split("\t")[-1] == "1.00"
+    assert page.evaluate(ALIKE) > 0.999
+    # The line belongs to the mode shown: that of mode 3 is another one.
+    page.click("#next-mode")
+    settled(page)
+    page.wait_for_function("nastranViewer.view.uniforms.uLineCount.value === 1")
+    assert state(page, "mode") == 2 and page.evaluate(ALIKE) > 0.999
+
+
+def _one_solve_with_a_pair(show: Callable[..., Page]) -> Page:
+    """Solve 2 is of a plate that is 3 % stiffer in one direction, so only the nominal one has equal frequencies."""
+    deck = _square("MAT8,2,7.+10,7.+10,.3,2.7+10,2.7+10,2.7+10,2700.\nPSHELL,1,2,.01,2,,2")
+    page = show(coleus.read_bdf_str(deck))
+    solve(page)
+    set_value(page, "Edit material", "MAT8 #2", "E2", "7.2+10")
+    close_palette(page)
+    solve(page)
+    pair = info(page)["model"]["runs"][0]["frequencies"][0][1:3]
+    assert pair[0] == pytest.approx(pair[1], rel=1e-9)
+    _show_lines_of_mode_2(page)
+    return page
+
+
+# V23, medium; reviewers' A3 and B's round 2. The same if only the other solve has equal frequencies. Steps: as above, but
+# E2 of the material goes up by 3 %, which separates modes 2 and 3. Seen: the shapes as drawn had a MAC of 0.92; with
+# another change they are as far apart as in the test above.
+def test_nodal_line_of_a_solve_with_equal_frequencies_is_turned_onto_a_single_mode(show) -> None:
+    page = _one_solve_with_a_pair(show)
+    page.wait_for_function("nastranViewer.view.uniforms.uLineCount.value === 1")
+    assert page.evaluate(ALIKE) > 0.99
+
+
+# V23, medium; reviewers' A3 and B's round 2. If only the solve on the screen has equal frequencies, its own shapes are
+# any mix, and the definite ones of the other solve cannot be turned onto them. Steps: as above, then go back to the
+# nominal solve. Seen: a line of solve 2, which is not at the place where the line shown would go to. Now there is no line,
+# and the legend says why.
+def test_no_nodal_line_if_only_the_solve_shown_has_equal_frequencies(show) -> None:
+    page = _one_solve_with_a_pair(show)
+    page.locator("#history .run").nth(0).click()
+    settled(page)
+    page.wait_for_function("window.pending === 0")
+    assert "Without a line: solve 2 (equal frequencies in the solve shown)" in page.locator("#legend").inner_text()
+    assert page.evaluate("nastranViewer.view.uniforms.uLineCount.value") == 0
+    # The first mode is alone, and has its line.
+    page.click("#previous-mode")
+    settled(page)
+    page.wait_for_function("nastranViewer.view.uniforms.uLineCount.value === 1")
+    assert page.errors == []

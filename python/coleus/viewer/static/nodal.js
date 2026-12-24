@@ -57,13 +57,15 @@ async function load(now) {
     const s = similar.get(run.number), color = runColor(run);
     if (!run.kept || !s) missing.push({ run, why: "results dropped" });
     else if (s.mode === null || s.mac < ALIKE) missing.push({ run, why: "no similar mode" });
+    // The shape shown is then any mix of several, of which the other solve has only a part.
+    else if (s.mixed) missing.push({ run, why: "equal frequencies in the solve shown" });
     else if (lines.length === MAX_LINES || used.has(color)) missing.push({ run, why: "too many solves" });
     else {
       used.add(color);
       lines.push({ run, mode: s.mode });
     }
   }
-  const shapes = await Promise.all(lines.map((l) => loadRunMode(l.run.number, subcase, l.mode)));
+  const shapes = await Promise.all(lines.map((l) => loadRunMode(l.run.number, subcase, l.mode, shown.number, mode)));
   if (wanted !== now) return;
   lines.forEach((l, i) => { l.shape = shapes[i]; });
   const inOrder = (a, b) => a.run.number - b.run.number;

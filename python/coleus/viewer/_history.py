@@ -131,23 +131,18 @@ def mac(a: Any, b: Any) -> np.ndarray:
 
     Modes with the same frequency can come out as any mix of each other. Such groups are compared as
     a whole: the k-th mode of one with the k-th of the other, after turning them as close to each
-    other as possible.
+    other as possible. A single mode is compared with the shape in the group that is closest to it.
     """
-    dofs = np.asarray(a.g_dof_map)
-    if not np.array_equal(dofs, np.asarray(b.g_dof_map)):
+    if not np.array_equal(np.asarray(a.g_dof_map), np.asarray(b.g_dof_map)):
         raise ValueError("the results are of different models")
-    # In units of length, rotations count so little that they only tell modes apart that have
-    # nothing else, such as twisting of a line of bars.
-    xyz = np.asarray(a.grid_xyz_basic).reshape(-1, 3)
-    size = np.linalg.norm(np.ptp(xyz, axis=0)) if len(xyz) else 1.0
-    weight = np.where(dofs[:, 1] > 3, 0.01 * (size or 1.0), 1.0)[:, None]
     shapes = []
     for r in (a, b):
-        phi = np.asarray(r.phi_g) * weight
+        phi = _weighted(r)
         norm = np.linalg.norm(phi, axis=0)
         shapes.append(phi / np.where(norm > 0, norm, 1))
     out = (shapes[0].T @ shapes[1]) ** 2
-    groups = [[g for g in _equal(r) if len(g) > 1] for r in (a, b)]
+    equal = [_equal(r) for r in (a, b)]
+    groups = [[g for g in of if len(g) > 1] for of in equal]
     for i in groups[0]:
         for j in groups[1]:
             block = np.linalg.qr(shapes[0][:, i])[0].T @ np.linalg.qr(shapes[1][:, j])[0]
@@ -155,7 +150,38 @@ def mac(a: Any, b: Any) -> np.ndarray:
             out[np.ix_(i, j)] = 0.0
             for k, c in enumerate(cosines):
                 out[i[k], j[k]] = c**2
+    for table, mine, others in ((out, 0, 1), (out.T, 1, 0)):
+        single = np.array([g[0] for g in equal[mine] if len(g) == 1], int)
+        for j in groups[others]:
+            part = ((shapes[mine][:, single].T @ np.linalg.qr(shapes[others][:, j])[0]) ** 2).sum(axis=1)
+            table[np.ix_(single, j)] = part[:, None]
+            # The group has room for as many as it has modes: those that are closest to it, in their order.
+            for k, i in zip(j, np.sort(np.argsort(-part, kind="stable")[: len(j)])):
+                table[single[i], j] = 0.0
+                table[single[i], k] = part[i]
     return np.minimum(out, 1.0)
+
+
+def _weighted(r: Any) -> np.ndarray:
+    """Mode shapes in units of length. Rotations count so little that they only tell modes apart that
+    have nothing else, such as twisting of a line of bars."""
+    xyz = np.asarray(r.grid_xyz_basic).reshape(-1, 3)
+    size = np.linalg.norm(np.ptp(xyz, axis=0)) if len(xyz) else 1.0
+    return np.asarray(r.phi_g) * np.where(np.asarray(r.g_dof_map)[:, 1] > 3, 0.01 * (size or 1.0), 1.0)[:, None]
+
+
+def equal_to(r: Any, mode: int) -> list[int]:
+    """The modes with the frequency of `mode`, itself included."""
+    return next(group for group in _equal(r) if mode in group)
+
+
+def turned(r: Any, mode: int, shown: Any, shown_mode: int) -> bytes:
+    """`mode_bytes` of a mode of `r`. If others have its frequency, it is the mix of them that is closest to a mode of `shown`."""
+    group = equal_to(r, mode)
+    if len(group) == 1:
+        return r.mode_bytes(mode)
+    share = np.linalg.lstsq(_weighted(r)[:, group], _weighted(shown)[:, shown_mode], rcond=None)[0]
+    return sum(c * np.frombuffer(r.mode_bytes(k), "<f4").astype(float) for c, k in zip(share, group)).astype("<f4").tobytes()
 
 
 def _equal(r: Any) -> list[list[int]]:

@@ -101,8 +101,11 @@ export async function loadMesh(subcase, revision) {
 
 /** Translations scaled to a peak magnitude of 1, as `[x, y, z, magnitude]` per grid. */
 export const loadMode = (subcase, mode, revision) => loadShape(`/api/${subcase}/mode/${mode}`, revision);
-/** The same for any solve that was kept. These do not change, so there is no revision. */
-export const loadRunMode = (run, subcase, mode) => loadShape(`/api/runs/${run}/${subcase}/mode/${mode}`);
+/**
+ * The same for any solve that was kept. These do not change, so there is no revision. Of modes with equal frequencies, it is
+ * the mix that is closest to the mode `like` of the solve `shown`, so it is only right beside that one.
+ */
+export const loadRunMode = (run, subcase, mode, shown, like) => loadShape(`/api/runs/${run}/${subcase}/mode/${mode}?like=${shown},${like}`);
 
 async function loadShape(url, revision) {
   const raw = new Float32Array(await getBuffer(url, revision));

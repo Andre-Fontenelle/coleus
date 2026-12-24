@@ -33,6 +33,50 @@ Files without a path are in `python/coleus/viewer/static/`. Line numbers are tho
 | V32 | low | The legend of the sweep's error map says "from 0 % or less (dark) to 0 % (bright)" if all errors are tiny, and the map still runs to bright yellow. | `sweep.js:332` | B19 |
 | V33 | low | If a GIF or picture cannot be made, the reason only goes to the console, also the message "The image is too large." that was written for the user. | `pictures.js:111`, `app.js:722` | B26 |
 
+### Fixes
+
+V20 to V33 are fixed on the branch `viewer-adversarial-review`. For each, a test was written first and failed on the unfixed code;
+the comment at each test has the finding. "P" is `tests/test_viewer_page.py` (the page in Chrome, with Playwright), "H" is
+`tests/test_viewer_history.py`.
+
+| ID | Tests | Before the fix |
+|---|---|---|
+| V20 | P `test_subcase_menu_names_the_subcase_shown_after_a_solve` | The menu has entry 0 instead of 2 |
+| V21 | P `test_copy_of_a_solid_property_keeps_cordm`, H `test_copied_cards_are_whole_and_only_their_own_values_are_exempt` | 9.76 / 9.97 Hz (copy) and 10.09 / 10.37 Hz (only this element) instead of 29.907 Hz |
+| V22 | H `test_modes_are_matched_if_only_one_solve_has_equal_frequencies`, `test_mac_of_a_group_and_single_modes` | Modes matched as 2, 1, 3, 4 with a MAC of about 0.5 |
+| V23 | P `test_nodal_lines_of_equal_frequencies_are_turned_onto_the_shown_mode`, `test_nodal_line_of_a_solve_with_equal_frequencies_is_turned_onto_a_single_mode`, `test_no_nodal_line_if_only_the_solve_shown_has_equal_frequencies` | MAC of the shapes as drawn 0.0061 and 0.921; a line without a warning in the third case |
+| V24 | H `test_results_with_settings_from_python_are_not_nominal`, P `test_results_with_changes_from_python_say_so` | The solve is nominal; the page shows no changes |
+| V25 | H `test_copied_changes_run_anywhere`, `test_copied_changes_of_a_model_without_a_file_say_what_is_missing` | `NameError: name 'coleus' is not defined`; nothing says that the model is missing |
+| V26 | P `test_faces_have_no_black_speckles` | 48,872 of 83,162 pixels nearly black |
+| V27 | P `test_unstable_modes_are_marked_in_the_solves`, `test_rigid_modes_of_the_reference_solve_are_marked`, H `test_solves_come_with_flags_of_their_modes` | "0 Hz" in the list and the legend, "0" in the comparison |
+| V28 | P `test_late_answer_does_not_replace_newer_model_checks` | Mass 146.19 instead of 202.58; "Not available" for a late error |
+| V29 | H `test_size_of_kept_results_has_element_forces_and_stresses` | 48,000 instead of 72,960 bytes |
+| V30 | P `test_card_with_unusual_values_can_be_copied`, H as for V21 | "NU must be above -1 and at most 0.5.", "RHO must be 0 or above." |
+| V31 | P `test_element_panel_can_be_read_in_a_small_window_with_a_sweep` | 51 px high instead of at least 139 px |
+| V32 | P `test_error_map_of_a_sweep_without_errors_has_one_color`, `test_error_map_starts_at_the_smallest_error_that_counts` | 6 colors for 6 negligible errors; "from 0 % or less" |
+| V33 | P `test_a_picture_that_cannot_be_made_says_why` | No message in the page, only an uncaught error |
+
+Five more tests hold what the fixes must not break; two of them, about copies (P `test_copies_do_not_depend_on_their_source`,
+`test_copy_of_a_composite_has_its_plies`), were written with the fix and were not run before it. The others are P
+`test_checks_of_results_arrive_after_an_edit`, `test_error_map_of_a_sweep_with_errors_has_a_scale` and H
+`test_results_without_changes_are_nominal_and_models_of_results_are_as_before`.
+
+Behavior that changed with the fixes:
+
+- The settings have a new key, `copied`, as in `{"PSOLID 3": "PSOLID 2"}`. Such a card starts as the card of the file, with all that is
+  on it. The settings also list all of its values, so later changes to the source do not change the copy. Settings without the key
+  work as before.
+- If plies are removed from a copied `PCOMP`, it is no longer tied to its source, so plies added later start blank. Values outside
+  the usual limits that it had from the source are then checked like typed ones.
+- Results from `Model.solve` with settings, and from a sweep point, open in the viewer as the original model with these settings as
+  changes. They can be reset, and **Copy changes** has them. For this there is a new function,
+  `coleus.model_and_settings_of_results`; `model_of_results` is unchanged. Results of `run_bdf_file` are still nominal.
+- **Copy changes** has the import and the full path of the file. For a model without a file it says that the model is missing.
+- A mode of another solve that is one of several with equal frequencies is turned onto the mode shown before its nodal line is drawn.
+  There is no line, and the legend says why, if only the solve shown has equal frequencies.
+- Results with many element forces and stresses reach the limit for kept results earlier.
+- `Sol103Result.n_bytes` is new.
+
 ## 2. Style and UX, for the owner to judge
 
 Nothing here was changed. Size is that of the suggested change: S = under an hour, M = half a day by a person.

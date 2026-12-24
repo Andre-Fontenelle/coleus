@@ -78,9 +78,23 @@ Behavior that changed with the fixes:
 - Results with many element forces and stresses reach the limit for kept results earlier.
 - `Sol103Result.n_bytes` is new.
 
-## 2. Style and UX, for the owner to judge
+## 2. Style and UX
 
-Nothing here was changed. Size is that of the suggested change: S = under an hour, M = half a day by a person.
+The owner chose U24 to U30, U32, U36 to U38, U40, U41, U44 and U45 to U48, and these are done. U31, U33, U34, U35, U39, U42 and U43
+were not chosen and are as they were. The tables show the findings as they were written; what was done differs in these points:
+
+- **U26**: "Fit" fits the grids themselves, not the corners of their box, with room for the amplitude. The 30k aircraft now takes 78 % of
+  the width and 47 % of the height.
+- **U44**: as the owner asked, the page is headed by `TITLE`, else by the name of the file, else by nothing, and never by "NASTRAN SOL
+  103". The label of the subcase is no longer part of it. Results know their file for this: `Sol103Result.path`. The headers of the
+  `.f06` and `.op2` files and `Sol103Result.title` still have the default title.
+- **U47**: the theme colors on canvases come from `style.css`; the colors of selections and markers stay where they are used.
+- **U48**: the lines were broken by hand, without a formatter, and only those of the JavaScript. Long lines of `index.html` and
+  `style.css` are as they were.
+
+The tests for the UX items are at the end of `tests/test_viewer_page.py` and `tests/test_viewer_history.py`.
+
+Size is that of the suggested change: S = under an hour, M = half a day by a person.
 
 ### UX
 

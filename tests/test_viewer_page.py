@@ -1179,3 +1179,36 @@ def test_solves_without_a_similar_mode_have_no_nodal_line(show) -> None:
     page.locator("#legend p", has_text="Without a line: solve 2 (no similar mode)").wait_for()
     assert page.evaluate("nastranViewer.view.uniforms.uLineCount.value") == 0
     assert page.locator("#history .run .swatch:visible").count() == 1 and page.errors == []
+
+
+# --- findings of the second review ---------------------------------------------------------------
+# The V-numbers from 20 on are those of reviews/NASTRAN_VIEWER_ADVERSARIAL_REVIEW_ROUND2.md.
+
+# V20, high; reviewers' A1. After every solve, and after going back to an earlier one, the subcase menu named the first
+# subcase while the modes of another one were shown. Steps: results of three subcases, choose the third, change T of
+# PSHELL 11, solve. Seen: `state.subcase` 2 and the 10 modes of subcase 3, below a menu that says "1: K6ROT 100". The
+# first subcase could not be chosen directly either, as the menu already had it. Cause: filling a menu selects its first
+# entry, and the subcase that was kept was not written back.
+def test_subcase_menu_names_the_subcase_shown_after_a_solve(show) -> None:
+    page = show(coleus.run_bdf_str(SHELLS))
+
+    def check() -> None:
+        assert state(page, "subcase") == 2 and page.locator("#mode option").count() == 10
+        assert page.locator("#subcase").input_value() == "2"
+        assert page.locator("#subcase-text").text_content() == "3: Free"
+
+    page.select_option("#subcase", "2")
+    settled(page)
+    check()
+    set_thickness(page, ".02")
+    solve(page)
+    check()
+    page.click("#run-shown")
+    settled(page)
+    page.locator("#history .run").nth(0).click()
+    settled(page)
+    check()
+    page.click("#close-history")
+    page.select_option("#subcase", "0")
+    settled(page)
+    assert state(page, "subcase") == 0 and page.locator("#subcase-text").text_content() == "1: K6ROT 100"

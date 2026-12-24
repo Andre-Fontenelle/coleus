@@ -295,6 +295,7 @@ function showTitle() {
 function showSubcases() {
   const { subcases } = state.info;
   $("subcase").replaceChildren(...subcases.map((s, i) => el("option", { value: i, textContent: s.name })));
+  $("subcase").value = state.subcase; // a menu that is filled selects its first entry
   $("subcase-row").hidden = Boolean(state.sweep) || subcases.length < 2;
   showModes();
 }

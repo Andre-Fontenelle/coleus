@@ -115,10 +115,11 @@ participation / effective mass / generalized mass and stiffness, and SPC forces 
 CTETRA10, an XY-plane CQUAD4 plate (1 and 4 threads) and a consistent-mass plate.
 
 Remaining hotspots recorded as follow-ups:
-- Lanczos memory: the active basis is stored three times (Q, MQ, AQ), and each projection
-  `hstack`s all three into new matrices, giving 6 × n_store × m_max (m_max ≤ 160) doubles.
-  Keeping the basis contiguous (no `hstack`) would remove half of that without changing
-  results. This is the largest lever for the 1M solid/32 GB and 1M shell/300-mode targets.
+- Lanczos memory: the active basis was stored three times (Q, MQ, AQ), and each projection
+  `hstack`ed all three into new matrices, giving 6 × n_store × m_max (m_max ≤ 160) doubles.
+  This was the largest lever for the 1M solid/32 GB and 1M shell/300-mode targets. *(Done after
+  this report: Q and AQ now have one allocation each, and MQ is not stored. The numbers and
+  projections above are from before that change.)*
 - GPSP/SCE1 transient: 2.2 GiB peak against 0.87 GiB live on the 1M shell (partition copies).
 
 ## Correctness bugs found by the benchmark meshes (fixed)

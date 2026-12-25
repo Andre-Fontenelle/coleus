@@ -221,32 +221,46 @@ impl SymCsc<u32> {
         assert_eq!(x.ncols(), out.ncols());
         let ncols = x.ncols();
 
-        // Phase 5: one independent pass per right-hand-side column over contiguous slices.
-        // For every output entry the sequence of floating-point additions is the same as
-        // the former interleaved loop, so results are bitwise identical; columns run in
-        // parallel. Stored exact zeros are skipped: `M_aa` shares the `K_aa` pattern, so a
-        // lumped (diagonal) mass otherwise pays ~27 multiply-adds per column for nothing.
-        let col_pass = |xs: &[f64], os: &mut [f64]| {
-            os.fill(0.0);
+        // Columns are handled in groups of up to `W`, in parallel. Every output entry sums its terms
+        // in the same order as with one column at a time, so the grouping does not change a bit.
+        // Stored exact zeros are skipped: they add nothing to a finite sum.
+        const W: usize = 8;
+        let group_pass = |xs: &[&[f64]], os: &mut [&mut [f64]]| {
+            let k = xs.len();
+            let mut x = vec![[0.0f64; W]; self.nrows];
+            for (c, col) in xs.iter().enumerate() {
+                for (row, v) in x.iter_mut().zip(*col) {
+                    row[c] = *v;
+                }
+            }
+            let mut o = vec![[0.0f64; W]; self.nrows];
             for j in 0..self.nrows {
-                let start = self.col_ptr[j] as usize;
-                let end = self.col_ptr[j + 1] as usize;
-                let xj = xs[j];
-                let mut acc_j = os[j];
-                for idx in start..end {
-                    let aij = self.values[idx];
+                let (start, end) = (self.col_ptr[j] as usize, self.col_ptr[j + 1] as usize);
+                let xj = x[j];
+                let mut acc = o[j];
+                for (&i, &aij) in self.row_idx[start..end].iter().zip(&self.values[start..end]) {
                     if aij == 0.0 {
                         continue;
                     }
-                    let i = self.row_idx[idx] as usize;
+                    let i = i as usize;
                     if i == j {
-                        acc_j += aij * xj;
+                        for c in 0..W {
+                            acc[c] += aij * xj[c];
+                        }
                     } else {
-                        os[i] += aij * xj;
-                        acc_j += aij * xs[i];
+                        let (oi, xi) = (&mut o[i], &x[i]);
+                        for c in 0..W {
+                            oi[c] += aij * xj[c];
+                            acc[c] += aij * xi[c];
+                        }
                     }
                 }
-                os[j] = acc_j;
+                o[j] = acc;
+            }
+            for (c, col) in os.iter_mut().enumerate().take(k) {
+                for (v, row) in col.iter_mut().zip(&o) {
+                    *v = row[c];
+                }
             }
         };
 
@@ -260,16 +274,16 @@ impl SymCsc<u32> {
             out.copy_from(&oo);
             return;
         }
-        let parallel = ncols > 1 && self.nnz_lower() >= 20_000;
-        if parallel {
+        let xs: Vec<&[f64]> = x_cols.into_iter().map(|c| c.unwrap()).collect();
+        let mut os: Vec<&mut [f64]> =
+            out.col_iter_mut().map(|c| c.try_as_col_major_mut().unwrap().as_slice_mut()).collect();
+        if ncols > 1 && self.nnz_lower() >= 20_000 {
             use rayon::prelude::*;
-            out.par_col_iter_mut().zip(x_cols.par_iter()).for_each(|(oc, xc)| {
-                col_pass(xc.unwrap(), oc.try_as_col_major_mut().unwrap().as_slice_mut());
-            });
+            // Small enough groups to give every thread some work.
+            let per_group = ncols.div_ceil(rayon::current_num_threads()).clamp(1, W);
+            os.par_chunks_mut(per_group).zip(xs.par_chunks(per_group)).for_each(|(o, x)| group_pass(x, o));
         } else {
-            for (c, xc) in x_cols.iter().enumerate() {
-                col_pass(xc.unwrap(), out.as_mut().col_mut(c).try_as_col_major_mut().unwrap().as_slice_mut());
-            }
+            os.chunks_mut(W).zip(xs.chunks(W)).for_each(|(o, x)| group_pass(x, o));
         }
     }
 
@@ -374,6 +388,31 @@ impl SymCsc<usize> {
 mod tests {
     use super::*;
     use faer::Mat;
+
+    #[test]
+    fn products_do_not_depend_on_how_the_columns_are_grouped() {
+        // Large enough to use several threads.
+        let n = 9000;
+        let mut t = Vec::new();
+        for j in 0..n as u32 {
+            for d in [0, 1, 7].into_iter().filter(|d| j + d < n as u32) {
+                t.push((j + d, j, ((j * 13 + d) % 17) as f64 / 7.0 - 1.0));
+            }
+        }
+        let a = SymCsc::<u32>::from_triplets(n, &t, false);
+        assert!(a.nnz_lower() >= 20_000);
+        let x = Mat::<f64>::from_fn(n, 19, |i, j| ((i * (j + 1)) as f64 * 0.3).sin());
+        let mut single = Mat::<f64>::zeros(n, 19);
+        for j in 0..19 {
+            a.spmv_dense(x.as_ref().subcols(j, 1), single.as_mut().subcols_mut(j, 1));
+        }
+        for threads in [1, 3, 8] {
+            let mut y = Mat::<f64>::zeros(n, 19);
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| a.spmv_dense(x.as_ref(), y.as_mut()));
+            assert!(y == single, "{threads} threads");
+        }
+    }
 
     #[test]
     fn without_zeros_keeps_products_bitwise_equal() {

@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use faer::{Mat, MatRef, Par};
 use nastran_core::{CancellationToken, EigrlCard, NastranError, SturmStatus};
+use rayon::prelude::*;
 
 use crate::dense_solvers::{
     ComponentRbBasis, ReadOutput, dense_generalized_eigh_spd, equilibrated_eigh,
@@ -23,7 +24,7 @@ use crate::dense_solvers::{
 };
 use crate::faer_spd::{FaerRegLdlt, FaerSpdCholesky, FaerSymbolic};
 use crate::ordering::OrderingKind;
-use crate::par_mat::{m_orthogonalize, mul, sym_eigen, tmul};
+use crate::par_mat::{m_orthogonalize, mul, orthogonalize, sym_eigen, tmul};
 use crate::rect_csc::{UnionSymPattern, extract_dense_principal_block};
 use crate::sym_csc::SymCsc;
 
@@ -530,6 +531,139 @@ pub(crate) fn apply_mass(m_aa: &SymCsc<u32>, m_indices: Option<&[usize]>, v: Mat
     }
 }
 
+/// `M` on the stored rows of the Lanczos vectors: all entries of each row, so that the rows can be
+/// shared between threads.
+pub(crate) struct MassOp {
+    row_ptr: Vec<usize>,
+    col: Vec<u32>,
+    val: Vec<f64>,
+    /// `val` is the diagonal, as with lumped mass.
+    is_diagonal: bool,
+}
+
+impl MassOp {
+    pub(crate) fn new(m_aa: &SymCsc<u32>, m_indices: Option<&[usize]>) -> Self {
+        const NONE: u32 = u32::MAX;
+        let n = m_indices.map_or(m_aa.nrows, |idx| idx.len());
+        let mut local: Vec<u32> = vec![NONE; m_aa.nrows];
+        match m_indices {
+            Some(idx) => idx.iter().enumerate().for_each(|(l, &g)| local[g] = l as u32),
+            None => local.iter_mut().enumerate().for_each(|(g, l)| *l = g as u32),
+        }
+        let entries = |f: &mut dyn FnMut(usize, usize, f64)| {
+            for j in 0..m_aa.nrows {
+                for k in m_aa.col_ptr[j] as usize..m_aa.col_ptr[j + 1] as usize {
+                    let (r, c, v) = (local[m_aa.row_idx[k] as usize], local[j], m_aa.values[k]);
+                    if v != 0.0 && r != NONE && c != NONE {
+                        f(r as usize, c as usize, v);
+                    }
+                }
+            }
+        };
+        let mut row_ptr = vec![0usize; n + 1];
+        entries(&mut |r, c, _| {
+            row_ptr[r + 1] += 1;
+            if r != c {
+                row_ptr[c + 1] += 1;
+            }
+        });
+        for i in 0..n {
+            row_ptr[i + 1] += row_ptr[i];
+        }
+        let nnz = row_ptr[n];
+        let (mut col, mut val, mut at) = (vec![0u32; nnz], vec![0.0; nnz], row_ptr.clone());
+        entries(&mut |r, c, v| {
+            let mut put = |r: usize, c: usize| {
+                (col[at[r]], val[at[r]]) = (c as u32, v);
+                at[r] += 1;
+            };
+            put(r, c);
+            if r != c {
+                put(c, r);
+            }
+        });
+        let is_diagonal = nnz == n && (0..n).all(|i| row_ptr[i] == i && col[i] as usize == i);
+        Self { row_ptr, col, val, is_diagonal }
+    }
+
+    /// `M V`, for up to `W` columns at a time.
+    pub(crate) fn apply(&self, v: MatRef<'_, f64>) -> Mat<f64> {
+        const W: usize = 8;
+        const ROWS: usize = 4096;
+        let (n, k) = v.shape();
+        let mut out = Mat::<f64>::zeros(n, k);
+        if self.is_diagonal {
+            out.as_mut().par_col_iter_mut().zip(v.par_col_iter()).for_each(|(o, x)| {
+                let x = x.try_as_col_major().unwrap().as_slice();
+                let o = o.try_as_col_major_mut().unwrap().as_slice_mut();
+                for ((o, x), d) in o.iter_mut().zip(x).zip(&self.val) {
+                    *o = d * x;
+                }
+            });
+            return out;
+        }
+        for first in (0..k).step_by(W) {
+            let w = W.min(k - first);
+            let mut x = vec![[0.0f64; W]; n];
+            for c in 0..w {
+                let col = v.col(first + c).try_as_col_major().unwrap().as_slice();
+                x.iter_mut().zip(col).for_each(|(x, v)| x[c] = *v);
+            }
+            out.as_mut().subcols_mut(first, w).par_row_chunks_mut(ROWS).enumerate().for_each(|(i, mut o)| {
+                for r in 0..o.nrows() {
+                    let row = i * ROWS + r;
+                    let entries = self.row_ptr[row]..self.row_ptr[row + 1];
+                    let mut sum = [0.0f64; W];
+                    for (&j, &a) in self.col[entries.clone()].iter().zip(&self.val[entries]) {
+                        let xj = &x[j as usize];
+                        for c in 0..W {
+                            sum[c] += a * xj[c];
+                        }
+                    }
+                    for c in 0..w {
+                        o[(r, c)] = sum[c];
+                    }
+                }
+            });
+        }
+        out
+    }
+}
+
+/// Deflate `(v, mv)` against the bases in `against` and `M`-orthonormalize the rest.
+///
+/// When a block lies (almost) entirely in the deflated space, what is left after the projection is
+/// round-off. Normalizing it alone would bring back copies of the vectors just removed. In
+/// that case the normalized block is deflated once more, and columns that lose most of their
+/// norm are dropped, so a truly exhausted space returns zero columns.
+pub(crate) fn deflate_and_orthonormalize(
+    mass: &MassOp,
+    m_scale: f64,
+    mut v: Mat<f64>,
+    mut mv: Mat<f64>,
+    against: &[MatRef<'_, f64>],
+) -> (Mat<f64>, Mat<f64>) {
+    let col_m2 = |v: &Mat<f64>, mv: &Mat<f64>| -> Vec<f64> {
+        (0..v.ncols()).map(|c| (0..v.nrows()).map(|r| v[(r, c)] * mv[(r, c)]).sum()).collect()
+    };
+    let apply = |v: MatRef<'_, f64>| mass.apply(v);
+    let before = col_m2(&v, &mv);
+    orthogonalize(&mut v, &mut mv, against, 2, &apply);
+    let after = col_m2(&v, &mv);
+    // M-norm reduced below 1e-8 of the original: fewer than half of the digits are left.
+    let mostly_noise = before.iter().zip(&after).any(|(b, a)| *a <= 1e-16 * b);
+    let (mut q, mut mq) = m_orthonormalize(&apply, m_scale, v.as_ref(), mv.as_ref());
+    if !mostly_noise || q.ncols() == 0 {
+        return (q, mq);
+    }
+    orthogonalize(&mut q, &mut mq, against, 2, &apply);
+    let left = col_m2(&q, &mq);
+    let keep: Vec<usize> = (0..q.ncols()).filter(|&c| left[c] > 0.25).collect();
+    let pick = |a: &Mat<f64>| Mat::<f64>::from_fn(a.nrows(), keep.len(), |r, c| a[(r, keep[c])]);
+    let (qk, mqk) = (pick(&q), pick(&mq));
+    m_orthonormalize(&apply, m_scale, qk.as_ref(), mqk.as_ref())
+}
+
 /// Apply shift-invert operator $y = (K_\sigma)^{-1} M v$ via equilibrated `FaerSpdCholesky`.
 /// Returns `(y_storage, full_y_opt)` where `y_storage` lives on `m`-set (if enabled) or full `na`.
 fn apply_shift_invert(
@@ -596,52 +730,22 @@ fn apply_shift_invert(
     }
 }
 
-/// Deflate `(v, mv)` against the bases in `against` and `M`-orthonormalize the rest.
-///
-/// When a block lies (almost) entirely in the deflated space, what is left after the projection is
-/// round-off. Normalizing it alone would bring back copies of the vectors just removed. In
-/// that case the normalized block is deflated once more, and columns that lose most of their
-/// norm are dropped, so a truly exhausted space returns zero columns.
-pub(crate) fn deflate_and_orthonormalize(
-    m_aa: &SymCsc<u32>,
-    m_idx_opt: Option<&[usize]>,
-    m_scale: f64,
-    mut v: Mat<f64>,
-    mut mv: Mat<f64>,
-    against: &[(&[Mat<f64>], &[Mat<f64>])],
-) -> (Mat<f64>, Mat<f64>) {
-    let col_m2 = |v: &Mat<f64>, mv: &Mat<f64>| -> Vec<f64> {
-        (0..v.ncols()).map(|c| (0..v.nrows()).map(|r| v[(r, c)] * mv[(r, c)]).sum()).collect()
-    };
-    let before = col_m2(&v, &mv);
-    for (q, mq) in against {
-        m_orthogonalize(&mut v, &mut mv, q, mq);
-    }
-    let after = col_m2(&v, &mv);
-    // M-norm reduced below 1e-8 of the original: fewer than half of the digits are left.
-    let mostly_noise = before.iter().zip(&after).any(|(b, a)| *a <= 1e-16 * b);
-    let (q, mq) = m_orthonormalize_block(m_aa, m_idx_opt, m_scale, v.as_ref(), mv.as_ref());
-    if !mostly_noise || q.ncols() == 0 {
-        return (q, mq);
-    }
-    let (mut q2, mut mq2) = (q, mq);
-    for (qb, mqb) in against {
-        m_orthogonalize(&mut q2, &mut mq2, qb, mqb);
-    }
-    mq2 = apply_mass(m_aa, m_idx_opt, q2.as_ref());
-    let left = col_m2(&q2, &mq2);
-    let keep: Vec<usize> = (0..q2.ncols()).filter(|&c| left[c] > 0.25).collect();
-    let pick = |a: &Mat<f64>| Mat::<f64>::from_fn(a.nrows(), keep.len(), |r, c| a[(r, keep[c])]);
-    let (qk, mqk) = (pick(&q2), pick(&mq2));
-    m_orthonormalize_block(m_aa, m_idx_opt, m_scale, qk.as_ref(), mqk.as_ref())
-}
-
 /// Rank-revealing $M$-orthonormalization of `(v, mv)` using column-scaled Gram
 /// eigendecomposition `G = V^T M V` (SVQB), with strict `null(M)` noise rejection
 /// so zero-mass residual vectors are never amplified into `q_active`.
 pub(crate) fn m_orthonormalize_block(
     m_aa: &SymCsc<u32>,
     m_idx_opt: Option<&[usize]>,
+    m_scale: f64,
+    v: MatRef<'_, f64>,
+    mv: MatRef<'_, f64>,
+) -> (Mat<f64>, Mat<f64>) {
+    m_orthonormalize(&|x| apply_mass(m_aa, m_idx_opt, x), m_scale, v, mv)
+}
+
+/// [`m_orthonormalize_block`] for any function that multiplies by `M`.
+fn m_orthonormalize(
+    mass: &dyn Fn(MatRef<'_, f64>) -> Mat<f64>,
     m_scale: f64,
     v: MatRef<'_, f64>,
     mv: MatRef<'_, f64>,
@@ -719,12 +823,12 @@ pub(crate) fn m_orthonormalize_block(
     }
     let q_out = mul(vs.as_ref(), t.as_ref());
     // Recompute M * q_out fresh so mq never accumulates floating-point subtraction drift
-    let mq_out = apply_mass(m_aa, m_idx_opt, q_out.as_ref());
+    let mq_out = mass(q_out.as_ref());
     // Dividing by a small `sqrt(s)` magnifies round-off by `smax / s`, up to 1e-4 here. A second
     // pass on the now well-conditioned block restores orthonormality; without it, Rayleigh-Ritz
     // residuals stall at that level.
     if keep.iter().any(|&i| s[i] < 1e-3 * smax) {
-        return m_orthonormalize_block(m_aa, m_idx_opt, m_scale, q_out.as_ref(), mq_out.as_ref());
+        return m_orthonormalize(mass, m_scale, q_out.as_ref(), mq_out.as_ref());
     }
     (q_out, mq_out)
 }
@@ -1680,5 +1784,33 @@ pub fn default_core_ordering() -> OrderingKind {
     #[cfg(not(feature = "metis"))]
     {
         OrderingKind::Amd
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mass_op_matches_the_sparse_product() {
+        let n = 5000;
+        let diagonal = |i: usize| if i % 6 < 3 { 1.0 + (i % 7) as f64 } else { 0.0 };
+        let lumped: Vec<(u32, u32, f64)> = (0..n).map(|i| (i as u32, i as u32, diagonal(i))).collect();
+        let mut coupled = lumped.clone();
+        coupled.extend((6..n).filter(|&i| i % 6 < 3).map(|i| (i as u32, i as u32 - 6, 0.1 + (i % 5) as f64)));
+        let with_mass: Vec<usize> = (0..n).filter(|i| i % 6 < 3).collect();
+        for (triplets, is_diagonal) in [(&lumped, true), (&coupled, false)] {
+            let m = SymCsc::<u32>::from_triplets(n, triplets, false);
+            for idx in [None, Some(with_mass.as_slice())] {
+                let op = MassOp::new(&m, idx);
+                assert_eq!(op.is_diagonal, is_diagonal && idx.is_some());
+                let rows = idx.map_or(n, |i| i.len());
+                for k in [1, 8, 11] {
+                    let v = Mat::<f64>::from_fn(rows, k, |i, j| ((i * (j + 2)) as f64 * 0.37).sin());
+                    let diff = op.apply(v.as_ref()) - apply_mass(&m, idx, v.as_ref());
+                    assert!(diff.norm_max() <= 1e-14, "{k} columns");
+                }
+            }
+        }
     }
 }

@@ -321,7 +321,7 @@ Accounting for **all live allocations during Step 8** (with `KGG`/`MGG` dropped 
   - **Memory:** post-Step-8 peak is 30–40% lower (no `phi_a` clone, intermediates dropped early, `Φ_g` built in the export buffer).
   - **FBS** (~25% of Step 8) and **EMA** (0.2–0.5 s at 38k–125k, 3.7 s at 1M shell) showed no clear hotspot and were left unchanged.
   - All optimizations give **bitwise-identical** eigenvalues, `Φ_g`, stresses, modal quantities and SPC forces against `HEAD` (FNV digests on hexa8, tetra10, XY plate at 1 and 4 threads, and a consistent-mass plate).
-  - Follow-ups: Lanczos basis memory (contiguous basis without `hstack`), DGKS small-GEMM batching, and the GPSP/SCE1 1M transient (2.2 GiB peak against 0.87 GiB live).
+  - Follow-ups: Lanczos basis memory (contiguous basis without `hstack`; done later), DGKS small-GEMM batching, and the GPSP/SCE1 1M transient (2.2 GiB peak against 0.87 GiB live).
 - [ ] **Release Packaging:** Native GitHub Actions wheel builds (`manylinux`, `win_amd64` MSVC, `macosx_arm64`/`x86_64`) for the pure-Rust+METIS core wheel; optional x86-64 `mkl_rt` dynamic loader with explicit LP64/ILP64 + threading-layer config. *(Workflows written; **never run**: not pushed, and GitHub Actions cannot be verified locally.)*
   - `.github/workflows/release-wheels.yml` (on `workflow_dispatch` and `v*` tags; artifacts only, no publishing): core `abi3-py310` wheels for manylinux_2_28 x86_64, win_amd64 (MSVC), macosx arm64 (`macos-14`) and x86_64 (`macos-15-intel`), plus an sdist. Each wheel goes through the license audit, then is installed and tested with `pytest --backend=both`.
   - Risk not checked: the runner labels are untested.

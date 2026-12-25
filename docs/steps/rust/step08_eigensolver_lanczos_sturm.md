@@ -60,7 +60,7 @@ for dofs in blocks.values() {
 }
 ```
 
-When `coord_aligned_null == true` and `m_indices.len() < na`, the Lanczos basis (`Q`, `MQ`, locked `q_blocks`) is stored **only on the active `m`-set** (`n_store = m_indices.len()`), cutting Lanczos vector memory in half on lumped-mass shells while still solving the full `na`-DOF sparse factor $K_\sigma$ and recovering the exact massless `z`-set DOFs during purification (`return_full = true`).
+When `coord_aligned_null == true` and `m_indices.len() < na`, the Lanczos basis (`Q`, `A Q`, locked `q_blocks`) is stored **only on the active `m`-set** (`n_store = m_indices.len()`), cutting Lanczos vector memory in half on lumped-mass shells while still solving the full `na`-DOF sparse factor $K_\sigma$ and recovering the exact massless `z`-set DOFs during purification (`return_full = true`).
 
 ### 2.2 Phase A — Lower Endpoint $\sigma_{\text{low}}$, Two-Stage `9137` Mechanism Diagnosis & Indefinite Ladder
 
@@ -95,7 +95,9 @@ match diag {
 
 ### 2.3 Phase B — Thick-Restart Block Lanczos & Global Cross-Shift Locking (`GlobalLockedPool`)
 
-At each shift $\sigma$, `run_single_shift_lanczos` applies the equilibrated shift-invert operator $y = S (S K_\sigma S)^{-1} S M v$ with block width $b = \min(\text{MAXSET}, \text{rank\_bound})$ (default `MAXSET = 7`), deterministic `DetRng` (`splitmix64`) starting blocks, double-pass DGKS $M$-orthogonalization against all previous blocks at once (`m_orthogonalize` in [`par_mat.rs`](../../../rust/crates/nastran-linalg/src/par_mat.rs)), and deflation-triggered fresh random blocks when invariant subspaces collapse.
+At each shift $\sigma$, `run_single_shift_lanczos` applies the equilibrated shift-invert operator $y = S (S K_\sigma S)^{-1} S M v$ with block width $b = \min(\text{MAXSET}, \text{rank\_bound})$ (default `MAXSET = 7`), deterministic `DetRng` (`splitmix64`) starting blocks, double-pass DGKS $M$-orthogonalization against all previous blocks at once (`orthogonalize` in [`par_mat.rs`](../../../rust/crates/nastran-linalg/src/par_mat.rs)), and deflation-triggered fresh random blocks when invariant subspaces collapse.
+
+The active basis (`Basis`) holds only $Q$ and $A Q$, in one allocation each, and restarts rotate them in place. $M Q$ is not stored: `MassOp` multiplies by $M$ again when a product is needed. The projected matrix $H = Q^T M A Q$ grows with each new block.
 
 Found modes are taken out of every solve result $A Q$ as well as out of the basis. $A$ scales round-off along a found mode by its $\theta = 1/(\lambda - \sigma)$, which for rigid-body modes is some $10^8$ times the $\theta$ of the wanted modes. Left in, that round-off keeps residuals above the $10^{-8}$ tolerance and brings found modes back. For the same reason the first shift projects after three steps already. If it finds modes whose $\theta$ is more than $10^6$ times all others, it locks them and starts over without them, because the solves so far are inaccurate for the other modes. No number of rigid-body modes is assumed (`rigid_body_modes_do_not_slow_down_the_other_modes`). A thick restart continues from the $b$ main directions of all scaled residuals, since the residuals of nearly converged vectors are mostly round-off.
 
@@ -108,9 +110,9 @@ Whenever Ritz pairs converge, `GlobalLockedPool::try_lock_candidates` merges the
 ```rust
 // rust/crates/nastran-linalg/src/multi_shift.rs
 // Double-pass DGKS orthogonalization against global pool + already accepted in batch
-m_orthogonalize(&mut v, &mut mv, &self.q_blocks, &self.mq_blocks);
-m_orthogonalize(&mut v, &mut mv, &accepted_q, &accepted_mq);
-mv = apply_mass(m_aa, m_idx_opt, v.as_ref());
+let mut against = self.views(0);
+against.extend(accepted_q.iter().map(|q| q.as_ref()));
+orthogonalize(&mut v, &mut mv, &against, 2, &|v| mass.apply(v));
 
 let sin_theta = m2_perp.max(0.0).sqrt();
 // Principal-angle deduplication gate: reject ghost re-entries (< 1e-6 rad)

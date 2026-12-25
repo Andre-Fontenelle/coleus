@@ -122,6 +122,102 @@ pub(crate) fn m_orthogonalize(v: &mut Mat<f64>, mv: &mut Mat<f64>, q: &[Mat<f64>
     }
 }
 
+/// `A[:, 0..k] = A[:, 0..U.nrows()] U` in place, one slice of rows at a time.
+pub(crate) fn rotate_in_place(a: &mut Mat<f64>, u: MatRef<'_, f64>) {
+    let (m, k) = u.shape();
+    if a.nrows() == 0 || k == 0 {
+        return;
+    }
+    let one = |mut a: faer::MatMut<'_, f64>| {
+        let mut t = Mat::<f64>::zeros(a.nrows(), k);
+        matmul(t.as_mut(), Accum::Replace, a.as_ref().subcols(0, m), u, 1.0, Par::Seq);
+        a.as_mut().subcols_mut(0, k).copy_from(&t);
+    };
+    if is_shared(a.nrows(), m, k) {
+        a.as_mut().par_row_chunks_mut(ROWS).for_each(one);
+    } else {
+        for start in (0..a.nrows()).step_by(ROWS) {
+            let rows = ROWS.min(a.nrows() - start);
+            one(a.as_mut().subrows_mut(start, rows));
+        }
+    }
+}
+
+/// `A U - B V`, for tall `A` and `B` of the same shape.
+pub(crate) fn mul_sub(a: MatRef<'_, f64>, u: MatRef<'_, f64>, b: MatRef<'_, f64>, v: MatRef<'_, f64>) -> Mat<f64> {
+    let mut out = Mat::<f64>::zeros(a.nrows(), u.ncols());
+    let one = |mut o: faer::MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>| {
+        matmul(o.as_mut(), Accum::Replace, a, u, 1.0, Par::Seq);
+        matmul(o, Accum::Add, b, v, -1.0, Par::Seq);
+    };
+    if is_shared(a.nrows(), 2 * a.ncols(), u.ncols()) {
+        out.as_mut()
+            .par_row_chunks_mut(ROWS)
+            .zip(a.par_row_chunks(ROWS))
+            .zip(b.par_row_chunks(ROWS))
+            .for_each(|((o, a), b)| one(o, a, b));
+    } else {
+        one(out.as_mut(), a, b);
+    }
+    out
+}
+
+/// One pass of `V -= Q (Q^T MV)` over all blocks `q`. `M V` must then be updated by the caller.
+fn project_out_once(v: &mut Mat<f64>, mv: MatRef<'_, f64>, q: &[MatRef<'_, f64>], p: usize) {
+    let (n, k) = (v.nrows(), v.ncols());
+    let starts: Vec<usize> = (0..n).step_by(ROWS).collect();
+    let min_len = if is_shared(n, p, k) { 1 } else { starts.len() };
+    let parts: Vec<Mat<f64>> = starts
+        .par_iter()
+        .with_min_len(min_len)
+        .map(|&start| {
+            let rows = ROWS.min(n - start);
+            let mv = mv.subrows(start, rows);
+            let mut c = Mat::<f64>::zeros(p, k);
+            let mut at = 0;
+            for q in q {
+                let q = q.subrows(start, rows);
+                matmul(c.as_mut().subrows_mut(at, q.ncols()), Accum::Replace, q.transpose(), mv, 1.0, Par::Seq);
+                at += q.ncols();
+            }
+            c
+        })
+        .collect();
+    let mut parts = parts.into_iter();
+    let mut c = parts.next().unwrap();
+    for part in parts {
+        c += &part;
+    }
+    v.as_mut().par_row_chunks_mut(ROWS).zip(&starts).with_min_len(min_len).for_each(|(mut v, &start)| {
+        let (mut at, rows) = (0, v.nrows());
+        for q in q {
+            let c = c.as_ref().subrows(at, q.ncols());
+            matmul(v.as_mut(), Accum::Add, q.subrows(start, rows), c, -1.0, Par::Seq);
+            at += q.ncols();
+        }
+    });
+}
+
+/// Like [`m_orthogonalize`], for a basis stored without `M Q`: `mass` computes `M V` after each of
+/// the `passes`.
+pub(crate) fn orthogonalize(
+    v: &mut Mat<f64>,
+    mv: &mut Mat<f64>,
+    q: &[MatRef<'_, f64>],
+    passes: usize,
+    mass: &dyn Fn(MatRef<'_, f64>) -> Mat<f64>,
+) {
+    let q: Vec<MatRef<'_, f64>> = q.iter().copied().filter(|q| q.ncols() > 0).collect();
+    let p: usize = q.iter().map(|q| q.ncols()).sum();
+    if v.nrows() == 0 || v.ncols() == 0 || p == 0 {
+        return;
+    }
+    for _ in 0..passes {
+        project_out_once(v, mv.as_ref(), &q, p);
+        *mv = mass(v.as_ref());
+    }
+}
+
 /// Eigenvalues in ascending order, and the eigenvectors in the columns of `u`.
 pub struct SymEigen {
     pub s: Vec<f64>,
@@ -249,6 +345,44 @@ mod tests {
             // Only parts along the basis were removed.
             let c = tmul(basis.as_ref(), mass(&v0).as_ref());
             assert!(max_diff(&(&v + mul(basis.as_ref(), c.as_ref())), &v0) <= 1e-10);
+        }
+    }
+
+    #[test]
+    fn products_for_the_stored_basis_match_the_plain_ones_whatever_the_number_of_threads() {
+        // With an incomplete last slice: shared, and not shared.
+        for (n, p, k) in [(3 * ROWS + 123, 40, 9), (300, 6, 4)] {
+            let (a, b) = (tall(n, p + 2, 1), tall(n, p, 2));
+            let (u, w) = (tall(p, k, 3), tall(p, k, 4));
+            let mass = |a: MatRef<'_, f64>| Mat::from_fn(n, a.ncols(), |i, j| a[(i, j)] * (1.0 + (i % 5) as f64));
+            // An M-orthonormal basis in two blocks and an empty one.
+            let c = Mat::<f64>::from_fn(n, p, |i, j| ((i * (j + 2)) as f64 * 0.37).sin());
+            let e = sym_eigen(tmul(c.as_ref(), mass(c.as_ref()).as_ref()).as_ref()).unwrap();
+            let q = mul(c.as_ref(), Mat::from_fn(p, p, |i, j| e.u[(i, j)] / e.s[j].sqrt()).as_ref());
+            let q = q.as_ref();
+            let blocks = [q.subcols(0, 2), q.subcols(2, 0), q.subcols(2, p - 2)];
+
+            let run = |threads: usize| {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                pool.install(|| {
+                    let mut turned = a.clone();
+                    rotate_in_place(&mut turned, u.as_ref());
+                    let difference = mul_sub(a.as_ref().subcols(0, p), u.as_ref(), b.as_ref(), w.as_ref());
+                    let (mut v, mut mv) = (tall(n, k, 5), mass(tall(n, k, 5).as_ref()));
+                    orthogonalize(&mut v, &mut mv, &blocks, 2, &mass);
+                    (turned, difference, v, mv)
+                })
+            };
+            let (turned, difference, v, mv) = run(1);
+            assert!((turned.clone(), difference.clone(), v.clone(), mv.clone()) == run(5));
+            let au = a.as_ref().subcols(0, p) * &u;
+            assert!(max_diff(&turned.as_ref().subcols(0, k).to_owned(), &au) <= 1e-9);
+            assert!(turned.as_ref().subcols(k, p + 2 - k) == a.as_ref().subcols(k, p + 2 - k));
+            assert!(max_diff(&difference, &(&au - &b * &w)) <= 1e-9);
+            assert!(mv == mass(v.as_ref()));
+            assert!(tmul(q, mv.as_ref()).norm_max() <= 1e-11);
+            let c = tmul(q, mass(tall(n, k, 5).as_ref()).as_ref());
+            assert!(max_diff(&(&v + q * &c), &tall(n, k, 5)) <= 1e-10);
         }
     }
 

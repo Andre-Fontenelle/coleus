@@ -10,7 +10,7 @@ Branch `perf/adversarial-review`, 25 December 2026. Baseline: `8d48394`. The fin
 - **Windows x86-64, 4 threads:** 24–36% less time in all six cases. Peak memory is 6–28% lower in five of them. The sixth is hidden by an existing problem in a dependency, see [Follow-ups](#follow-ups).
 - **Results no longer depend on the number of threads** with about 500 modes or more. This was a bug on every platform.
 - **Cost:** dense solves above 512 DOFs take up to 43% longer (0.75 → 1.07 s with 1,176 DOFs). The default limit for the dense solver is 500 DOFs, so this needs a raised `dense_threshold`.
-- **Every run of the final version is `VERIFIED`.** One existing weakness of the mode search remains, see [Known weakness](#known-weakness-gaps-after-a-search-that-stops-short).
+- **Every run of the final version is `VERIFIED`.** An existing weakness of the mode search, found during the benchmarks, is fixed as well, see [Gaps](#fixed-gaps-after-a-search-that-stops-short).
 
 ## The fixes
 
@@ -83,7 +83,7 @@ The footprint of `aircraft_30k` varies: comparisons on other occasions gave −6
 | Shell, 20k DOFs, 600 modes | 39.58 | 36.68 | 27.09 | 27.30 | 24.34 | 23.59 | 23.52 |
 | Steel block, 10 mm wide, 100 modes | 9.12 | 3.13 | 2.36 | 2.11 | 2.05 | 1.83 | 1.81 |
 
-† Ended `UNCERTIFIED`: these two intermediate versions did not find all modes. See [Known weakness](#known-weakness-gaps-after-a-search-that-stops-short).
+† Ended `UNCERTIFIED`: these two intermediate versions did not find all modes. See [Gaps](#fixed-gaps-after-a-search-that-stops-short).
 
 ## Mac: all fixes combined, other cases
 
@@ -134,20 +134,32 @@ Median of 3 runs, 1 run with 600 modes. The column "+P2" includes P1.
 
 ## Correctness
 
-- **Tests:** all 183 Rust tests pass on the Mac and on Windows. All 358 Python tests pass on the Mac with `--backend=both`; they were not run on Windows.
+- **Tests of the performance fixes:** all 183 Rust tests pass on the Mac and on Windows. All 358 Python tests pass on the Mac with `--backend=both`; they were not run on Windows.
 - **Thread count:** frequencies and mode shapes are bit for bit the same with 1, 4 and 8 threads for the 62k shell and the 38k CHEXA, and with 1 and 4 threads for 600 modes.
 - **Accuracy:** in the review's comparison of nine decks, eight agree with the baseline to a relative 1.3e-11 or better. In the ninth, one mode differs by 1.0e-7, which is less than what a different start vector does to it in the baseline.
 - **Prototypes:** the digests of the commits equal those of the reviewed prototypes, for a shell and a CHEXA model after every fix.
 
-## Known weakness: gaps after a search that stops short
+## Fixed: gaps after a search that stops short
 
-With 300 modes on the 62k shell, the versions after P4 and P3 ended `UNCERTIFIED`: the first found 321 of the 341 modes below its upper check, the second 331 of 343. The status says so correctly, but the returned list has gaps.
+With 300 modes on the 62k shell, the versions after P4 and P3 ended `UNCERTIFIED`: the first found 321 of the 341 modes below its upper check, the second 331 of 343. The status said so correctly, but the returned list had gaps. Commit `6fa08de` fixes this.
 
-- **Mechanism:** if the first shift stops short of the wanted number of modes, the next shift is placed above the highest mode found. It can reach the wanted number while leaving a gap below it. The mode count then notices, and further factorizations fill the gap, up to a limit.
-- **Not new:** the baseline takes the same path for the same model. It recovers after 3 repeated searches, which is why it needs 40 s. Round-off decides whether the first shift stops short.
-- **Check of the final version:** 20 more shell cases, with 20k to 62k DOFs and 200 to 400 modes, 1 run each. Baseline and final version are `VERIFIED` in all 20, with the same last frequency. The final version took 21–52% less time, 37% in the median. It needed no repeated search in any of them, the baseline in one.
-- **What this does not show:** that the final version can never fail. A rare failure would not show up in 21 cases.
-- **To reproduce it:** build `a556174` and run `phase5-bench shell --target-dof 62500 --modes 300 --threads 4`. This was seen on an Apple M1; other CPUs round differently.
+- **Mechanism:** when the first shift stopped short of the wanted number of modes, the next shift was placed at a guess that could be far too high. The search there ended as soon as the total was reached, with modes between the two shifts still missing. The mode count noticed, and further factorizations filled the gaps, up to a limit of 24.
+- **Not new:** the baseline took the same path for the same model and recovered only after 3 repeated searches. Round-off decided whether the first shift stopped short.
+- **Fix:** the factorization at a shift already tells how many modes lie below it. The search now ends only when none of them is missing. A shift that is far too high is first moved down. As a safety net, the repair looks for up to 60 missing modes on both sides of a midpoint in one search.
+
+| Check | Before | With the fix |
+|---|---|---|
+| 62k shell, 300 modes, version after P3, which failed | 331 of 343 modes, 24 factorizations, `UNCERTIFIED` | all modes, 4 factorizations, `VERIFIED` |
+| 99 synthetic spectra, 100 to 300 modes | 2 `UNCERTIFIED`, 8 more with repeated searches | all `VERIFIED` and correct, no repeated searches |
+| Repair change alone, same spectra | 2 `UNCERTIFIED` | 1 `UNCERTIFIED` |
+| 20 shell cases, 20k to 62k DOFs, 200 to 400 modes | all `VERIFIED` | all `VERIFIED`, same last frequency |
+
+- **Cost:** none where no gap forms. Frequencies and mode shapes are bit for bit those of the version before in all eight generated benchmark models compared, and the times are the same: 20.20 and 20.07 s with 300 modes, 23.46 and 23.30 s with 600 modes (median of 3). In the ten synthetic spectra that had gaps, the number of steps changed by −29% to +12%.
+- **Tests:** all 184 Rust and 358 Python tests pass on the Mac. The new test `a_shift_that_is_too_high_leaves_no_gaps` uses two of the spectra that had gaps. No test targets the changed repair alone.
+- **Not run on Windows.** The Windows results in this report are from before this fix.
+- **To see the old behavior:** build `a556174` and run `phase5-bench shell --target-dof 62500 --modes 300 --threads 4`. This was seen on an Apple M1; other CPUs round differently.
+
+The check of the 20 shell cases against the baseline was made before this fix: the version with all performance fixes took 21–52% less time, 37% in the median.
 
 ## Not implemented
 
@@ -156,9 +168,8 @@ With 300 modes on the 62k shell, the versions after P4 and P3 ended `UNCERTIFIED
 
 ## Follow-ups
 
-1. **Gaps in the mode search:** place the second shift so that it leaves no gap, or allow more factorizations while they still find modes. This also saves time: the 300-mode shell takes twice as long when it happens.
-2. **Large buffers on some x86 processors:** `private-gemm-x86` 0.1.22, which `faer` uses, reserves a buffer of twice the L3 cache for each thread. On the Intel runner that was about 520 MiB per thread, or 2 GiB in the CTETRA10 case, before and after the fixes. The cause is read from the library's code and fits the measured steps; no fix was tested. It is probably reserved rather than used memory, but Windows counts it against its commit limit.
-3. **Many modes:** try P5 again for searches with several hundred modes.
-4. **Sweeps:** every point assembles the whole model again, an estimated 20% of the time of a sweep.
-5. **Several subcases:** the second one adds about 28% to the peak.
-6. **Memory warning:** include the search basis in the memory estimate, and warn when a model will not fit.
+1. **Large buffers on some x86 processors:** `private-gemm-x86` 0.1.22, which `faer` uses, reserves a buffer of twice the L3 cache for each thread. On the Intel runner that was about 520 MiB per thread, or 2 GiB in the CTETRA10 case, before and after the fixes. The cause is read from the library's code and fits the measured steps; no fix was tested. It is probably reserved rather than used memory, but Windows counts it against its commit limit.
+2. **Many modes:** try P5 again for searches with several hundred modes.
+3. **Sweeps:** every point assembles the whole model again, an estimated 20% of the time of a sweep.
+4. **Several subcases:** the second one adds about 28% to the peak.
+5. **Memory warning:** include the search basis in the memory estimate, and warn when a model will not fit.

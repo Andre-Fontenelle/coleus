@@ -52,6 +52,9 @@ const NEAR_ZERO_THETA_RATIO: f64 = 1e6;
 /// find the last few modes.
 const EXTRA_STEPS: usize = 40;
 
+/// Missing modes that one search looks for, however they are spread over the interval.
+const ONE_SEARCH: usize = 60;
+
 /// Rounds of shift-inverted Rayleigh–Ritz allowed to bring all modes within the residual gate.
 const MAX_REFINEMENTS: usize = 4;
 
@@ -584,12 +587,6 @@ enum ShiftFocus {
     /// (sorted by $|\theta|$ descending so near-shift modes on both sides converge cleanly and
     /// are deflated out, while counting target progress inside `[win_low, win_high]`).
     Interior { win_low: f64, win_high: f64 },
-    /// Upward march shift placed just above the highest locked eigenvalue `win_low`: Ritz
-    /// pairs closest to $\sigma$ converge first, but only $\lambda \ge$ `win_low` are locked.
-    /// Modes far *below* $\sigma$ are never locked here because their $\lambda$-relative
-    /// accuracy degrades like `ritz_tol * |sigma| / lambda`; gaps lower in the spectrum are
-    /// recovered by the Sturm-triggered bisection restarts instead.
-    Upward { win_low: f64 },
 }
 
 /// Active Lanczos basis: `Q`, `A Q` and `H = Q^T M A Q`, in one allocation each.
@@ -687,6 +684,51 @@ impl Basis {
     }
 }
 
+/// Factors at `sigma`, or closer to the modes found so far if far more than the `wanted` modes are
+/// missing below it. Returns the shift, how many modes are missing below it, and the factor.
+///
+/// The position of a shift is a guess from modes that have not converged or from the mode density,
+/// and can be far too high. Finding all modes below it would then take long, and stopping before
+/// would leave gaps between the found modes.
+fn next_shift(
+    engine: &mut ShiftEngine<'_>,
+    pool: &GlobalLockedPool,
+    sigma_low: f64,
+    nu_low: usize,
+    sigma: f64,
+    nudge_dir: f64,
+    wanted: usize,
+) -> Result<Option<(f64, usize, ShiftFactor, Vec<f64>)>, NastranError> {
+    let most = wanted + (wanted / 2).max(20);
+    let mut low = pool.approx_lams.iter().copied().fold(sigma_low, f64::max);
+    let mut missing_low = 0;
+    let mut high = f64::INFINITY;
+    let mut at = sigma;
+    let mut moves = 0;
+    loop {
+        let Some((s, nu, fac, s_vec)) = engine.probe_sturm_count(at, nudge_dir)? else {
+            return Ok(None);
+        };
+        let found = pool.approx_lams.iter().filter(|&&l| l > sigma_low && l < s).count();
+        let missing = nu.saturating_sub(nu_low).saturating_sub(found);
+        let too_low = moves > 0 && missing < wanted / 4;
+        // Keep some factorizations for the final check and for repairs.
+        if (missing <= most && !too_low) || s <= low || moves == 3 || engine.probes_used + 6 > engine.max_probes {
+            return Ok(Some((s, missing, fac, s_vec)));
+        }
+        engine.reclaim_spd_sym(fac);
+        moves += 1;
+        if too_low {
+            // The modes are not spread evenly: half way back to the last shift that was too high.
+            (low, missing_low) = (s, missing);
+            at = 0.5 * (s + high);
+        } else {
+            high = s;
+            at = low + (s - low) * (wanted.saturating_sub(missing_low).max(1) as f64 / (missing - missing_low) as f64);
+        }
+    }
+}
+
 /// Everything that a new block must be orthogonal to.
 fn locked_and_active<'a>(pool: &'a GlobalLockedPool, basis: &'a Basis) -> Vec<MatRef<'a, f64>> {
     let mut views = pool.views(0);
@@ -702,6 +744,7 @@ fn run_single_shift_lanczos(
     sigma: f64,
     focus: ShiftFocus,
     target_new_in_window: usize,
+    missing_below: usize,
     fac: &mut ShiftFactor,
     s_vec: &[f64],
     k_aa: &SymCsc<u32>,
@@ -728,7 +771,8 @@ fn run_single_shift_lanczos(
     }
 
     let remaining_rank = m_rank_bound.saturating_sub(pool.len());
-    let goal = target_new_in_window.min(remaining_rank);
+    let missing_below = missing_below.min(remaining_rank);
+    let goal = target_new_in_window.min(remaining_rank).max(missing_below);
     let m_max = (4 * goal + 4 * b).clamp(4 * b, 160).min(remaining_rank.max(b));
     let max_outer_steps = ((goal + 2 * b) * 14).clamp(40, 220);
     let ritz_tol = 1e-8f64;
@@ -783,6 +827,12 @@ fn run_single_shift_lanczos(
     extend(&mut basis, fac, pool, q1, mq1)?;
 
     let mut locked_in_window = 0usize;
+    let mut locked_below = 0usize;
+    // Modes on both sides of the shift converge, the closest first. So the goal alone could be met
+    // while modes further below are still missing.
+    let still_missing = |in_window: usize, below: usize| {
+        goal.saturating_sub(in_window).max(missing_below.saturating_sub(below))
+    };
     let mut total_locked_this_shift = 0usize;
     let mut stall_projects = 0usize;
     // Whether the current stall was already answered with a fresh random block.
@@ -793,7 +843,6 @@ fn run_single_shift_lanczos(
         match focus {
             ShiftFocus::AboveOnly => true,
             ShiftFocus::Interior { win_low, win_high } => lam >= win_low && lam <= win_high,
-            ShiftFocus::Upward { win_low } => lam >= win_low,
         }
     };
 
@@ -829,7 +878,7 @@ fn run_single_shift_lanczos(
         let active_dim = basis.dim;
         // Another shift needs a factorization and has slower solves. That pays off for many missing
         // modes, not for the last few.
-        let nearly_done = (goal - locked_in_window.min(goal)) * step <= EXTRA_STEPS * locked_in_window;
+        let nearly_done = still_missing(locked_in_window, locked_below) * step <= EXTRA_STEPS * locked_in_window;
         let is_last_step = step + 1 == max_outer_steps + EXTRA_STEPS
             || (step + 1 >= max_outer_steps && !nearly_done);
         let should_project = exhausted
@@ -838,7 +887,7 @@ fn run_single_shift_lanczos(
             || (basis_age == 3 && matches!(focus, ShiftFocus::AboveOnly))
             || active_dim >= m_max
             // Not at every step: each projection also computes the residuals of all candidates.
-            || (active_dim >= (goal.saturating_sub(locked_in_window)) + b && step % 4 == 3);
+            || (active_dim >= still_missing(locked_in_window, locked_below) + b && step % 4 == 3);
 
         if !should_project {
             continue;
@@ -857,13 +906,13 @@ fn run_single_shift_lanczos(
             ShiftFocus::AboveOnly => {
                 ritz_ord.sort_by(|&a, &c| s[c].total_cmp(&s[a]));
             }
-            ShiftFocus::Interior { .. } | ShiftFocus::Upward { .. } => {
+            ShiftFocus::Interior { .. } => {
                 // Largest |theta| (closest to sigma on either side) converge fastest!
                 ritz_ord.sort_by(|&a, &c| s[c].abs().total_cmp(&s[a].abs()));
             }
         }
 
-        let need = goal.saturating_sub(locked_in_window);
+        let need = still_missing(locked_in_window, locked_below);
         let check_count = (need + 2 * b).min(active_dim);
         let mut newly_conv: Vec<usize> = Vec::new();
         let mut keep_unconv: Vec<usize> = Vec::new();
@@ -887,11 +936,6 @@ fn run_single_shift_lanczos(
             }
             if theta.abs() <= 1e-300 {
                 continue;
-            }
-            if let ShiftFocus::Upward { win_low } = focus
-                && sigma + 1.0 / theta < win_low - 1e-9 * win_low.abs().max(1.0)
-            {
-                continue; // below the march window: neither lock nor keep
             }
             if rank_i < check_count {
                 let rel_ritz = res_norm[rank_i] / theta.abs().max(1e-300);
@@ -922,7 +966,7 @@ fn run_single_shift_lanczos(
 
                 let contiguous_ok = match focus {
                     ShiftFocus::AboveOnly => newly_conv.len() == rank_i || exhausted,
-                    ShiftFocus::Interior { .. } | ShiftFocus::Upward { .. } => true,
+                    ShiftFocus::Interior { .. } => true,
                 };
                 if rel_ritz <= ritz_tol && contiguous_ok {
                     newly_conv.push(col_i);
@@ -968,9 +1012,11 @@ fn run_single_shift_lanczos(
             for lam in new_lams {
                 if in_window(lam) {
                     locked_in_window += 1;
+                    locked_below += usize::from(lam < sigma);
                 }
             }
         }
+        let found_all = still_missing(locked_in_window, locked_below) == 0;
 
         if total_locked_this_shift == prev_total && active_dim >= m_max {
             stall_projects += 1;
@@ -992,7 +1038,7 @@ fn run_single_shift_lanczos(
         // them, so restart from a fresh block before giving up on this shift.
         // Keeping the old basis would carry the inaccuracy along and stall again.
         let stalled = stall_projects >= 2 && !refreshed;
-        if (near_zero_found || stalled) && !exhausted && !is_last_step && locked_in_window < goal {
+        if (near_zero_found || stalled) && !exhausted && !is_last_step && !found_all {
             if near_zero_found {
                 basis_age = 0;
             } else {
@@ -1008,7 +1054,7 @@ fn run_single_shift_lanczos(
             continue;
         }
 
-        if locked_in_window >= goal || exhausted || is_last_step || stall_projects >= 4 {
+        if found_all || exhausted || is_last_step || stall_projects >= 4 {
             // An exhausted space is invariant, so its remaining Ritz vectors are exact enough to
             // lock. At the step limit they are not: locked, they would pass for found modes.
             if exhausted
@@ -1048,7 +1094,7 @@ fn run_single_shift_lanczos(
         // Wu–Simon thick restart when active_dim >= m_max OR deflate newly locked vectors
         if active_dim >= m_max || !newly_conv.is_empty() {
             let keep_max = if active_dim >= m_max {
-                (goal.saturating_sub(locked_in_window) + 2 * b)
+                (still_missing(locked_in_window, locked_below) + 2 * b)
                     .min(m_max / 2)
                     .min(keep_unconv.len())
             } else {
@@ -1498,6 +1544,7 @@ pub fn sparse_step8_multi_shift_lanczos(
             sigma_low,
             focus0,
             target_with_guard,
+            0,
             &mut fac0,
             &sv0,
             k_aa,
@@ -1531,7 +1578,10 @@ pub fn sparse_step8_multi_shift_lanczos(
     {
         // Place interior shift just below the unconverged Ritz estimate
         let sigma_jump = est_lam - 1e-2 * (est_lam - sigma_low).max(1e-3);
-        if let Some((s_j, _nu_j, mut fac_j, sv_j)) = engine.probe_sturm_count(sigma_jump, -1.0)? {
+        let wanted = target_with_guard.saturating_sub(pool.len());
+        if let Some((s_j, missing_below, mut fac_j, sv_j)) =
+            next_shift(&mut engine, &pool, sigma_low, nu_low, sigma_jump, -1.0, wanted)?
+        {
             shifts_used += 1;
             let _ = run_single_shift_lanczos(
                 s_j,
@@ -1539,7 +1589,8 @@ pub fn sparse_step8_multi_shift_lanczos(
                     win_low: sigma_low,
                     win_high: sigma_v2_opt.unwrap_or(f64::INFINITY),
                 },
-                target_with_guard.saturating_sub(pool.len()),
+                wanted,
+                missing_below,
                 &mut fac_j,
                 &sv_j,
                 k_aa,
@@ -1564,11 +1615,9 @@ pub fn sparse_step8_multi_shift_lanczos(
     }
 
     // ND requested without V2 and still under-delivered after Shift 0 (+ interior jump): march
-    // upward with shifts placed just above the highest locked eigenvalue, locking only modes
-    // above it. Without this, the upper Sturm probe below would be placed just above the
-    // highest *found* mode and certify a short result (fewer than ND modes although more
-    // exist) as VERIFIED. If the Sturm count at the march shift already covers ND, the
-    // shortfall is a gap among locked modes and Phase C's bisection restarts recover it.
+    // upward with shifts placed just above the highest locked eigenvalue. Without this, the upper
+    // Sturm probe below would be placed just above the highest *found* mode and certify a short
+    // result (fewer than ND modes although more exist) as VERIFIED.
     if sigma_v2_opt.is_none() {
         let want_above = nd_target.min(mass_info.rank_bound.saturating_sub(nu_low));
         let mut marches = 0usize;
@@ -1600,20 +1649,21 @@ pub fn sparse_step8_multi_shift_lanczos(
                 0.05
             };
             let sigma_m = lam_hi + frac * span;
-            let Some((s_m, _nu_m, mut fac_m, sv_m)) = engine.probe_sturm_count(sigma_m, 1.0)? else {
+            // Modes far below the shift are less accurate. If they miss the residual gate, the
+            // refinement at `sigma_low` corrects them.
+            let wanted = want_above.saturating_sub(found_above) + b;
+            let Some((s_m, missing_below, mut fac_m, sv_m)) =
+                next_shift(&mut engine, &pool, sigma_low, nu_low, sigma_m, 1.0, wanted)?
+            else {
                 break;
             };
-            // Phase 5: always run the upward Lanczos here, even when `nu(s_m)` already covers
-            // ND. The missing modes may lie in `(lam_hi, s_m)` (dense shell spectra: 26 of 100
-            // modes sat within 5% of the span above `lam_hi` on a 62k-DOF cylinder), not only
-            // in gaps among the locked modes. If they are gaps, this run locks nothing new,
-            // the loop stops, and Phase C's bisection restarts recover them.
             shifts_used += 1;
             marches += 1;
             let (n_new, _) = run_single_shift_lanczos(
                 s_m,
-                ShiftFocus::Upward { win_low: lam_hi },
-                want_above.saturating_sub(found_above) + b,
+                ShiftFocus::Interior { win_low: sigma_low, win_high: f64::INFINITY },
+                wanted,
+                missing_below,
                 &mut fac_m,
                 &sv_m,
                 k_aa,
@@ -1681,6 +1731,7 @@ pub fn sparse_step8_multi_shift_lanczos(
                     // Exactly the missing modes: the window holds no more, so a larger goal could
                     // not be met and the search would run on to its step limit.
                     want_in_band.saturating_sub(cur_in_band),
+                    0,
                     &mut fac_v2,
                     &sv_v2,
                     k_aa,
@@ -1832,15 +1883,20 @@ pub fn sparse_step8_multi_shift_lanczos(
                 let exp_right = nu_b.saturating_sub(nu_mid);
 
                 restart_fac = Some((s_mid, fac_mid, sv_mid));
-                if exp_left > found_left && exp_right > found_right {
+                let missing_left = exp_left.saturating_sub(found_left);
+                let missing_right = exp_right.saturating_sub(found_right);
+                if missing_left > 0 && missing_right > 0 && missing_left + missing_right <= ONE_SEARCH {
+                    // This shift lies between the missing modes, so one search can find them all.
+                    break;
+                } else if missing_left > 0 && missing_right > 0 {
                     // Both halves have missing modes: queue right half and narrow into left half
                     suspect_queue.push_back((s_mid, b_hi, nu_mid, nu_b));
                     b_hi = s_mid;
                     nu_b = nu_mid;
-                } else if exp_left > found_left {
+                } else if missing_left > 0 {
                     b_hi = s_mid;
                     nu_b = nu_mid;
-                } else if exp_right > found_right {
+                } else if missing_right > 0 {
                     a = s_mid;
                     nu_a = nu_mid;
                 } else {
@@ -1885,6 +1941,7 @@ pub fn sparse_step8_multi_shift_lanczos(
                     win_high: b_hi + pad,
                 },
                 missing, // no more than the interval holds, or the search could not finish early
+                0,
                 &mut fac_res,
                 &sv_res,
                 k_aa,
@@ -2448,5 +2505,23 @@ mod tests {
         let (few, _) = solve_parts(0, &lams, Some(10), v2);
         assert_eq!(few.sturm_status, SturmStatus::Verified, "{}", few.sturm_detail);
         assert_eq!(few.eigenvalues.len(), 10);
+    }
+
+    /// When the first search stops short, the next shift is only a guess. The searches must not end
+    /// with modes missing below it, however far off it is: filling such gaps later used up the
+    /// limit on factorizations.
+    #[test]
+    fn a_shift_that_is_too_high_leaves_no_gaps() {
+        let even: Vec<f64> = (0..1500).map(|i| 1.0e4 * (1.0 + 0.0003 * i as f64)).collect();
+        let growing: Vec<f64> = (0..1500).map(|i| 1.0e4 * (0.0012 * i as f64).exp()).collect();
+        for lams in [even, growing] {
+            let (out, steps) = solve_parts(0, &lams, Some(300), None);
+            assert_eq!(out.sturm_status, SturmStatus::Verified, "{}", out.sturm_detail);
+            assert_eq!(out.eigenvalues.len(), 300);
+            for (found, exact) in out.eigenvalues.iter().zip(&lams) {
+                assert!((found - exact).abs() <= 1e-9 * exact, "{found} {exact}");
+            }
+            assert!(steps.len() <= 4, "steps per shift: {steps:?}");
+        }
     }
 }

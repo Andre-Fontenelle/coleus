@@ -105,6 +105,8 @@ A search stops at its step limit (at most 220), unless its pace so far would fin
 
 If two full projections in a row lock nothing, the search discards its basis and continues once from a fresh random block before it gives up on the shift. This finds the remaining copies of eigenvalues repeated more than $b$ times, such as the rigid-body modes of several loose parts, without extra shifts (`many_zero_modes_do_not_need_extra_shifts`). Shifts that search a counted interval ask for exactly the modes missing from it, since a larger goal could never be met.
 
+If the first shift stops short of the wanted number of modes, further shifts follow. Their position is a guess, from a mode that has not converged or from the mode density, and modes on both sides of a shift converge, the closest first. Stopping at the wanted number could therefore leave gaps below the shift. Its Sturm count tells how many modes are still missing there, and the search ends only when it has found them all. If far more modes than wanted are missing below the shift, `next_shift` first moves it down (`a_shift_that_is_too_high_leaves_no_gaps`).
+
 Whenever Ritz pairs converge, `GlobalLockedPool::try_lock_candidates` merges them into the cross-shift `f64` locked subspace with **principal-angle deduplication ($\sin\theta \ge 10^{-6}\text{ rad}$)** so adjacent shifts can never inject duplicate "ghost" modes:
 
 ```rust
@@ -133,7 +135,7 @@ To mathematically **prove** no eigenvalues were missed (especially high-multipli
 1. Places $\sigma_{\text{high}}$ at the midpoint between $\lambda_{\text{last}}$ and the next guard eigenvalue (or at $\sigma_{V2}$ when `V2` governs).
 2. Calls `engine.count_only(sigma_high, 1.0)`, which computes the inertia with `MultifrontalLdlt` but does not store the factor, as the count is almost always the expected one. If $\sigma_{\text{high}}$ happens to land on an exact eigenvalue (`inertia() == None`), drops the factor and tries up to 2 tiny nudges ($\pm 10^{-5} \max(|\sigma|, 1)$).
 3. Compares `n_found` in $(\sigma_{\text{low}}, \sigma_{\text{high}}]$ against `n_expected = nu_high - nu_low`.
-4. If `n_found < n_expected`, pushes `(sigma_low, sigma_high, nu_low, nu_high)` onto `suspect_queue` and runs **up to 4 Sturm bisections** to bracket the exact interval containing the missing modes — reusing the last certified midpoint factor for a zero-waste Lanczos restart!
+4. If `n_found < n_expected`, pushes `(sigma_low, sigma_high, nu_low, nu_high)` onto `suspect_queue` and runs **up to 4 Sturm bisections** to bracket the exact interval containing the missing modes — reusing the last certified midpoint factor for a zero-waste Lanczos restart! If at most 60 modes are missing and some lie on each side of a midpoint, the bisection stops there and one search looks for all of them.
 
 ```rust
 // rust/crates/nastran-linalg/src/multi_shift.rs

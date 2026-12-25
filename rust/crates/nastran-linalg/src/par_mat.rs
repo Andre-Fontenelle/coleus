@@ -123,23 +123,36 @@ pub(crate) fn m_orthogonalize(v: &mut Mat<f64>, mv: &mut Mat<f64>, q: &[Mat<f64>
 }
 
 /// Eigenvalues in ascending order, and the eigenvectors in the columns of `u`.
-pub(crate) struct SymEigen {
+pub struct SymEigen {
     pub s: Vec<f64>,
     pub u: Mat<f64>,
 }
 
 /// Eigendecomposition of a symmetric matrix from its lower triangle, or `None` without convergence.
-pub(crate) fn sym_eigen(a: MatRef<'_, f64>) -> Option<SymEigen> {
+pub fn sym_eigen(a: MatRef<'_, f64>) -> Option<SymEigen> {
     let n = a.nrows();
     if n == 0 {
         return Some(SymEigen { s: vec![], u: Mat::zeros(0, 0) });
     }
     let par = par_for_dim(n);
+    // `faer` treats some entries below an absolute limit of about 1e-15 as zero. The matrices of
+    // the mode search have entries of 1e-9 and less, so bring the largest one near 1.
+    let largest = (0..n).flat_map(|j| (j..n).map(move |i| a[(i, j)].abs())).fold(0.0f64, f64::max);
+    let scale = power_of_two_below(largest);
+    let a = Mat::<f64>::from_fn(n, n, |i, j| if i >= j { a[(i, j)] / scale } else { 0.0 });
+    let a = a.as_ref();
     let mut s = faer::diag::Diag::<f64>::zeros(n);
     let mut u = Mat::<f64>::zeros(n, n);
     let mut mem = MemBuffer::new(self_adjoint_evd_scratch::<f64>(n, ComputeEigenvectors::Yes, par, Spec::default()));
     self_adjoint_evd(a, s.as_mut(), Some(u.as_mut()), par, MemStack::new(&mut mem), Spec::default()).ok()?;
-    Some(SymEigen { s: s.column_vector().iter().copied().collect(), u })
+    Some(SymEigen { s: s.column_vector().iter().map(|v| v * scale).collect(), u })
+}
+
+/// The largest power of two that is not above `x`, from the exponent bits, so that dividing by it
+/// is exact. 1 for zero, infinity and NaN.
+fn power_of_two_below(x: f64) -> f64 {
+    let exponent = x.abs().to_bits() & f64::INFINITY.to_bits();
+    if exponent == 0 || exponent == f64::INFINITY.to_bits() { 1.0 } else { f64::from_bits(exponent) }
 }
 
 /// Singular values in descending order and the left singular vectors, one column for each, or
@@ -264,5 +277,28 @@ mod tests {
 
         a[(3, 3)] = -1.0;
         assert!(cholesky(a.as_ref()).is_none());
+    }
+
+    #[test]
+    fn eigenvectors_of_a_matrix_with_tiny_entries_are_accurate() {
+        for x in [1.0, 1.5, 2.0, 3e-9, 1e-300, 1e300] {
+            let p = power_of_two_below(x);
+            assert!(p <= x && x < 2.0 * p && p.to_bits() << 12 == 0, "{x} {p}");
+        }
+        assert_eq!([0.0, f64::INFINITY, f64::NAN].map(power_of_two_below), [1.0; 3]);
+
+        // Eigenvalues 1 / lambda over some decades, as in the mode search.
+        for n in [100, 160, 300] {
+            let mut v = tall(n, n, 3);
+            v = Mat::from_fn(n, n, |i, j| ((i * (j + 3)) as f64 * 0.7 + v[(i, j)]).sin());
+            let q = v.qr().compute_thin_Q();
+            let theta: Vec<f64> = (0..n).map(|j| 1e-9 * 0.93f64.powi(j as i32)).collect();
+            let a = Mat::<f64>::from_fn(n, n, |i, j| q[(i, j)] * theta[j]) * q.transpose();
+            let a = Mat::from_fn(n, n, |i, j| 0.5 * (a[(i, j)] + a[(j, i)]));
+            let e = sym_eigen(a.as_ref()).unwrap();
+            let us = Mat::<f64>::from_fn(n, n, |i, j| e.u[(i, j)] * e.s[j]);
+            let residual = max_diff(&(&a * &e.u), &us) / 1e-9;
+            assert!(residual <= 1e-13, "n = {n}: {residual:e}");
+        }
     }
 }

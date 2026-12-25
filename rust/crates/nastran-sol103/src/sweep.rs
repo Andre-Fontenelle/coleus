@@ -16,6 +16,7 @@ use nastran_core::{
     CancellationToken, DeckRequest, GIdx, Mat1, Mat8, Model, NastranError, NoProgress, ProgressEvent, ProgressSink,
     ResolvedGeometry, SolveConfig, SturmStatus, USetTable,
 };
+use nastran_linalg::par_mat::{SymEigen, sym_eigen};
 use nastran_linalg::{
     Csc, FaerSpdCholesky, FaerSymbolic, ReadOutput, SpdFactor, SymCsc, UnionSymPattern, default_core_ordering,
     symmetrize_dense,
@@ -761,11 +762,10 @@ fn small_eigh(k: &Mat<f64>, m: &Mat<f64>, sigma: f64, n: usize) -> Result<(Vec<f
     solve_lower_triangular_in_place(llt.L(), c.as_mut(), Par::Seq);
     let mut c = c.transpose().to_owned();
     solve_lower_triangular_in_place(llt.L(), c.as_mut(), Par::Seq);
-    let eig = symmetrize_dense(c.as_ref()).self_adjoint_eigen(Side::Lower).map_err(|_| eig_failed())?;
-    let s = eig.S().column_vector();
+    let SymEigen { s, u } = sym_eigen(symmetrize_dense(c.as_ref()).as_ref()).ok_or_else(eig_failed)?;
     let cut = 1e-14 * s[r - 1];
     let pick: Vec<usize> = (0..r).rev().filter(|&i| s[i] > cut).take(n).collect();
-    let mut q = Mat::<f64>::from_fn(r, pick.len(), |i, j| eig.U()[(i, pick[j])] / s[pick[j]].sqrt());
+    let mut q = Mat::<f64>::from_fn(r, pick.len(), |i, j| u[(i, pick[j])] / s[pick[j]].sqrt());
     solve_upper_triangular_in_place(llt.L().transpose(), q.as_mut(), Par::Seq);
     Ok((pick.iter().map(|&i| sigma + 1.0 / s[i]).collect(), q))
 }

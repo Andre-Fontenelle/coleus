@@ -8,6 +8,7 @@ use faer::prelude::Solve;
 use nastran_core::{MpcEquation, NastranError, USetTable};
 use rayon::prelude::*;
 
+use crate::par_mat::left_svd;
 use crate::rect_csc::{Csc, partition_sym_csc};
 use crate::sym_csc::SymCsc;
 
@@ -192,10 +193,9 @@ pub fn sparse_mce_eliminate(
             }
             let singular_lu = u_max <= 0.0 || u_min <= 1e-12 * u_max;
             let singular_svd = if !singular_lu && k <= 256 {
-                let svd = r_mm_blk.thin_svd().map_err(|_| {
+                let (s, _) = left_svd(r_mm_blk.as_ref()).ok_or_else(|| {
                     NastranError::fatal_2101("MCE1", "SVD failed while conditioning R_mm cluster.")
                 })?;
-                let s = svd.S().column_vector();
                 let smax = s[0].abs();
                 let smin = s[k - 1].abs();
                 smax <= 0.0 || smin <= 1e-12 * smax

@@ -28,6 +28,7 @@ use nastran_elements::{
     OutputKind, collect_elements, element_dofs, element_quality_warnings, eval_element, output_kind,
     recover_element_modes,
 };
+use nastran_linalg::par_mat::tmul;
 use nastran_linalg::{
     Csc, ElemEval, FaerSpdCholesky, FaerSymbolic,
     OrderingKind, ReadOutput, SpdFactor, SymCsc, UnionSymPattern, assemble_batched_ema, default_core_ordering,
@@ -912,8 +913,8 @@ fn solve_steps5_to_12(
         smp.m_aa.spmv_dense(phi_a_norm.as_ref(), m_phi_a.as_mut());
         smp.k_aa.spmv_dense(phi_a_norm.as_ref(), k_phi_a.as_mut());
     }
-    let m_hh = symmetrize_dense((phi_a_norm.transpose() * &m_phi_a).as_ref());
-    let k_hh = symmetrize_dense((phi_a_norm.transpose() * &k_phi_a).as_ref());
+    let m_hh = symmetrize_dense(tmul(phi_a_norm.as_ref(), m_phi_a.as_ref()).as_ref());
+    let k_hh = symmetrize_dense(tmul(phi_a_norm.as_ref(), k_phi_a.as_ref()).as_ref());
     warnings.extend(round_off_warning(&smp.k_aa.diagonal(), &phi_a_norm, &k_hh, &read_out.is_rigid_body));
     drop(m_phi_a);
     drop(k_phi_a);
@@ -1055,7 +1056,7 @@ fn solve_steps5_to_12(
     let mut participation_row_major = vec![0.0f64; n_modes * 6];
     let mut effective_mass_row_major = vec![0.0f64; n_modes * 6];
     if n_modes > 0 {
-        let l_mat = phi_g.transpose() * &gpwg.v_m; // n_modes x 6
+        let l_mat = tmul(phi_g.as_ref(), gpwg.v_m.as_ref()); // n_modes x 6
         for m in 0..n_modes {
             let gm = gen_mass[m];
             if gm > 0.0 {

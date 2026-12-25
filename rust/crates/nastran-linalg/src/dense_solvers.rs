@@ -12,9 +12,10 @@ use std::f64::consts::PI;
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::lblt::factor::{LbltParams, cholesky_in_place, cholesky_in_place_scratch};
 use faer::linalg::cholesky::lblt::solve::{solve_in_place_with_conj, solve_in_place_scratch};
-use faer::{Conj, Mat, MatRef, Par, Side, Spec};
+use faer::{Conj, Mat, MatRef, Par, Spec};
 use nastran_core::{EigrlCard, NastranError, SturmStatus};
 
+use crate::par_mat::{cholesky, left_svd, mul, sym_eigen, tmul};
 use crate::rect_csc::sym_csc_to_dense;
 use crate::sym_csc::SymCsc;
 
@@ -82,12 +83,11 @@ pub fn equilibrated_eigh(a: MatRef<'_, f64>) -> Result<(Vec<f64>, Mat<f64>, Vec<
             a_eq[(j, i)] = v;
         }
     }
-    let eig = a_eq
-        .self_adjoint_eigen(Side::Lower)
-        .map_err(|_| NastranError::fatal_2101("READ", "Dense symmetric eigendecomposition failed."))?;
-    let s = eig.S().column_vector();
+    let eig = sym_eigen(a_eq.as_ref())
+        .ok_or_else(|| NastranError::fatal_2101("READ", "Dense symmetric eigendecomposition failed."))?;
+    let s = &eig.s;
     let evals: Vec<f64> = (0..n).map(|i| s[i]).collect();
-    let evecs = eig.U().to_owned();
+    let evecs = eig.u;
     Ok((evals, evecs, s_vec))
 }
 
@@ -235,10 +235,10 @@ pub fn dense_generalized_eigh_shift_invert(
         }
     }
 
-    let Ok(llt) = k_sig_eq.llt(Side::Lower) else {
+    let Some(l) = cholesky(k_sig_eq.as_ref()) else {
         return dense_generalized_eigh_spd(k, m);
     };
-    let l = llt.L();
+    let l = l.as_ref();
     // Solve L * Z = M_eq
     let mut z = m_eq;
     faer::linalg::triangular_solve::solve_lower_triangular_in_place(l, z.as_mut(), Par::Seq);
@@ -246,11 +246,11 @@ pub fn dense_generalized_eigh_shift_invert(
     let mut c = z.transpose().to_owned();
     faer::linalg::triangular_solve::solve_lower_triangular_in_place(l, c.as_mut(), Par::Seq);
     let c_sym = symmetrize_dense(c.as_ref());
-    let eig = c_sym.self_adjoint_eigen(Side::Lower).map_err(|_| {
+    let eig = sym_eigen(c_sym.as_ref()).ok_or_else(|| {
         NastranError::fatal_2101("READ", "Dense shift-invert symmetric eigensolve failed.")
     })?;
-    let s = eig.S().column_vector();
-    let mut vecs = eig.U().to_owned();
+    let s = &eig.s;
+    let mut vecs = eig.u;
     // Back-solve L^T * Y = U, then unscale Phi = S * Y
     faer::linalg::triangular_solve::solve_upper_triangular_in_place(
         l.transpose(),
@@ -345,8 +345,8 @@ pub fn dense_generalized_eigh_spd(
     let m_sym = symmetrize_dense(m);
 
     // Try Cholesky M = L L^T first; if near-singular, fall back to eigensqrt M^{-1/2}
-    if let Ok(llt) = m_sym.llt(Side::Lower) {
-        let l = llt.L();
+    if let Some(l) = cholesky(m_sym.as_ref()) {
+        let l = l.as_ref();
         // Solve L * Z = K_sym
         let mut z = k_sym.clone();
         faer::linalg::triangular_solve::solve_lower_triangular_in_place(
@@ -362,12 +362,12 @@ pub fn dense_generalized_eigh_spd(
             Par::Seq,
         );
         let c_sym = symmetrize_dense(c.as_ref());
-        let eig = c_sym.self_adjoint_eigen(Side::Lower).map_err(|_| {
+        let eig = sym_eigen(c_sym.as_ref()).ok_or_else(|| {
             NastranError::fatal_2101("READ", "Dense symmetric eigensolve failed in generalized solver.")
         })?;
-        let s = eig.S().column_vector();
+        let s = &eig.s;
         let evals: Vec<f64> = (0..n).map(|i| s[i]).collect();
-        let mut vecs = eig.U().to_owned();
+        let mut vecs = eig.u;
         // Back-solve L^T * Phi = U
         faer::linalg::triangular_solve::solve_upper_triangular_in_place(
             l.transpose(),
@@ -378,11 +378,11 @@ pub fn dense_generalized_eigh_spd(
     }
 
     // Fallback: symmetric eigendecomposition M = Q D Q^T -> M^{-1/2} K M^{-1/2}
-    let m_eig = m_sym.self_adjoint_eigen(Side::Lower).map_err(|_| {
+    let m_eig = sym_eigen(m_sym.as_ref()).ok_or_else(|| {
         NastranError::fatal_2101("READ", "Dense M eigensolve failed in generalized fallback.")
     })?;
-    let ms = m_eig.S().column_vector();
-    let mu = m_eig.U();
+    let ms = &m_eig.s;
+    let mu = m_eig.u.as_ref();
     let mmax = (0..n).map(|i| ms[i].abs()).fold(0.0f64, f64::max);
     let mut t = Mat::<f64>::zeros(n, n);
     for j in 0..n {
@@ -395,13 +395,13 @@ pub fn dense_generalized_eigh_spd(
             t[(i, j)] = mu[(i, j)] * inv_sqrt;
         }
     }
-    let c_sym = symmetrize_dense((t.transpose() * &k_sym * &t).as_ref());
-    let eig = c_sym.self_adjoint_eigen(Side::Lower).map_err(|_| {
+    let c_sym = symmetrize_dense(mul(tmul(t.as_ref(), k_sym.as_ref()).as_ref(), t.as_ref()).as_ref());
+    let eig = sym_eigen(c_sym.as_ref()).ok_or_else(|| {
         NastranError::fatal_2101("READ", "Dense generalized fallback eigensolve failed.")
     })?;
-    let s = eig.S().column_vector();
+    let s = &eig.s;
     let evals: Vec<f64> = (0..n).map(|i| s[i]).collect();
-    let vecs = &t * eig.U();
+    let vecs = mul(t.as_ref(), eig.u.as_ref());
     Ok((evals, vecs))
 }
 
@@ -417,14 +417,14 @@ pub(crate) fn graded_generalized_eigh(
     const TOL: f64 = 1e-15;
     const MAX_SWEEPS: usize = 30;
     let n = h.nrows();
-    let llt = symmetrize_dense(g).llt(Side::Lower).map_err(|_| {
+    let l = cholesky(symmetrize_dense(g).as_ref()).ok_or_else(|| {
         NastranError::fatal_2101("READ", "Locked eigenvectors are linearly dependent (refinement).")
     })?;
     // A = L^-1 H L^-T
     let mut z = symmetrize_dense(h);
-    faer::linalg::triangular_solve::solve_lower_triangular_in_place(llt.L(), z.as_mut(), Par::Seq);
+    faer::linalg::triangular_solve::solve_lower_triangular_in_place(l.as_ref(), z.as_mut(), Par::Seq);
     let mut a = z.transpose().to_owned();
-    faer::linalg::triangular_solve::solve_lower_triangular_in_place(llt.L(), a.as_mut(), Par::Seq);
+    faer::linalg::triangular_solve::solve_lower_triangular_in_place(l.as_ref(), a.as_mut(), Par::Seq);
     let mut a = symmetrize_dense(a.as_ref());
     let mut v = Mat::<f64>::identity(n, n);
 
@@ -466,7 +466,7 @@ pub(crate) fn graded_generalized_eigh(
             break;
         }
     }
-    faer::linalg::triangular_solve::solve_upper_triangular_in_place(llt.L().transpose(), v.as_mut(), Par::Seq);
+    faer::linalg::triangular_solve::solve_upper_triangular_in_place(l.transpose(), v.as_mut(), Par::Seq);
     Ok(((0..n).map(|i| a[(i, i)]).collect(), v))
 }
 
@@ -610,22 +610,22 @@ pub(crate) fn split_rigid_body_modes(
     }
     let mut mr = Mat::<f64>::zeros(na, n_rb);
     m_aa.spmv_dense(r_all.as_ref(), mr.as_mut());
-    let Ok(g_eig) = symmetrize_dense((r_all.transpose() * &mr).as_ref()).self_adjoint_eigen(Side::Lower) else {
+    let Some(g_eig) = sym_eigen(symmetrize_dense(tmul(r_all.as_ref(), mr.as_ref()).as_ref()).as_ref()) else {
         return ZeroModes { zero, rigid: rb };
     };
-    let gs = g_eig.S().column_vector();
+    let gs = &g_eig.s;
     let gmax = (0..n_rb).map(|i| gs[i]).fold(0.0f64, f64::max);
     let keep: Vec<usize> = (0..n_rb).filter(|&i| gs[i] > 1e-12 * gmax).collect();
-    let gu = g_eig.U();
+    let gu = g_eig.u.as_ref();
     let w = Mat::<f64>::from_fn(n_rb, keep.len(), |r, c| gu[(r, keep[c])] / gs[keep[c]].sqrt());
 
     // Eigenvectors of C C^T, C = Phi_z^T M R: eigenvalue 1 = rigid-body motion, below 1 = mechanism.
     let phi_z = Mat::<f64>::from_fn(na, cols.len(), |r, c| phi[(r, cols[c])]);
-    let c = phi_z.transpose() * &mr * &w;
-    let Ok(eig) = symmetrize_dense((&c * c.transpose()).as_ref()).self_adjoint_eigen(Side::Lower) else {
+    let c = mul(tmul(phi_z.as_ref(), mr.as_ref()).as_ref(), w.as_ref());
+    let Some(eig) = sym_eigen(symmetrize_dense(mul(c.as_ref(), c.transpose()).as_ref()).as_ref()) else {
         return ZeroModes { zero, rigid: rb };
     };
-    let rotated = &phi_z * eig.U();
+    let rotated = mul(phi_z.as_ref(), eig.u.as_ref());
     let flags: Vec<bool> = (0..cols.len()).map(|c| is_rigid(&rotated, c)).collect();
     if flags.iter().filter(|&&f| f).count() <= n_rigid {
         return ZeroModes { zero, rigid: rb };
@@ -658,14 +658,12 @@ pub fn build_rigid_body_basis(d_a: Option<MatRef<'_, f64>>) -> Option<Mat<f64>> 
     if d.nrows() == 0 || d.ncols() == 0 {
         return None;
     }
-    let svd = d.thin_svd().ok()?;
-    let s = svd.S().column_vector();
-    let u = svd.U();
-    let smax = (0..s.nrows()).map(|i| s[i].abs()).fold(0.0f64, f64::max);
+    let (s, u) = left_svd(d)?;
+    let smax = s.iter().map(|v| v.abs()).fold(0.0f64, f64::max);
     if smax <= 0.0 {
         return None;
     }
-    let keep: Vec<usize> = (0..s.nrows()).filter(|&i| s[i] > 1e-12 * smax).collect();
+    let keep: Vec<usize> = (0..s.len()).filter(|&i| s[i] > 1e-12 * smax).collect();
     if keep.is_empty() {
         return None;
     }
@@ -813,11 +811,11 @@ pub fn dense_step8_solve(
                 k_null_eq[(j, i)] = v;
             }
         }
-        let kn_eig = k_null_eq.self_adjoint_eigen(Side::Lower).map_err(|_| {
+        let kn_eig = sym_eigen(k_null_eq.as_ref()).ok_or_else(|| {
             NastranError::fatal_2101("READ", "Eigensolve on K_null failed.")
         })?;
-        let kn_s = kn_eig.S().column_vector();
-        let kn_u = kn_eig.U();
+        let kn_s = &kn_eig.s;
+        let kn_u = kn_eig.u.as_ref();
         let kn_scale = (0..n_null)
             .map(|i| kn_s[i].abs())
             .fold(0.0f64, f64::max)

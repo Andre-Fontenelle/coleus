@@ -5,6 +5,7 @@
 use faer::{Mat, Side};
 use nastran_core::{Model, ModelParams, NastranError, ResolvedGeometry, USetTable};
 use nastran_elements::skew3;
+use nastran_linalg::par_mat::{mul, tmul};
 use nastran_linalg::{SymCsc, symmetrize_dense};
 
 /// Output of Step 3 (`GPWG`).
@@ -139,8 +140,8 @@ impl GpwgResult {
             }
         }
 
-        let d_g_new = &self.d_g * &psi;
-        let v_m_new = &self.v_m * &psi;
+        let d_g_new = mul(self.d_g.as_ref(), psi.as_ref());
+        let v_m_new = mul(self.v_m.as_ref(), psi.as_ref());
 
         let mut m0_old = Mat::<f64>::zeros(6, 6);
         for i in 0..6 {
@@ -229,7 +230,7 @@ pub fn compute_gpwg(
 
     // M_0 = D_g^T * (V_M / wtmass) in input weight/mass units per MSC Nastran GPWG
     let inv_wt = 1.0 / params.wtmass;
-    let m0_mat = symmetrize_dense((d_g.transpose() * &v_m).as_ref());
+    let m0_mat = symmetrize_dense(tmul(d_g.as_ref(), v_m.as_ref()).as_ref());
     let mut m0 = [[0.0f64; 6]; 6];
     for i in 0..6 {
         for j in 0..6 {

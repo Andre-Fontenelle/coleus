@@ -24,7 +24,7 @@ The orchestrator selects between two mathematically unified paths based on `conf
 
 - **Dense Path (`n_a <= dense_threshold` — `dense_step8_solve`)**: Performs exact equilibrated `null(K) ∩ null(M)` checks, exact Schur-complement / QR condensation of massless DOFs, equilibrated shift-invert Cholesky (`dense_generalized_eigh_shift_invert`) to prevent $\epsilon \lambda_{\max}$ pollution on slender structures, and dense Bunch–Kaufman `lblt` Sturm inertia (`dense_sturm_count_lblt`).
 - **Sparse Production Path (`n_a > dense_threshold` — `sparse_step8_multi_shift_lanczos`)**: Runs a **Certified Multi-Shift Thick-Restart Block Lanczos** solver built from scratch on pure-Rust sparse direct solvers:
-  1. **`FaerSpdCholesky` (`SpdFactor`)**: Fast supernodal/simplicial Cholesky with `node-METIS` ordering, `u32` end-to-end indexing (transparently widening to `usize` only if factor nonzeros exceed `i32::MAX` $\approx 2.15\times 10^9$ = 17.18 GB), and pre-allocation `MemoryBudgetEstimate` checks.
+  1. **`FaerSpdCholesky` (`SpdFactor`)**: Fast supernodal/simplicial Cholesky with `node-METIS` ordering, `u32` end-to-end indexing (transparently widening to `usize` only if factor nonzeros exceed `i32::MAX` $\approx 2.15\times 10^9$ = 17.18 GB), and pre-allocation `MemoryBudgetEstimate` checks. Solves run in parallel over separate branches of the elimination tree ([`tree_solve.rs`](../../../rust/crates/nastran-linalg/src/tree_solve.rs)), with the same result for any number of threads.
   2. **`MultifrontalLdlt` (`IndefiniteFactor`)**: Pure-Rust Duff–Reid delayed-pivot multifrontal $L B L^T$ (threshold $u = 0.01$, blocked BLAS-3 frontal updates via `faer` SIMD GEMM). Rather than perturbing small/indefinite pivots (which destroys Sylvester's Law of Inertia!), unstable columns are **delayed** into parent supernodes, producing **certified exact Sylvester inertia** `(n_pos, n_neg, n_zero)` at any interior or upper shift $\sigma$.
   3. **Strict single-factor memory discipline**: Only **one** numeric sparse factor is ever live in memory at any instant; each factor is explicitly dropped via `engine.reclaim_spd_sym(fac)` before factoring the next shift (reclaiming `FaerSymbolic` when SPD).
 
@@ -64,7 +64,9 @@ When `coord_aligned_null == true` and `m_indices.len() < na`, the Lanczos basis 
 
 ### 2.2 Phase A — Lower Endpoint $\sigma_{\text{low}}$, Two-Stage `9137` Mechanism Diagnosis & Indefinite Ladder
 
-- **Case 1 (`V1 > 0`)**: Factors `S (K_aa - sigma_v1 M_aa) S` directly with `MultifrontalLdlt` (`engine.probe_sturm_count`) to obtain the exact lower inertia count $\nu_{\text{low}} = \nu(\sigma_{\text{low}})$. If `V2` is also set without `ND`, probes `V2` first so the exact band mode count $\nu(V_2) - \nu(V_1)$ is known before Shift 0 runs.
+If `V2 > 0`, the count $\nu(V_2)$ is probed first, with or without `ND`. Every shift then looks for at most the modes that exist below `V2`, instead of running on for `ND` modes that are not there.
+
+- **Case 1 (`V1 > 0`)**: Factors `S (K_aa - sigma_v1 M_aa) S` directly with `MultifrontalLdlt` (`engine.probe_sturm_count`) to obtain the exact lower inertia count $\nu_{\text{low}} = \nu(\sigma_{\text{low}})$.
 - **Case 2 (`V1 == None` or `V1 <= 0`)**: Computes a unit-invariant negative shift $\sigma_{\text{base}} < 0$ from per-DOF diagonal Rayleigh quotients $\min(K_{ii}/M_{ii})$ scaled by mesh size, floored by $10^{-15} \cdot \text{mean\_diag\_ratio}(K, M)$ (total stiffness over total mass on mass-bearing DOFs — avoiding blow-up from rounding-level $10^{-27}$ residual masses that would make $\max(K_{ii}/M_{ii})$ huge and hide the lowest modes!), and attempts fast **Stage 1 `FaerSpdCholesky`**:
   - If Cholesky succeeds, $K_\sigma$ is strictly SPD $\implies \nu(\sigma_{\text{low}}) = 0$ is **certified** and no massless mechanism exists!
   - If Cholesky fails, **Stage 2 (`stage2_lobpcg_diagnose`)** runs 6 steps of preconditioned block LOBPCG ($b=4$) using regularized `FaerRegLdlt` ($\delta = \sqrt{\epsilon}$) targeting both the most-negative and smallest-$|\mu|$ eigenvalues of $S K_\sigma S$. Each candidate vector $x = S y$ is tested with scale-invariant Rayleigh ratios $(\rho_K, \rho_M)$ using `|diag| -> row_max -> 1.0` denominators:
@@ -93,15 +95,21 @@ match diag {
 
 ### 2.3 Phase B — Thick-Restart Block Lanczos & Global Cross-Shift Locking (`GlobalLockedPool`)
 
-At each shift $\sigma$, `run_single_shift_lanczos` applies the equilibrated shift-invert operator $y = S (S K_\sigma S)^{-1} S M v$ with block width $b = \min(\text{MAXSET}, \text{rank\_bound})$ (default `MAXSET = 7`), deterministic `DetRng` (`splitmix64`) starting blocks, double-pass DGKS $M$-orthogonalization, and deflation-triggered fresh random blocks when invariant subspaces collapse.
+At each shift $\sigma$, `run_single_shift_lanczos` applies the equilibrated shift-invert operator $y = S (S K_\sigma S)^{-1} S M v$ with block width $b = \min(\text{MAXSET}, \text{rank\_bound})$ (default `MAXSET = 7`), deterministic `DetRng` (`splitmix64`) starting blocks, double-pass DGKS $M$-orthogonalization against all previous blocks at once (`m_orthogonalize` in [`par_mat.rs`](../../../rust/crates/nastran-linalg/src/par_mat.rs)), and deflation-triggered fresh random blocks when invariant subspaces collapse.
+
+Found modes are taken out of every solve result $A Q$ as well as out of the basis. $A$ scales round-off along a found mode by its $\theta = 1/(\lambda - \sigma)$, which for rigid-body modes is some $10^8$ times the $\theta$ of the wanted modes. Left in, that round-off keeps residuals above the $10^{-8}$ tolerance and brings found modes back. For the same reason the first shift projects after three steps already. If it finds modes whose $\theta$ is more than $10^6$ times all others, it locks them and starts over without them, because the solves so far are inaccurate for the other modes. No number of rigid-body modes is assumed (`rigid_body_modes_do_not_slow_down_the_other_modes`). A thick restart continues from the $b$ main directions of all scaled residuals, since the residuals of nearly converged vectors are mostly round-off.
+
+A search stops at its step limit (at most 220), unless its pace so far would find the last missing modes within 40 more steps (`a_nearly_finished_search_passes_its_step_limit`).
+
+If two full projections in a row lock nothing, the search discards its basis and continues once from a fresh random block before it gives up on the shift. This finds the remaining copies of eigenvalues repeated more than $b$ times, such as the rigid-body modes of several loose parts, without extra shifts (`many_zero_modes_do_not_need_extra_shifts`). Shifts that search a counted interval ask for exactly the modes missing from it, since a larger goal could never be met.
 
 Whenever Ritz pairs converge, `GlobalLockedPool::try_lock_candidates` merges them into the cross-shift `f64` locked subspace with **principal-angle deduplication ($\sin\theta \ge 10^{-6}\text{ rad}$)** so adjacent shifts can never inject duplicate "ghost" modes:
 
 ```rust
 // rust/crates/nastran-linalg/src/multi_shift.rs
 // Double-pass DGKS orthogonalization against global pool + already accepted in batch
-dgks_m_orthogonalize(&mut v, &mut mv, &self.q_blocks, &self.mq_blocks);
-dgks_m_orthogonalize(&mut v, &mut mv, &accepted_q, &accepted_mq);
+m_orthogonalize(&mut v, &mut mv, &self.q_blocks, &self.mq_blocks);
+m_orthogonalize(&mut v, &mut mv, &accepted_q, &accepted_mq);
 mv = apply_mass(m_aa, m_idx_opt, v.as_ref());
 
 let sin_theta = m2_perp.max(0.0).sqrt();

@@ -151,3 +151,12 @@ pub mod fault_injection {
         }
     }
 }
+
+/// Threads for a sparse factorization. Its blocks are too small to share between more: the
+/// time to start and join the threads then exceeds the time saved.
+pub(crate) fn factor_par(par: faer::Par) -> faer::Par {
+    match par.degree() {
+        0 | 1 => faer::Par::Seq,
+        n => faer::Par::rayon(n.min(4)),
+    }
+}

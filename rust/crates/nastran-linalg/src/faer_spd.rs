@@ -2,7 +2,7 @@
 //! with verified `u32` end-to-end indexing and automatic `usize` fallback on
 //! `FaerError::IndexOverflow` (> `i32::MAX` = 2.147B nonzeros = 17.18 GB `f64` values).
 
-use faer::dyn_stack::{MemBuffer, MemStack};
+use faer::dyn_stack::{MemBuffer, MemStack, StackReq};
 use faer::linalg::cholesky::ldlt::factor::{LdltParams, LdltRegularization};
 use faer::linalg::cholesky::llt::factor::{LltParams, LltRegularization};
 use faer::linalg::cholesky::lblt::factor::LbltParams;
@@ -15,9 +15,10 @@ use faer::sparse::linalg::cholesky::{
 use faer::{Conj, MatMut, Par, Side, Spec};
 use nastran_core::NastranError;
 
-use crate::factor::{MemoryBudgetEstimate, SpdFactor};
+use crate::factor::{MemoryBudgetEstimate, SpdFactor, factor_par};
 use crate::ordering::{OrderingKind, Permutation, compute_custom_ordering};
 use crate::sym_csc::SymCsc;
+use crate::tree_solve::SolvePlan;
 
 /// Which `faer::sparse::Index` type was used for `SymbolicCholesky<I>`.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -58,6 +59,8 @@ enum SymbolicInner {
 /// Reusable symbolic Cholesky structure (computed once per sparsity pattern).
 pub struct FaerSymbolic {
     inner: SymbolicInner,
+    /// For supernodal factors with `u32` indices. Others are solved by `faer`.
+    solve_plan: Option<SolvePlan>,
     pub stats: SymbolicStats,
 }
 
@@ -130,8 +133,14 @@ impl FaerSymbolic {
             },
         };
 
+        let solve_plan = match &inner {
+            SymbolicInner::U32(s) => SolvePlan::new(s),
+            SymbolicInner::Usize(_) => None,
+        };
+
         Ok(Self {
             inner,
+            solve_plan,
             stats: SymbolicStats {
                 nrows: a.nrows,
                 nnz_a_lower: a.nnz_lower(),
@@ -164,6 +173,7 @@ impl FaerSymbolic {
                 (scratch, sym_b)
             }
         };
+        let symbolic_bytes = symbolic_bytes + self.solve_plan.as_ref().map_or(0, SolvePlan::size_bytes);
 
         MemoryBudgetEstimate {
             factor_values_bytes,
@@ -218,7 +228,6 @@ fn estimate_symbolic_bytes_usize(s: &SymbolicCholesky<usize>) -> usize {
 pub struct FaerSpdCholesky {
     symbolic: FaerSymbolic,
     l_values: Vec<f64>,
-    par: Par,
     estimate: MemoryBudgetEstimate,
 }
 
@@ -230,6 +239,7 @@ impl FaerSpdCholesky {
         par: Par,
         memory_budget_bytes: Option<usize>,
     ) -> Result<Self, NastranError> {
+        let par = factor_par(par);
         let estimate = symbolic.memory_estimate(par);
         estimate.check_budget("DCMP", memory_budget_bytes)?;
 
@@ -284,7 +294,6 @@ impl FaerSpdCholesky {
         Ok(Self {
             symbolic,
             l_values,
-            par,
             estimate,
         })
     }
@@ -305,23 +314,27 @@ impl FaerSpdCholesky {
     /// Allocate a reusable `MemBuffer` sized for multi-RHS `FBS` of width `rhs_ncols`.
     pub fn solve_scratch_buffer(&self, rhs_ncols: usize) -> MemBuffer {
         let req = match &self.symbolic.inner {
-            SymbolicInner::U32(sym) => sym.solve_in_place_scratch::<f64>(rhs_ncols, self.par),
-            SymbolicInner::Usize(sym) => sym.solve_in_place_scratch::<f64>(rhs_ncols, self.par),
+            _ if self.symbolic.solve_plan.is_some() => StackReq::EMPTY,
+            SymbolicInner::U32(sym) => sym.solve_in_place_scratch::<f64>(rhs_ncols, Par::Seq),
+            SymbolicInner::Usize(sym) => sym.solve_in_place_scratch::<f64>(rhs_ncols, Par::Seq),
         };
         MemBuffer::new(req)
     }
 
     /// Solve $A X = B$ in-place using a caller-supplied reusable `MemBuffer`.
     pub fn solve_in_place_with_buffer(&self, rhs: MatMut<'_, f64>, buf: &mut MemBuffer) {
+        if let (Some(plan), SymbolicInner::U32(sym)) = (&self.symbolic.solve_plan, &self.symbolic.inner) {
+            return plan.solve_in_place(sym, &self.l_values, rhs);
+        }
         let stack = MemStack::new(buf);
         match &self.symbolic.inner {
             SymbolicInner::U32(sym) => {
                 let llt = LltRef::new(sym, &self.l_values);
-                llt.solve_in_place_with_conj(Conj::No, rhs, self.par, stack);
+                llt.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, stack);
             }
             SymbolicInner::Usize(sym) => {
                 let llt = LltRef::new(sym, &self.l_values);
-                llt.solve_in_place_with_conj(Conj::No, rhs, self.par, stack);
+                llt.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, stack);
             }
         }
     }
@@ -353,7 +366,6 @@ impl SpdFactor for FaerSpdCholesky {
 pub struct FaerRegLdlt<'a> {
     symbolic: &'a FaerSymbolic,
     l_values: Vec<f64>,
-    par: Par,
 }
 
 impl<'a> FaerRegLdlt<'a> {
@@ -362,6 +374,7 @@ impl<'a> FaerRegLdlt<'a> {
         a_eq: &SymCsc<u32>,
         par: Par,
     ) -> Result<Self, NastranError> {
+        let par = factor_par(par);
         let mut l_values = vec![0.0f64; symbolic.stats.nnz_factor];
         let params: Spec<LdltParams, f64> = Spec::default();
         let reg = LdltRegularization {
@@ -403,7 +416,6 @@ impl<'a> FaerRegLdlt<'a> {
         Ok(Self {
             symbolic,
             l_values,
-            par,
         })
     }
 
@@ -411,15 +423,15 @@ impl<'a> FaerRegLdlt<'a> {
         match &self.symbolic.inner {
             SymbolicInner::U32(sym) => {
                 let mut buf =
-                    MemBuffer::new(sym.solve_in_place_scratch::<f64>(rhs.ncols(), self.par));
+                    MemBuffer::new(sym.solve_in_place_scratch::<f64>(rhs.ncols(), Par::Seq));
                 let ldlt = faer::sparse::linalg::cholesky::LdltRef::new(sym, &self.l_values);
-                ldlt.solve_in_place_with_conj(Conj::No, rhs, self.par, MemStack::new(&mut buf));
+                ldlt.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, MemStack::new(&mut buf));
             }
             SymbolicInner::Usize(sym) => {
                 let mut buf =
-                    MemBuffer::new(sym.solve_in_place_scratch::<f64>(rhs.ncols(), self.par));
+                    MemBuffer::new(sym.solve_in_place_scratch::<f64>(rhs.ncols(), Par::Seq));
                 let ldlt = faer::sparse::linalg::cholesky::LdltRef::new(sym, &self.l_values);
-                ldlt.solve_in_place_with_conj(Conj::No, rhs, self.par, MemStack::new(&mut buf));
+                ldlt.solve_in_place_with_conj(Conj::No, rhs, Par::Seq, MemStack::new(&mut buf));
             }
         }
     }

@@ -17,7 +17,7 @@
 use std::cell::Cell;
 use std::collections::VecDeque;
 
-use faer::{Mat, MatRef, Par, Side};
+use faer::{Mat, MatRef, Par};
 use nastran_core::{
     CancellationToken, EigrlCard, Inertia, NastranError, ReadActivity, ReadProgress, SturmStatus,
 };
@@ -30,17 +30,27 @@ use crate::factor::IndefiniteFactor;
 use crate::faer_spd::{FaerSpdCholesky, FaerSymbolic};
 use crate::lanczos::{
     DetRng, Stage2Diagnosis, analyze_mass_structure, apply_mass, build_equilibration_vec,
-    deflate_and_orthonormalize, dgks_m_orthogonalize, eval_mechanism_ratios, format_dominant_dofs, hstack,
+    deflate_and_orthonormalize, eval_mechanism_ratios, format_dominant_dofs, hstack,
     mean_diag_ratio, stage2_lobpcg_diagnose, sym_row_max,
 };
 use crate::multifrontal_ldlt::{MultifrontalLdlt, MultifrontalSymbolic};
 use crate::ordering::OrderingKind;
+use crate::par_mat::{m_orthogonalize, mul, sym_eigen, tmul};
 use crate::rect_csc::UnionSymPattern;
 use crate::sym_csc::SymCsc;
 
 /// Minimum principal-angle sine ($\sin\theta \ge 10^{-6}$ rad) required to accept a
 /// newly converged eigenvector against the globally locked `f64` subspace.
 const PRINCIPAL_ANGLE_DEDUP_SIN: f64 = 1e-6;
+
+/// Found modes whose `theta` exceeds all others by this factor count as near zero. Solves that
+/// carry them have errors of about `1e-16 * ratio` in the other modes, so this stays well below the
+/// convergence tolerance of 1e-8.
+const NEAR_ZERO_THETA_RATIO: f64 = 1e6;
+
+/// A search may pass its step limit by this many steps when, at its pace so far, that is enough to
+/// find the last few modes.
+const EXTRA_STEPS: usize = 40;
 
 /// Rounds of shift-inverted Rayleigh–Ritz allowed to bring all modes within the residual gate.
 const MAX_REFINEMENTS: usize = 4;
@@ -361,8 +371,8 @@ impl GlobalLockedPool {
             }
 
             // Double-pass DGKS orthogonalization against global pool + already accepted in batch
-            dgks_m_orthogonalize(&mut v, &mut mv, &self.q_blocks, &self.mq_blocks);
-            dgks_m_orthogonalize(&mut v, &mut mv, &accepted_q, &accepted_mq);
+            m_orthogonalize(&mut v, &mut mv, &self.q_blocks, &self.mq_blocks);
+            m_orthogonalize(&mut v, &mut mv, &accepted_q, &accepted_mq);
             // Recompute mv fresh to avoid drift when sin(theta) is small
             mv = apply_mass(m_aa, m_idx_opt, v.as_ref());
 
@@ -456,12 +466,12 @@ impl GlobalLockedPool {
         k_aa.spmv_dense(x_all.as_ref(), kx.as_mut());
         m_aa.spmv_dense(x_all.as_ref(), mx.as_mut());
 
-        let k_proj = symmetrize_dense((x_all.transpose() * &kx).as_ref());
-        let m_proj = symmetrize_dense((x_all.transpose() * &mx).as_ref());
+        let k_proj = symmetrize_dense(tmul(x_all.as_ref(), kx.as_ref()).as_ref());
+        let m_proj = symmetrize_dense(tmul(x_all.as_ref(), mx.as_ref()).as_ref());
 
         // Handle any near-dependent columns gracefully via equilibrated M-basis reduction
         let (rr_lams, rr_vecs) = dense_generalized_eigh_spd(k_proj.as_ref(), m_proj.as_ref())?;
-        let phi_all = &x_all * &rr_vecs;
+        let phi_all = mul(x_all.as_ref(), rr_vecs.as_ref());
 
         let mut ord: Vec<usize> = (0..rr_lams.len()).collect();
         ord.sort_by(|&a, &b| rr_lams[a].total_cmp(&rr_lams[b]));
@@ -500,15 +510,15 @@ fn shift_invert_rayleigh_ritz(
     };
     let (_, y) = fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mx_store.as_ref(), true)?;
     let y = y.unwrap();
-    let h = symmetrize_dense((mx.transpose() * &y).as_ref());
-    let g = symmetrize_dense((x.transpose() * &mx).as_ref());
+    let h = symmetrize_dense(tmul(mx.as_ref(), y.as_ref()).as_ref());
+    let g = symmetrize_dense(tmul(x.as_ref(), mx.as_ref()).as_ref());
     let (theta, v) = graded_generalized_eigh(h.as_ref(), g.as_ref())?;
     let lams: Vec<f64> =
         theta.iter().map(|&t| if t == 0.0 { f64::INFINITY } else { sigma + 1.0 / t }).collect();
     let mut ord: Vec<usize> = (0..lams.len()).collect();
     ord.sort_by(|&a, &b| lams[a].total_cmp(&lams[b]));
     let v = Mat::<f64>::from_fn(v.nrows(), ord.len(), |r, c| v[(r, ord[c])]);
-    Ok((ord.iter().map(|&i| lams[i]).collect(), x * &v, &y * &v))
+    Ok((ord.iter().map(|&i| lams[i]).collect(), mul(x.as_ref(), v.as_ref()), mul(y.as_ref(), v.as_ref())))
 }
 
 /// Backward error of one eigenpair: `(global, mode_relative)`. `global` is relative to
@@ -632,11 +642,37 @@ fn run_single_shift_lanczos(
         ))
     };
 
+    // Takes the locked vectors out of `aq = A Q`, which holds them only through round-off. `A`
+    // scales that round-off by their `theta`. For rigid-body modes it is some 1e8 times the wanted
+    // ones, enough to keep the residuals above the tolerance and to bring locked modes back.
+    let remove_locked = |aq: &mut Mat<f64>, pool: &GlobalLockedPool, first_block: usize| {
+        for (q, mq) in pool.q_blocks[first_block..].iter().zip(&pool.mq_blocks[first_block..]) {
+            if q.ncols() > 0 && aq.ncols() > 0 {
+                let c = tmul(mq.as_ref(), aq.as_ref());
+                *aq -= mul(q.as_ref(), c.as_ref());
+            }
+        }
+    };
+    let apply_deflated = |fac: &mut ShiftFactor,
+                          pool: &GlobalLockedPool,
+                          mq: MatRef<'_, f64>|
+     -> Result<Mat<f64>, NastranError> {
+        let (mut aq, _) = fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mq, false)?;
+        remove_locked(&mut aq, pool, 0);
+        Ok(aq)
+    };
+    // M-norms of the columns of `x`, given `mx = M x`.
+    let m_norms = |x: &Mat<f64>, mx: &Mat<f64>| -> Vec<f64> {
+        (0..x.ncols())
+            .map(|c| (0..n_store).map(|r| x[(r, c)] * mx[(r, c)]).sum::<f64>().max(1e-300).sqrt())
+            .collect()
+    };
+
     let (q1, mq1) = make_fresh_block(rng, fac, pool, &q_active, &mq_active)?;
     if q1.ncols() == 0 {
         return Ok((0, None));
     }
-    let (aq1, _) = fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mq1.as_ref(), false)?;
+    let aq1 = apply_deflated(fac, pool, mq1.as_ref())?;
     q_active.push(q1);
     mq_active.push(mq1);
     aq_active.push(aq1);
@@ -644,6 +680,8 @@ fn run_single_shift_lanczos(
     let mut locked_in_window = 0usize;
     let mut total_locked_this_shift = 0usize;
     let mut stall_projects = 0usize;
+    // Whether the current stall was already answered with a fresh random block.
+    let mut refreshed = false;
     let mut best_unconv_lam: Option<f64> = None;
 
     let in_window = |lam: f64| -> bool {
@@ -654,7 +692,10 @@ fn run_single_shift_lanczos(
         }
     };
 
-    for step in 0..max_outer_steps {
+    // Steps since the start, or since the restart that follows the near-zero modes.
+    let mut basis_age = 0usize;
+    for step in 0..max_outer_steps + EXTRA_STEPS {
+        basis_age += 1;
         if token.is_cancelled() {
             return Err(NastranError::Cancelled);
         }
@@ -693,17 +734,22 @@ fn run_single_shift_lanczos(
 
         let exhausted = q_new.ncols() == 0;
         if !exhausted {
-            let (aq_new, _) =
-                fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mq_new.as_ref(), false)?;
+            let aq_new = apply_deflated(fac, pool, mq_new.as_ref())?;
             q_active.push(q_new);
             mq_active.push(mq_new);
             aq_active.push(aq_new);
         }
 
         let active_dim: usize = q_active.iter().map(|m| m.ncols()).sum();
-        let is_last_step = step + 1 == max_outer_steps;
+        // Another shift needs a factorization and has slower solves. That pays off for many missing
+        // modes, not for the last few.
+        let nearly_done = (goal - locked_in_window.min(goal)) * step <= EXTRA_STEPS * locked_in_window;
+        let is_last_step = step + 1 == max_outer_steps + EXTRA_STEPS
+            || (step + 1 >= max_outer_steps && !nearly_done);
         let should_project = exhausted
             || is_last_step
+            // Near-zero modes converge within a few steps; see `near_zero_found`.
+            || (basis_age == 3 && matches!(focus, ShiftFocus::AboveOnly))
             || active_dim >= m_max
             || (active_dim >= (goal.saturating_sub(locked_in_window)) + b && step % 2 == 1);
 
@@ -715,12 +761,12 @@ fn run_single_shift_lanczos(
         let q_mat = hstack(n_store, &q_active);
         let mq_mat = hstack(n_store, &mq_active);
         let aq_mat = hstack(n_store, &aq_active);
-        let h = symmetrize_dense((mq_mat.transpose() * &aq_mat).as_ref());
-        let eig = h.self_adjoint_eigen(Side::Lower).map_err(|_| {
+        let h = symmetrize_dense(tmul(mq_mat.as_ref(), aq_mat.as_ref()).as_ref());
+        let eig = sym_eigen(h.as_ref()).ok_or_else(|| {
             NastranError::fatal_2101("READ", "Dense Rayleigh-Ritz eigensolve failed in Lanczos.")
         })?;
-        let s = eig.S().column_vector();
-        let u = eig.U();
+        let s = &eig.s;
+        let u = eig.u.as_ref();
 
         let mut ritz_ord: Vec<usize> = (0..active_dim).collect();
         match focus {
@@ -744,8 +790,8 @@ fn run_single_shift_lanczos(
         // for good, but the global Rayleigh-Ritz separates the two once both are locked.
         let n_check = check_count.min(ritz_ord.len());
         let u_check = Mat::<f64>::from_fn(active_dim, n_check, |r, c| u[(r, ritz_ord[c])]);
-        let y_check = &q_mat * &u_check;
-        let mut res = &aq_mat * &u_check;
+        let y_check = mul(q_mat.as_ref(), u_check.as_ref());
+        let mut res = mul(aq_mat.as_ref(), u_check.as_ref());
         for c in 0..n_check {
             let theta = s[ritz_ord[c]];
             for r in 0..n_store {
@@ -753,10 +799,8 @@ fn run_single_shift_lanczos(
             }
         }
         let mut m_res = apply_mass(m_aa, m_idx_opt, res.as_ref());
-        dgks_m_orthogonalize(&mut res, &mut m_res, &pool.q_blocks, &pool.mq_blocks);
-        let res_norm: Vec<f64> = (0..n_check)
-            .map(|c| (0..n_store).map(|r| res[(r, c)] * m_res[(r, c)]).sum::<f64>().max(1e-300).sqrt())
-            .collect();
+        m_orthogonalize(&mut res, &mut m_res, &pool.q_blocks, &pool.mq_blocks);
+        let res_norm = m_norms(&res, &m_res);
 
         for (rank_i, &col_i) in ritz_ord.iter().enumerate() {
             let theta = s[col_i];
@@ -820,6 +864,7 @@ fn run_single_shift_lanczos(
 
         // Lock newly converged Ritz vectors into the global pool with principal-angle dedup!
         let prev_total = total_locked_this_shift;
+        let prev_blocks = pool.q_blocks.len();
         if !newly_conv.is_empty() {
             let k_lock = newly_conv.len();
             let mut u_lock = Mat::<f64>::zeros(active_dim, k_lock);
@@ -828,8 +873,8 @@ fn run_single_shift_lanczos(
                     u_lock[(r, dst)] = u[(r, src)];
                 }
             }
-            let y_lock = &q_mat * &u_lock;
-            let my_lock = &mq_mat * &u_lock;
+            let y_lock = mul(q_mat.as_ref(), u_lock.as_ref());
+            let my_lock = mul(mq_mat.as_ref(), u_lock.as_ref());
             let new_lams = pool.try_lock_candidates(
                 fac,
                 s_vec,
@@ -852,6 +897,41 @@ fn run_single_shift_lanczos(
             stall_projects += 1;
         } else if total_locked_this_shift > prev_total {
             stall_projects = 0;
+            refreshed = false;
+        }
+
+        // Modes far closer to zero than the rest, such as rigid-body modes, were just locked. The
+        // solves so far carried them, with errors that are small only next to their huge `theta`.
+        // Start over without them.
+        let theta_locked = newly_conv.iter().map(|&c| s[c].abs()).fold(0.0, f64::max);
+        let theta_left = keep_unconv.first().map_or(0.0, |&c| s[c].abs());
+        let near_zero_found = theta_locked > NEAR_ZERO_THETA_RATIO * theta_left;
+
+        // A block of width `b` sees at most `b` copies of a repeated eigenvalue. The others, such
+        // as the rigid-body modes of several loose parts, enter only through round-off, too
+        // inaccurate to converge, and block every mode above them. New random vectors contain
+        // them, so restart from a fresh block before giving up on this shift.
+        // Keeping the old basis would carry the inaccuracy along and stall again.
+        let stalled = stall_projects >= 2 && !refreshed;
+        if (near_zero_found || stalled) && !exhausted && !is_last_step && locked_in_window < goal {
+            if near_zero_found {
+                basis_age = 0;
+            } else {
+                refreshed = true;
+            }
+            stall_projects = 0;
+            q_active.clear();
+            mq_active.clear();
+            aq_active.clear();
+            let (qf, mqf) = make_fresh_block(rng, fac, pool, &q_active, &mq_active)?;
+            if qf.ncols() == 0 {
+                break;
+            }
+            let aqf = apply_deflated(fac, pool, mqf.as_ref())?;
+            q_active.push(qf);
+            mq_active.push(mqf);
+            aq_active.push(aqf);
+            continue;
         }
 
         if locked_in_window >= goal || exhausted || is_last_step || stall_projects >= 4 {
@@ -869,8 +949,8 @@ fn run_single_shift_lanczos(
                         u_rem[(r, dst)] = u[(r, src)];
                     }
                 }
-                let y_rem = &q_mat * &u_rem;
-                let my_rem = &mq_mat * &u_rem;
+                let y_rem = mul(q_mat.as_ref(), u_rem.as_ref());
+                let my_rem = mul(mq_mat.as_ref(), u_rem.as_ref());
                 let new_lams = pool.try_lock_candidates(
                     fac,
                     s_vec,
@@ -904,9 +984,28 @@ fn run_single_shift_lanczos(
             // basis is still a Krylov space. `A Q_last` spans the same block, but only after
             // orthogonalization against the whole old basis, and round-off can then lose it
             // when the wanted `theta` are far smaller than the locked ones.
-            let lead: Vec<usize> =
-                (0..n_check).filter(|&c| keep_unconv.contains(&ritz_ord[c])).take(b).collect();
-            let r_blk = Mat::<f64>::from_fn(n_store, lead.len(), |r, c| res[(r, lead[c])] / res_norm[lead[c]]);
+            // Residuals of nearly converged vectors are mostly round-off, so take the block from
+            // the directions that all scaled residuals share, not from the first few of them.
+            let new_blocks = (&pool.q_blocks[prev_blocks..], &pool.mq_blocks[prev_blocks..]);
+            m_orthogonalize(&mut res, &mut m_res, new_blocks.0, new_blocks.1);
+            let res_norm = m_norms(&res, &m_res);
+            let left: Vec<usize> = (0..n_check).filter(|&c| keep_unconv.contains(&ritz_ord[c])).collect();
+            let r_blk = if left.is_empty() {
+                Mat::zeros(n_store, 0)
+            } else {
+                let scaled =
+                    |x: &Mat<f64>| Mat::<f64>::from_fn(n_store, left.len(), |r, c| x[(r, left[c])] / res_norm[left[c]]);
+                let unit = scaled(&res);
+                let gram = symmetrize_dense(tmul(unit.as_ref(), scaled(&m_res).as_ref()).as_ref());
+                let e = sym_eigen(gram.as_ref()).ok_or_else(|| {
+                    NastranError::fatal_2101("READ", "Dense eigensolve of the Lanczos residuals failed.")
+                })?;
+                let mut ord: Vec<usize> = (0..left.len()).collect();
+                ord.sort_by(|&x, &y| e.s[y].total_cmp(&e.s[x]));
+                ord.truncate(b);
+                let v = Mat::<f64>::from_fn(left.len(), ord.len(), |r, c| e.u[(r, ord[c])]);
+                mul(unit.as_ref(), v.as_ref())
+            };
             let mr_blk = apply_mass(m_aa, m_idx_opt, r_blk.as_ref());
             q_active.clear();
             mq_active.clear();
@@ -920,9 +1019,11 @@ fn run_single_shift_lanczos(
                     }
                 }
                 // `Q`, `M Q` and `A Q` turn together, so no new solves are needed.
-                q_active.push(&q_mat * &u_keep);
-                mq_active.push(&mq_mat * &u_keep);
-                aq_active.push(&aq_mat * &u_keep);
+                q_active.push(mul(q_mat.as_ref(), u_keep.as_ref()));
+                mq_active.push(mul(mq_mat.as_ref(), u_keep.as_ref()));
+                let mut aq_keep = mul(aq_mat.as_ref(), u_keep.as_ref());
+                remove_locked(&mut aq_keep, pool, prev_blocks);
+                aq_active.push(aq_keep);
             }
 
             let (qr, mqr) = deflate_and_orthonormalize(
@@ -934,8 +1035,7 @@ fn run_single_shift_lanczos(
                 &[(&pool.q_blocks, &pool.mq_blocks), (&q_active, &mq_active)],
             );
             if qr.ncols() > 0 {
-                let (aqr, _) =
-                    fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mqr.as_ref(), false)?;
+                let aqr = apply_deflated(fac, pool, mqr.as_ref())?;
                 q_active.push(qr);
                 mq_active.push(mqr);
                 aq_active.push(aqr);
@@ -946,8 +1046,7 @@ fn run_single_shift_lanczos(
                 if qf.ncols() == 0 {
                     break;
                 }
-                let (aqf, _) =
-                    fac.apply_shift_invert(s_vec, m_aa, m_idx_opt, mqf.as_ref(), false)?;
+                let aqf = apply_deflated(fac, pool, mqf.as_ref())?;
                 q_active.push(qf);
                 mq_active.push(mqf);
                 aq_active.push(aqf);
@@ -986,6 +1085,11 @@ pub fn sparse_step8_multi_shift_lanczos(
         ));
     }
 
+    // `M_aa` is stored on the pattern of `K_aa`, which `build_shifted` relies on. Every product
+    // with `M` uses a copy without the stored zeros: with lumped mass they are nearly all of it.
+    let m_full = m_aa;
+    let m_compact = m_full.without_zeros();
+    let m_aa = &m_compact;
     let k_diag = k_aa.diagonal();
     let m_diag = m_aa.diagonal();
     let k_rmax = sym_row_max(k_aa);
@@ -1077,7 +1181,7 @@ pub fn sparse_step8_multi_shift_lanczos(
     let ordering = symbolic.stats.ordering;
     let mut engine = ShiftEngine {
         k_aa,
-        m_aa,
+        m_aa: m_full,
         union,
         k_diag: &k_diag,
         m_diag: &m_diag,
@@ -1119,10 +1223,9 @@ pub fn sparse_step8_multi_shift_lanczos(
     let mut first_fac_opt: Option<(ShiftFactor, Vec<f64>)>;
     let mut cached_v2: Option<(f64, usize)> = None;
 
-    // With V2 and no ND, count the modes below V2 first: every search below then knows how many
-    // modes to look for instead of guessing.
+    // With V2, count the modes below it first: every search below then knows how many modes to
+    // look for, instead of guessing or looking for ND modes when fewer exist below V2.
     if let Some(v2) = eigrl.v2.filter(|&v2| v2 > 0.0)
-        && nd_req_opt.is_none()
         && let Some((s_v2, nu_v2, fac_v2, _)) =
             engine.probe_sturm_count(freq_to_eig_bound(v2, sigma_base_neg, false), 1.0)?
     {
@@ -1310,7 +1413,8 @@ pub fn sparse_step8_multi_shift_lanczos(
     // PHASE B: Initial Shift + Multi-Shift Marching
     // =========================================================================
     let target_with_guard = if let Some((_, nu_v2)) = cached_v2 {
-        nu_v2.saturating_sub(nu_low).min(mass_info.rank_bound)
+        let in_band = nu_v2.saturating_sub(nu_low).min(mass_info.rank_bound);
+        nd_req_opt.map_or(in_band, |nd| in_band.min(nd + b.min(4)))
     } else if eigrl.v2.is_some() && nd_req_opt.is_none() {
         mass_info.rank_bound.min(200)
     } else {
@@ -1371,7 +1475,7 @@ pub fn sparse_step8_multi_shift_lanczos(
 
     // Multi-shift interior jump if Shift 0 stalled before reaching `nd_target` (e.g. stiffly
     // grounded spectrum where lambda_1 >> sigma_low and relative gaps at sigma_low are tiny!)
-    if pool.len() < nd_target
+    if pool.len() < nd_target.min(target_with_guard)
         && let Some(est_lam) = best_unconv_shift0
         && est_lam > sigma_low
         && sigma_v2_opt.is_none_or(|sv2| est_lam < sv2)
@@ -1525,7 +1629,9 @@ pub fn sparse_step8_multi_shift_lanczos(
                         win_low: sigma_low,
                         win_high: s_v2_used,
                     },
-                    want_in_band.saturating_sub(cur_in_band) + b,
+                    // Exactly the missing modes: the window holds no more, so a larger goal could
+                    // not be met and the search would run on to its step limit.
+                    want_in_band.saturating_sub(cur_in_band),
                     &mut fac_v2,
                     &sv_v2,
                     k_aa,
@@ -1748,7 +1854,7 @@ pub fn sparse_step8_multi_shift_lanczos(
                     win_low: a - pad,
                     win_high: b_hi + pad,
                 },
-                missing + 2,
+                missing, // no more than the interval holds, or the search could not finish early
                 &mut fac_res,
                 &sv_res,
                 k_aa,
@@ -2206,5 +2312,111 @@ mod tests {
             let rel = (ls - ld).abs() / ld.abs().max(1.0);
             assert!(rel < 1e-10, "mode {i}: sparse={ls} vs dense={ld} (rel={rel:.2e})");
         }
+    }
+
+    /// Solve for `loose` free spring chains (one zero mode each) next to one grounded
+    /// oscillator per entry of `lams`. Returns the output and the block steps at each shift.
+    fn solve_parts(loose: usize, lams: &[f64], nd: Option<usize>, v2: Option<f64>) -> (ReadOutput, Vec<usize>) {
+        const LINKS: usize = 12;
+        let mut kt: Vec<(u32, u32, f64)> = Vec::new();
+        for part in 0..loose {
+            let stiff = 1e10 * (1.0 + 0.13 * part as f64);
+            for link in 0..LINKS {
+                let i = (part * (LINKS + 1) + link) as u32;
+                kt.extend([(i, i, stiff), (i + 1, i + 1, stiff), (i + 1, i, -stiff)]);
+            }
+        }
+        let n_loose = loose * (LINKS + 1);
+        kt.extend(lams.iter().enumerate().map(|(i, &lam)| ((n_loose + i) as u32, (n_loose + i) as u32, lam)));
+        let n = n_loose + lams.len();
+        let mt: Vec<_> = (0..n as u32).map(|i| (i, i, 1.0)).collect();
+        let k = SymCsc::<u32>::from_triplets(n, &kt, false);
+        let m = SymCsc::<u32>::from_triplets(n, &mt, false);
+        let union = UnionSymPattern::build(&k, &m);
+        let sample = union.build_shifted(&k, &m, -1.0, None);
+        let sym = FaerSymbolic::analyze(&sample, default_core_ordering()).unwrap();
+        let labels: Vec<String> = (0..n).map(|i| format!("DOF{i}")).collect();
+        let nbid: Vec<u32> = (0..n as u32).collect();
+        let eigrl = EigrlCard { v1: None, v2, nd, maxset: 7, norm: nastran_core::NormMethod::Mass };
+        let steps = std::cell::RefCell::new(Vec::<usize>::new());
+        let sink = |p: ReadProgress| {
+            if let ReadActivity::Searching { shift, iteration } = p.activity {
+                let mut steps = steps.borrow_mut();
+                let len = steps.len().max(shift);
+                steps.resize(len, 0);
+                steps[shift - 1] = iteration;
+            }
+        };
+        let out = sparse_step8_multi_shift_lanczos(
+            &k, &m, &union, sym, &eigrl, &nbid, &labels, None, 24, Par::Seq, 103, None,
+            &CancellationToken::new(), &sink,
+        )
+        .unwrap();
+        (out, steps.into_inner())
+    }
+
+    fn hz(lam: f64) -> f64 {
+        lam.sqrt() / std::f64::consts::TAU
+    }
+
+    /// The rigid-body modes of several loose parts repeat far more often than the block is wide.
+    #[test]
+    fn many_zero_modes_do_not_need_extra_shifts() {
+        let lams: Vec<f64> = (0..1500).map(|i| 1.0e4 * (1.0 + 0.002 * i as f64)).collect();
+        let v2 = hz(1.0e4 * (1.0 + 0.002 * 59.5));
+        for (nd, v2, want) in [(None, Some(v2), 84), (Some(84), None, 84)] {
+            let (out, steps) = solve_parts(24, &lams, nd, v2);
+            assert_eq!(out.sturm_status, SturmStatus::Verified, "{}", out.sturm_detail);
+            assert_eq!(out.eigenvalues.len(), want);
+            for (got, exact) in out.eigenvalues[24..].iter().zip(&lams) {
+                assert!((got - exact).abs() < 1e-8 * exact, "{got} vs {exact}");
+            }
+            assert_eq!(steps.len(), 1, "steps per shift: {steps:?}");
+        }
+    }
+
+    /// Round-off along found rigid-body modes must not slow down the search for the other modes.
+    /// It used to run into its step limit a few modes short and need a second shift.
+    #[test]
+    fn rigid_body_modes_do_not_slow_down_the_other_modes() {
+        let lams: Vec<f64> = (0..1500).map(|i| 1.0e4 * (1.0 + 0.002 * i as f64)).collect();
+        for (rigid, below_v2) in [(6, 61), (3, 61), (6, 101)] {
+            let v2 = hz(1.0e4 * (1.0 + 0.002 * (below_v2 as f64 - 0.5)));
+            let (out, steps) = solve_parts(rigid, &lams, None, Some(v2));
+            assert_eq!(out.sturm_status, SturmStatus::Verified, "{}", out.sturm_detail);
+            assert_eq!(out.eigenvalues.len(), rigid + below_v2);
+            for (got, exact) in out.eigenvalues[rigid..].iter().zip(&lams) {
+                assert!((got - exact).abs() < 1e-8 * exact, "{got} vs {exact}");
+            }
+            assert_eq!(steps.len(), 1, "{rigid} rigid-body modes, steps per shift: {steps:?}");
+        }
+    }
+
+    /// A search that is a few modes short at its step limit finishes them at the same shift.
+    #[test]
+    fn a_nearly_finished_search_passes_its_step_limit() {
+        let lams: Vec<f64> = (0..1500).map(|i| 1.0e4 * (1.0 + 0.0012 * i as f64)).collect();
+        let (out, steps) = solve_parts(6, &lams, None, Some(hz(1.0e4 * (1.0 + 0.0012 * 100.5))));
+        assert_eq!(out.sturm_status, SturmStatus::Verified, "{}", out.sturm_detail);
+        assert_eq!(out.eigenvalues.len(), 107);
+        assert_eq!(steps.len(), 1, "steps per shift: {steps:?}");
+        assert!(steps[0] >= 220, "this case no longer reaches the limit: {steps:?}");
+    }
+
+    /// `ND` larger than the number of modes below `V2` must not cost a search beyond `V2`.
+    #[test]
+    fn nd_beyond_v2_takes_no_more_steps_than_v2_alone() {
+        let lams: Vec<f64> = (0..1500).map(|i| 1.0e4 * (1.0 + 0.02 * i as f64)).collect();
+        let v2 = Some(hz(1.0e4 * (1.0 + 0.02 * 39.5)));
+        let (alone, steps_alone) = solve_parts(0, &lams, None, v2);
+        let (both, steps_both) = solve_parts(0, &lams, Some(200), v2);
+        assert_eq!(both.sturm_status, SturmStatus::Verified, "{}", both.sturm_detail);
+        assert_eq!(both.eigenvalues.len(), 40);
+        assert_eq!(both.eigenvalues, alone.eigenvalues);
+        assert_eq!(steps_both, steps_alone);
+        // Fewer modes than V2 allows: ND still decides.
+        let (few, _) = solve_parts(0, &lams, Some(10), v2);
+        assert_eq!(few.sturm_status, SturmStatus::Verified, "{}", few.sturm_detail);
+        assert_eq!(few.eigenvalues.len(), 10);
     }
 }

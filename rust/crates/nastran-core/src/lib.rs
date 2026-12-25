@@ -258,11 +258,12 @@ impl<F: Fn(ProgressEvent) + Sync> ProgressSink for F {
 #[derive(Clone, Debug)]
 pub struct SolveConfig {
     pub mode: SolveMode,
-    /// Worker thread count for the scoped `rayon` pool (`None` => physical cores).
+    /// Worker thread count for the scoped `rayon` pool (`None` => all logical processors).
     pub num_threads: Option<usize>,
     /// Deterministic PRNG seed for Lanczos starting blocks (default `103`).
     pub seed: u64,
-    /// Hard RAM budget in bytes for `MemoryBudgetGuard` (`None` => auto-detect).
+    /// Hard limit in bytes for the estimated size of a factorization and its workspace (`None` => no
+    /// limit). It does not include the basis of the mode search.
     pub memory_budget_bytes: Option<usize>,
     /// Fail instead of falling back to Basic frame on `CORD2C`/`CORD2S` axis/pole.
     pub strict_coord_singularity: bool,

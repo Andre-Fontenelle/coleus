@@ -152,5 +152,5 @@ Remaining hotspots recorded as follow-ups:
 - The sparse path once returned 0 modes as `VERIFIED` on an indefinite-mass input
   (`nu(σ_lo) = nu(σ_hi) = 10`, expected = found = 0). The trigger is fixed (bug 1); the
   certification logic was not hardened against it beyond the new "short" check.
-- `SolveConfig::memory_budget_bytes = None` is documented as "auto-detect", but no OS/cgroup
-  limit is detected: `None` means no guard.
+- `SolveConfig::memory_budget_bytes = None` was documented as "auto-detect" (corrected since), but no
+  OS/cgroup limit is detected: `None` means no guard.

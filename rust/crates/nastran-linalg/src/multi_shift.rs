@@ -837,7 +837,8 @@ fn run_single_shift_lanczos(
             // Near-zero modes converge within a few steps; see `near_zero_found`.
             || (basis_age == 3 && matches!(focus, ShiftFocus::AboveOnly))
             || active_dim >= m_max
-            || (active_dim >= (goal.saturating_sub(locked_in_window)) + b && step % 2 == 1);
+            // Not at every step: each projection also computes the residuals of all candidates.
+            || (active_dim >= (goal.saturating_sub(locked_in_window)) + b && step % 4 == 3);
 
         if !should_project {
             continue;

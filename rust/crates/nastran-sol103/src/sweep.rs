@@ -16,7 +16,7 @@ use nastran_core::{
     CancellationToken, DeckRequest, GIdx, Mat1, Mat8, Model, NastranError, NoProgress, ProgressEvent, ProgressSink,
     ResolvedGeometry, SolveConfig, SturmStatus, USetTable,
 };
-use nastran_linalg::par_mat::{SymEigen, sym_eigen};
+use nastran_linalg::par_mat::{SymEigen, mul, sym_eigen, thread_pool, tmul};
 use nastran_linalg::{
     Csc, FaerSpdCholesky, FaerSymbolic, ReadOutput, SpdFactor, SymCsc, UnionSymPattern, default_core_ordering,
     symmetrize_dense,
@@ -339,9 +339,9 @@ impl MaterialSweep {
             let new = self.v.subcols(r0, self.v.ncols() - r0);
             let k_new = times(&p.k_aa, new);
             append_cols(&mut p.kv, &k_new);
-            p.k_r = bordered(&p.k_r, &(self.v.transpose() * &k_new));
+            p.k_r = bordered(&p.k_r, &tmul(self.v.as_ref(), k_new.as_ref()));
             if let (Some(m_aa), Some(m_r)) = (&p.m_aa, &mut p.m_r) {
-                *m_r = bordered(m_r, &(self.v.transpose() * times(m_aa, new)));
+                *m_r = bordered(m_r, &tmul(self.v.as_ref(), times(m_aa, new).as_ref()));
             }
         }
         unreachable!()
@@ -349,7 +349,7 @@ impl MaterialSweep {
 
     fn projected(&self, at: &[f64]) -> Result<Projected, NastranError> {
         let smp = self.assemble_same_dofs(at)?.smp;
-        let onto_basis = |av: &Mat<f64>| symmetrize_dense((self.v.transpose() * av).as_ref());
+        let onto_basis = |av: &Mat<f64>| symmetrize_dense(tmul(self.v.as_ref(), av.as_ref()).as_ref());
         let kv = times(&smp.k_aa, self.v.as_ref());
         let m_aa = self.mass_varies.then_some(smp.m_aa);
         Ok(Projected {
@@ -368,11 +368,11 @@ impl MaterialSweep {
         let m_aa = p.m_aa.as_ref().unwrap_or(&self.m_aa);
         let (eigenvalues, q) = small_eigh(&p.k_r, p.m_r.as_ref().unwrap_or(&self.m_r), self.sigma, self.n_modes)?;
         let n = eigenvalues.len();
-        let phi_a = &self.v * &q;
+        let phi_a = mul(self.v.as_ref(), q.as_ref());
 
         // With r = K phi - lambda M phi, the eigenvalue is too high by about r^T K^-1 r, and K is
         // at least `weakest` times that of the reference, whose factor is at hand.
-        let mut res = &p.kv * &q;
+        let mut res = mul(p.kv.as_ref(), q.as_ref());
         let m_phi = times(m_aa, phi_a.as_ref());
         for j in 0..n {
             for i in 0..na {
@@ -446,7 +446,7 @@ impl MaterialSweep {
     /// is compared with the whole group.
     pub fn shape_agreement(&self, exact: &SweepModes, reduced: &SweepModes, rel_gap: f64) -> Vec<f64> {
         let m_phi = times(&self.m_aa, reduced.read.phi_a.as_ref());
-        let mac = exact.read.phi_a.transpose() * &m_phi;
+        let mac = tmul(exact.read.phi_a.as_ref(), m_phi.as_ref());
         (0..mac.nrows())
             .map(|i| {
                 let li = exact.read.eigenvalues[i];
@@ -461,7 +461,7 @@ impl MaterialSweep {
 
     /// Coefficients of shapes that lie in the basis, which is orthonormal in `C`.
     fn in_basis(&self, phi_a: &Mat<f64>) -> Mat<f64> {
-        self.v.transpose() * times(&self.c_aa, phi_a.as_ref())
+        tmul(self.v.as_ref(), times(&self.c_aa, phi_a.as_ref()).as_ref())
     }
 
     /// Cosines between the modes of two points (rows: `a`), in the inner product of the
@@ -513,7 +513,7 @@ impl MaterialSweep {
     fn enrich(&mut self, shapes: MatRef<'_, f64>) -> Result<(), NastranError> {
         let w = orthonormal_part(&self.c_aa, &self.v, shapes)?;
         append_cols(&mut self.v, &w);
-        self.m_r = bordered(&self.m_r, &(self.v.transpose() * times(&self.m_aa, w.as_ref())));
+        self.m_r = bordered(&self.m_r, &tmul(self.v.as_ref(), times(&self.m_aa, w.as_ref()).as_ref()));
         Ok(())
     }
 }
@@ -530,17 +530,17 @@ fn orthonormal_part(c: &SymCsc<u32>, v: &Mat<f64>, shapes: MatRef<'_, f64>) -> R
         }
     }
     for _ in 0..2 {
-        let coef = v.transpose() * times(c, w.as_ref());
-        w -= v * &coef;
+        let coef = tmul(v.as_ref(), times(c, w.as_ref()).as_ref());
+        w -= mul(v.as_ref(), coef.as_ref());
     }
     // The first pass drops directions, the second removes the round-off it amplified.
     for tol in [DROP_TOL, 0.0] {
-        let gram = symmetrize_dense((w.transpose() * times(c, w.as_ref())).as_ref());
+        let gram = symmetrize_dense(tmul(w.as_ref(), times(c, w.as_ref()).as_ref()).as_ref());
         let eig = gram.self_adjoint_eigen(Side::Lower).map_err(|_| eig_failed())?;
         let s = eig.S().column_vector();
         let keep: Vec<usize> = (0..w.ncols()).filter(|&i| s[i] > tol).collect();
         let u = Mat::<f64>::from_fn(w.ncols(), keep.len(), |i, j| eig.U()[(i, keep[j])] / s[keep[j]].sqrt());
-        w = &w * &u;
+        w = mul(w.as_ref(), u.as_ref());
     }
     Ok(w)
 }
@@ -589,13 +589,13 @@ fn refine_with(
     let mut v = orthonormal_part(c, &Mat::zeros(na, 0), read.phi_a.as_ref())?;
     let (mut kv, mut mv) = (times(k, v.as_ref()), times(m, v.as_ref()));
     for _ in 0..=MAX_STEPS {
-        let project = |av: &Mat<f64>| symmetrize_dense((v.transpose() * av).as_ref());
+        let project = |av: &Mat<f64>| symmetrize_dense(tmul(v.as_ref(), av.as_ref()).as_ref());
         let (eigenvalues, q) = small_eigh(&project(&kv), &project(&mv), sigma, n)?;
         if eigenvalues.len() < n {
             return Ok(None);
         }
-        let (phi, k_phi, m_phi) = (&v * &q, &kv * &q, &mv * &q);
-        let mut res = k_phi;
+        let turned = |a: &Mat<f64>| mul(a.as_ref(), q.as_ref());
+        let (phi, mut res, m_phi) = (turned(&v), turned(&kv), turned(&mv));
         for j in 0..n {
             for i in 0..na {
                 res[(i, j)] -= eigenvalues[j] * m_phi[(i, j)];
@@ -1024,9 +1024,7 @@ pub fn run_sweep(
 
 fn pool(config: &SolveConfig) -> Result<(rayon::ThreadPool, Par), NastranError> {
     let n = config.num_threads.unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())).max(1);
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n)
-        .build()
+    let pool = thread_pool(n)
         .map_err(|e| NastranError::fatal_2101("EXEC", format!("rayon pool init failed: {e}")))?;
     Ok((pool, if n == 1 { Par::Seq } else { Par::rayon(n) }))
 }
@@ -1079,7 +1077,7 @@ impl SweepResult {
     ) -> Result<Sol103Result, NastranError> {
         let modes = &self.points[point].modes;
         let mut read = modes.read.clone();
-        read.phi_a = self.basis.subcols(0, modes.q.nrows()) * &modes.q;
+        read.phi_a = mul(self.basis.subcols(0, modes.q.nrows()), modes.q.as_ref());
 
         let source = self.source.with_values(&self.edits(point)).map_err(fatal)?;
         let mut deck = self.deck.clone();

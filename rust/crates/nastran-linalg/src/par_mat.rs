@@ -7,7 +7,8 @@
 //!
 //! Here each task computes one slice of rows on its own, and `rayon` threads without work sleep.
 //! The slices depend only on the size of the matrices, so results do not depend on the number
-//! of threads.
+//! of threads. Dense factorizations run on one thread, whatever their size: with several, `faer`
+//! gives other bits for some matrices.
 
 use faer::dyn_stack::{MemBuffer, MemStack};
 use faer::linalg::cholesky::llt::factor as llt;
@@ -21,11 +22,13 @@ use rayon::prelude::*;
 const ROWS: usize = 4096;
 /// Multiply-adds below which a product is not worth sharing.
 const MIN_SHARED: usize = 1 << 20;
-/// Largest matrix that is factored on one thread.
-const MAX_SEQ_DIM: usize = 512;
 
-fn par_for_dim(n: usize) -> Par {
-    if n <= MAX_SEQ_DIM { Par::Seq } else { faer::get_global_parallelism() }
+/// A pool for one solve. Also stops `faer` from starting threads unless it is told to, in the whole
+/// process: its operators, such as `a * b`, and its dense factorizations otherwise use all threads
+/// of the pool, and the results of some of them depend on how many there are.
+pub fn thread_pool(threads: usize) -> Result<rayon::ThreadPool, rayon::ThreadPoolBuildError> {
+    faer::set_global_parallelism(Par::Seq);
+    rayon::ThreadPoolBuilder::new().num_threads(threads).build()
 }
 
 fn is_shared(rows: usize, a: usize, b: usize) -> bool {
@@ -258,7 +261,7 @@ pub fn sym_eigen(a: MatRef<'_, f64>) -> Option<SymEigen> {
     if n == 0 {
         return Some(SymEigen { s: vec![], u: Mat::zeros(0, 0) });
     }
-    let par = par_for_dim(n);
+    let par = Par::Seq;
     // `faer` treats some entries below an absolute limit of about 1e-15 as zero. The matrices of
     // the mode search have entries of 1e-9 and less, so bring the largest one near 1.
     let largest = (0..n).flat_map(|j| (j..n).map(move |i| a[(i, j)].abs())).fold(0.0f64, f64::max);
@@ -284,7 +287,7 @@ fn power_of_two_below(x: f64) -> f64 {
 pub(crate) fn left_svd(a: MatRef<'_, f64>) -> Option<(Vec<f64>, Mat<f64>)> {
     let (m, n) = a.shape();
     let k = m.min(n);
-    let par = par_for_dim(k);
+    let par = Par::Seq;
     let (thin, none) = (ComputeSvdVectors::Thin, ComputeSvdVectors::No);
     let mut s = faer::diag::Diag::<f64>::zeros(k);
     let mut u = Mat::<f64>::zeros(m, k);
@@ -297,7 +300,7 @@ pub(crate) fn left_svd(a: MatRef<'_, f64>) -> Option<(Vec<f64>, Mat<f64>)> {
 /// positive definite.
 pub(crate) fn cholesky(a: MatRef<'_, f64>) -> Option<Mat<f64>> {
     let n = a.nrows();
-    let par = par_for_dim(n);
+    let par = Par::Seq;
     let mut l = Mat::<f64>::from_fn(n, n, |i, j| if i >= j { a[(i, j)] } else { 0.0 });
     let mut mem = MemBuffer::new(llt::cholesky_in_place_scratch::<f64>(n, par, Spec::default()));
     llt::cholesky_in_place(l.as_mut(), Default::default(), par, MemStack::new(&mut mem), Spec::default()).ok()?;
@@ -439,6 +442,28 @@ mod tests {
 
         a[(3, 3)] = -1.0;
         assert!(cholesky(a.as_ref()).is_none());
+    }
+
+    #[test]
+    fn large_factorizations_do_not_depend_on_the_number_of_threads() {
+        for n in [513, 700] {
+            let a = Mat::<f64>::from_fn(n, n, |i, j| {
+                let (i, j) = (i.max(j), i.min(j));
+                ((i * (j + 3)) as f64 * 0.7).sin() + if i == j { n as f64 } else { 0.0 }
+            });
+            let run = |threads: usize| {
+                let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+                pool.install(|| {
+                    let e = sym_eigen(a.as_ref()).unwrap();
+                    let (s, u) = left_svd(a.as_ref()).unwrap();
+                    (e.s, e.u, s, u, cholesky(a.as_ref()).unwrap())
+                })
+            };
+            let (one, four) = (run(1), run(4));
+            assert!(one.0 == four.0 && one.1 == four.1, "eigenvectors, n = {n}");
+            assert!(one.2 == four.2 && one.3 == four.3, "singular vectors, n = {n}");
+            assert!(one.4 == four.4, "Cholesky factor, n = {n}");
+        }
     }
 
     #[test]

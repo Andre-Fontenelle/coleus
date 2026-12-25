@@ -13,6 +13,7 @@ use nastran_core::{
     ShellOrient, SolveConfig, SubcaseSpec, USetTable, build_geometry_and_uset,
 };
 use nastran_elements::{ElemRef, collect_elements, element_dofs, element_quality_warnings, eval_element_with};
+use nastran_linalg::par_mat::thread_pool;
 use nastran_linalg::{ElemEval, assemble_batched_ema};
 use rayon::prelude::*;
 
@@ -118,9 +119,7 @@ impl ViewerSource {
 
     fn pool(&self) -> Result<rayon::ThreadPool, NastranError> {
         // 0 lets rayon pick one thread per core, like the solver does.
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(self.config.num_threads.unwrap_or(0))
-            .build()
+        thread_pool(self.config.num_threads.unwrap_or(0))
             .map_err(|e| NastranError::fatal_module("VIEWER", format!("rayon pool init failed: {e}")))
     }
 }

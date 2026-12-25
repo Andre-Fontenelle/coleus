@@ -28,7 +28,7 @@ use nastran_elements::{
     OutputKind, collect_elements, element_dofs, element_quality_warnings, eval_element, output_kind,
     recover_element_modes,
 };
-use nastran_linalg::par_mat::tmul;
+use nastran_linalg::par_mat::{mul, thread_pool, tmul};
 use nastran_linalg::{
     Csc, ElemEval, FaerSpdCholesky, FaerSymbolic,
     OrderingKind, ReadOutput, SpdFactor, SymCsc, UnionSymPattern, assemble_batched_ema, default_core_ordering,
@@ -237,9 +237,7 @@ pub fn run_sol103_with_progress(
             .map(|n| n.get())
             .unwrap_or(1)
     });
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads.max(1))
-        .build()
+    let pool = thread_pool(n_threads.max(1))
         .map_err(|e| NastranError::fatal_2101("EXEC", format!("rayon pool init failed: {e}")))?;
 
     let par = if n_threads <= 1 {
@@ -288,9 +286,7 @@ pub fn run_sol103_deck_with_progress(
             .map(|n| n.get())
             .unwrap_or(1)
     });
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(n_threads.max(1))
-        .build()
+    let pool = thread_pool(n_threads.max(1))
         .map_err(|e| NastranError::fatal_2101("EXEC", format!("rayon pool init failed: {e}")))?;
 
     let par = if n_threads <= 1 {
@@ -955,7 +951,7 @@ fn solve_steps5_to_12(
         }
     }
     if !smp.o_in_f.is_empty() && n_modes > 0 {
-        let phi_o = &smp.g_o * &phi_a_norm;
+        let phi_o = mul(smp.g_o.as_ref(), phi_a_norm.as_ref());
         for (o_loc, &f_loc) in smp.o_in_f.iter().enumerate() {
             for m in 0..n_modes {
                 phi_f[(f_loc, m)] = phi_o[(o_loc, m)];
@@ -1281,6 +1277,20 @@ mod tests {
         let ux1 = r3.phi_g_col_major[4 * 12 + 0];
         let ux2 = r3.phi_g_col_major[4 * 12 + 6];
         assert!((ux1 + ux2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn large_dense_solves_do_not_depend_on_the_number_of_threads() {
+        let mut m = make_beam_model(100, 2.0, 1);
+        m.spcs.push((1, vec![1, 2, 3, 4, 5, 6]));
+        m.eigrl = EigrlCard { nd: Some(20), ..Default::default() };
+        let run = |threads: usize| {
+            let config = SolveConfig { dense_threshold: 1000, num_threads: Some(threads), ..Default::default() };
+            run_sol103(&m, &config, &CancellationToken::new()).unwrap()
+        };
+        let (one, four) = (run(1), run(4));
+        assert!(one.eigenvalues == four.eigenvalues);
+        assert!(one.phi_g_col_major == four.phi_g_col_major);
     }
 
     #[test]

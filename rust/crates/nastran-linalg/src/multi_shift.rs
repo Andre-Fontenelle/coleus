@@ -239,10 +239,12 @@ impl<'a> ShiftEngine<'a> {
     }
 
     /// Factor `S (K_aa - sigma M_aa) S` via `IndefiniteFactor`, respecting `max_probes`.
-    /// Returns `Ok(None)` when the probe budget is exhausted.
+    /// Returns `Ok(None)` when the probe budget is exhausted. Without `keep`, only the inertia is
+    /// computed, and the factor cannot solve.
     fn factor_indefinite(
         &mut self,
         sigma: f64,
+        keep: bool,
     ) -> Result<Option<(ShiftFactor, Vec<f64>, Option<Inertia>)>, NastranError> {
         if self.probes_used >= self.max_probes {
             return Ok(None);
@@ -256,12 +258,8 @@ impl<'a> ShiftEngine<'a> {
 
         self.ensure_mf_symbolic(&k_sig_eq)?;
         let mf_sym = self.mf_sym.as_ref().unwrap();
-        let fac = MultifrontalLdlt::factorize(
-            mf_sym,
-            &k_sig_eq,
-            self.par,
-            self.memory_budget_bytes,
-        )?;
+        let factorize = if keep { MultifrontalLdlt::factorize } else { MultifrontalLdlt::inertia_only };
+        let fac = factorize(mf_sym, &k_sig_eq, self.par, self.memory_budget_bytes)?;
         let inrt = fac.inertia();
         Ok(Some((ShiftFactor::Indef { fac }, s_vec, inrt)))
     }
@@ -274,9 +272,23 @@ impl<'a> ShiftEngine<'a> {
         sigma: f64,
         nudge_dir: f64,
     ) -> Result<Option<(f64, usize, ShiftFactor, Vec<f64>)>, NastranError> {
+        self.probe(sigma, nudge_dir, true)
+    }
+
+    /// As [`Self::probe_sturm_count`], without the factor, which needs less memory.
+    fn count_only(&mut self, sigma: f64, nudge_dir: f64) -> Result<Option<(f64, usize)>, NastranError> {
+        Ok(self.probe(sigma, nudge_dir, false)?.map(|(s, nu, _, _)| (s, nu)))
+    }
+
+    fn probe(
+        &mut self,
+        sigma: f64,
+        nudge_dir: f64,
+        keep: bool,
+    ) -> Result<Option<(f64, usize, ShiftFactor, Vec<f64>)>, NastranError> {
         let mut s_try = sigma;
         for attempt in 0..3 {
-            let Some((fac, s_vec, inrt_opt)) = self.factor_indefinite(s_try)? else {
+            let Some((fac, s_vec, inrt_opt)) = self.factor_indefinite(s_try, keep)? else {
                 return Ok(None);
             };
             if let Some(inrt) = inrt_opt {
@@ -1753,18 +1765,17 @@ pub fn sparse_step8_multi_shift_lanczos(
     }
 
     // Probe certified upper Sturm count `nu(sigma_high)` (reusing cached_v2 if identical!)
-    let upper_probe_res: Option<(f64, usize, Option<(ShiftFactor, Vec<f64>)>)> =
+    let upper_probe_res: Option<(f64, usize)> =
         if let Some((s_c, nu_c)) = cached_v2
             && (sigma_high - s_c).abs() <= 1e-12 * s_c.abs().max(1.0)
         {
-            Some((s_c, nu_c, None))
+            Some((s_c, nu_c))
         } else {
-            engine
-                .probe_sturm_count(sigma_high, 1.0)?
-                .map(|(su, nu, f, sv)| (su, nu, Some((f, sv))))
+            // The count is almost always as expected. If not, the bisection factors other shifts.
+            engine.count_only(sigma_high, 1.0)?
         };
 
-    if let Some((s_hi_used, nu_hi, fac_hi_opt)) = upper_probe_res {
+    if let Some((s_hi_used, nu_hi)) = upper_probe_res {
         sigma_high = s_hi_used;
         nu_high_opt = Some(nu_hi);
 
@@ -1775,16 +1786,6 @@ pub fn sparse_step8_multi_shift_lanczos(
             .count();
         let n_expected = nu_hi.saturating_sub(nu_low);
 
-        // Keep `fac_hi` ONLY if we need an immediate restart, otherwise drop immediately!
-        let mut held_upper_fac: Option<(f64, ShiftFactor, Vec<f64>)> = match fac_hi_opt {
-            Some((fac_hi, sv_hi)) if n_found < n_expected => Some((sigma_high, fac_hi, sv_hi)),
-            Some((fac_hi, _)) => {
-                engine.reclaim_spd_sym(fac_hi);
-                None
-            }
-            None => None,
-        };
-
         // Sturm-triggered bisection & interior-shift restart loop (recovers multiplicity > b clusters!)
         let mut suspect_queue: VecDeque<(f64, f64, usize, usize)> = VecDeque::new();
         if n_found < n_expected {
@@ -1793,9 +1794,6 @@ pub fn sparse_step8_multi_shift_lanczos(
 
         while n_found < n_expected && !suspect_queue.is_empty() && engine.probes_used < engine.max_probes {
             if token.is_cancelled() {
-                if let Some((_, f, _)) = held_upper_fac.take() {
-                    engine.reclaim_spd_sym(f);
-                }
                 return Err(NastranError::Cancelled);
             }
             let (mut a, mut b_hi, mut nu_a, mut nu_b) = suspect_queue.pop_front().unwrap();
@@ -1814,9 +1812,6 @@ pub fn sparse_step8_multi_shift_lanczos(
             {
                 // Drop any previously held factor BEFORE factoring midpoint!
                 if let Some((_, f, _)) = restart_fac.take() {
-                    engine.reclaim_spd_sym(f);
-                }
-                if let Some((_, f, _)) = held_upper_fac.take() {
                     engine.reclaim_spd_sym(f);
                 }
 
@@ -1863,10 +1858,8 @@ pub fn sparse_step8_multi_shift_lanczos(
                 continue;
             }
 
-            // Use the already-factored certified midpoint/boundary factor (or factor near bracket)
+            // Use the already-factored certified midpoint factor (or factor near bracket)
             let (s_res, mut fac_res, sv_res) = if let Some(held) = restart_fac.take() {
-                held
-            } else if let Some(held) = held_upper_fac.take() {
                 held
             } else {
                 let s_pick = if (b_hi - a) > 1e-6 {
@@ -1928,10 +1921,6 @@ pub fn sparse_step8_multi_shift_lanczos(
             if still_in_ab < nu_b.saturating_sub(nu_a) && (n_found > found_before || sturm_restarts < 8) {
                 suspect_queue.push_back((a, b_hi, nu_a, nu_b));
             }
-        }
-
-        if let Some((_, f, _)) = held_upper_fac.take() {
-            engine.reclaim_spd_sym(f);
         }
     }
 

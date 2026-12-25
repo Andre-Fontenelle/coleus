@@ -1,0 +1,116 @@
+# Temporary: compares the performance fixes with the code before them on Windows x86-64, with
+# generated models only. Runs only when this file changes on this branch. Removed before merging.
+name: Windows benchmark
+
+on:
+  push:
+    branches: ["perf/adversarial-review"]
+    paths: [".github/workflows/bench-windows.yml"]
+
+permissions:
+  contents: read
+
+env:
+  # Before the fixes, after P2, after P4, after P3, and all fixes.
+  VERSIONS: "base:8d48394 p2:b4f125d p4:a556174 p3:2dd0346 all:0cd03b6"
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Build all versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          # Separate target directories: in a shared one, Cargo takes the next one for up to date.
+          for v in $VERSIONS; do
+            name=${v%%:*}
+            git worktree add "../$name" "${v#*:}"
+            cargo build --release --locked -p phase5-bench --manifest-path "../$name/rust/Cargo.toml" --target-dir "$RUNNER_TEMP/$name"
+            cp "$RUNNER_TEMP/$name/release/phase5-bench.exe" "out/$name.exe"
+          done
+          if [ "$(sha256sum out/*.exe | cut -d' ' -f1 | sort -u | wc -l)" -ne 5 ]; then echo "same binary"; exit 1; fi
+      - uses: actions/upload-artifact@v7
+        with:
+          name: bench-exe
+          path: out/*.exe
+
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked --manifest-path rust/Cargo.toml --workspace --exclude nastran-py --all-features
+
+  bench:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: shell, args: "shell --target-dof 62500 --modes 100", threads: "4 16", versions: "base p2 p4 p3 all", reps: 3 }
+          - { name: shell-coupled, args: "shell --target-dof 62500 --modes 100 --coupmass 1", threads: "4", versions: "base p2 p4 p3 all", reps: 3 }
+          - { name: hexa, args: "solid --kind hexa8 --target-dof 30000 --modes 100", threads: "4 16", versions: "base p2 p4 p3 all", reps: 3 }
+          - { name: hexa-10-modes, args: "solid --kind hexa8 --target-dof 60000 --modes 10", threads: "4 16", versions: "base p2 p4 p3 all", reps: 3 }
+          - { name: tetra, args: "solid --kind tetra10 --target-dof 30000 --modes 100", threads: "4", versions: "base p2 p4 p3 all", reps: 3 }
+          - { name: shell-600-modes, args: "shell --target-dof 20000 --modes 600", threads: "4 16", versions: "base all", reps: 1 }
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: bench-exe
+          path: exe
+      - name: Run
+        shell: python
+        env:
+          PYTHONUNBUFFERED: "1"
+          ARGS: ${{ matrix.args }}
+          THREADS: ${{ matrix.threads }}
+          NAMES: ${{ matrix.versions }}
+          REPS: ${{ matrix.reps }}
+        run: |
+          import os, pathlib, platform, re, subprocess, time
+          LIMIT = 240  # seconds per solve
+          e = os.environ
+          names = e["NAMES"].split()
+          pathlib.Path("logs").mkdir()
+          print("CPU:", platform.processor(), "| logical:", os.cpu_count(), flush=True)
+          exe = {n: str(pathlib.Path("exe", n + ".exe").resolve()) for n in names}
+          for n in names:  # The first start of a new binary is slower.
+              subprocess.run([exe[n], "shell", "--target-dof", "3000", "--modes", "5"], capture_output=True, timeout=60)
+          stopped, failed = set(), False
+          for rep in range(int(e["REPS"])):
+              for threads in e["THREADS"].split():
+                  for n in names[:: 1 if rep % 2 == 0 else -1]:
+                      if (n, threads) in stopped:
+                          continue
+                      log = pathlib.Path("logs", f"{n}_t{threads}_r{rep}.txt")
+                      start = time.time()
+                      with log.open("wb") as f:
+                          try:
+                              code = subprocess.run([exe[n], *e["ARGS"].split(), "--threads", threads],
+                                                    stdout=f, stderr=subprocess.STDOUT, timeout=LIMIT).returncode
+                          except subprocess.TimeoutExpired:
+                              code = "TIMEOUT"
+                              stopped.add((n, threads))
+                      wall = time.time() - start
+                      text = log.read_text(errors="replace")
+                      find = lambda p: (re.search(p, text, re.M) or [0, "-"])[1]
+                      print(f"RESULT {n} threads={threads} rep={rep} exit={code} wall={wall:.2f}",
+                            f"read={find(r'^ +8 +READ +([0-9.]+)')} peak={find(r'peak_mib=([0-9.]+)')}",
+                            f"it={text.count('iteration ')} {find(r'status=(\w+)')}",
+                            f"dig={find(r'eig=(\w+)')}/{find(r'phi_g=(\w+)')}", flush=True)
+                      failed |= code not in (0, "TIMEOUT")
+          raise SystemExit(failed)
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: logs-${{ matrix.name }}
+          path: logs

@@ -12,6 +12,8 @@ use faer::sparse::linalg::cholesky::{SymbolicCholesky, SymbolicCholeskyRaw};
 use faer::{Accum, Mat, MatMut, MatRef, Par};
 use rayon::prelude::*;
 
+use crate::par_mat::tmul_narrow;
+
 /// Branches with less than this fraction of the work are not divided further.
 const MIN_FRACTION: f64 = 1.0 / 128.0;
 /// Work, in multiply-adds per right-hand side, that is not worth a task of its own.
@@ -348,7 +350,7 @@ impl<'a> Solve<'a> {
             let solved = MatRef::from_column_major_slice(solved, rows, k);
             let at = self.plan.position[s.begin] as usize - task.own_start;
             let mut x = own.rb_mut().subrows_mut(at, s.diagonal.ncols());
-            matmul(x.rb_mut(), Accum::Add, s.below.transpose(), solved, -1.0, Par::Seq);
+            tmul_narrow(x.rb_mut(), Accum::Add, s.below, solved, -1.0);
             solve_upper_triangular_in_place(s.diagonal.transpose(), x, Par::Seq);
         }
         drop(buf);

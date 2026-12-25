@@ -14,7 +14,7 @@ use faer::linalg::cholesky::llt::factor as llt;
 use faer::linalg::evd::{ComputeEigenvectors, self_adjoint_evd, self_adjoint_evd_scratch};
 use faer::linalg::matmul::matmul;
 use faer::linalg::svd::{ComputeSvdVectors, svd, svd_scratch};
-use faer::{Accum, Mat, MatRef, Par, Spec};
+use faer::{Accum, Mat, MatMut, MatRef, Par, Spec};
 use rayon::prelude::*;
 
 /// Rows of one task.
@@ -45,12 +45,40 @@ pub fn mul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
     out
 }
 
+/// Writes `A^T B`, or adds a multiple of it, for a `B` with few columns.
+///
+/// The product runs as `(B^T A)^T`. Of the two factors only the left one is copied to a packed
+/// buffer, and that is then the small `B` instead of all of `A`.
+pub(crate) fn tmul_narrow(mut out: MatMut<'_, f64>, accum: Accum, a: MatRef<'_, f64>, b: MatRef<'_, f64>, alpha: f64) {
+    /// Entries of the buffer for `B^T A`, small enough for the stack.
+    const BUFFER: usize = 512;
+    let (p, k) = out.shape();
+    if k > 16 || p < 8 {
+        return matmul(out, accum, a.transpose(), b, alpha, Par::Seq);
+    }
+    let mut t = [0.0f64; BUFFER];
+    let step = BUFFER / k.max(1);
+    for first in (0..p).step_by(step) {
+        let cols = step.min(p - first);
+        let mut t = MatMut::from_column_major_slice_mut(&mut t[..k * cols], k, cols);
+        matmul(t.as_mut(), Accum::Replace, b.transpose(), a.subcols(first, cols), alpha, Par::Seq);
+        for c in 0..k {
+            for i in 0..cols {
+                match accum {
+                    Accum::Replace => out[(first + i, c)] = t[(c, i)],
+                    Accum::Add => out[(first + i, c)] += t[(c, i)],
+                }
+            }
+        }
+    }
+}
+
 /// `A^T B`, for tall `A` and `B`.
 pub fn tmul(a: MatRef<'_, f64>, b: MatRef<'_, f64>) -> Mat<f64> {
     assert_eq!(a.nrows(), b.nrows());
     let part = |a: MatRef<'_, f64>, b: MatRef<'_, f64>| {
         let mut out = Mat::<f64>::zeros(a.ncols(), b.ncols());
-        matmul(out.as_mut(), Accum::Replace, a.transpose(), b, 1.0, Par::Seq);
+        tmul_narrow(out.as_mut(), Accum::Replace, a, b, 1.0);
         out
     };
     if !is_shared(a.nrows(), a.ncols(), b.ncols()) {
@@ -128,7 +156,7 @@ pub(crate) fn rotate_in_place(a: &mut Mat<f64>, u: MatRef<'_, f64>) {
     if a.nrows() == 0 || k == 0 {
         return;
     }
-    let one = |mut a: faer::MatMut<'_, f64>| {
+    let one = |mut a: MatMut<'_, f64>| {
         let mut t = Mat::<f64>::zeros(a.nrows(), k);
         matmul(t.as_mut(), Accum::Replace, a.as_ref().subcols(0, m), u, 1.0, Par::Seq);
         a.as_mut().subcols_mut(0, k).copy_from(&t);
@@ -146,7 +174,7 @@ pub(crate) fn rotate_in_place(a: &mut Mat<f64>, u: MatRef<'_, f64>) {
 /// `A U - B V`, for tall `A` and `B` of the same shape.
 pub(crate) fn mul_sub(a: MatRef<'_, f64>, u: MatRef<'_, f64>, b: MatRef<'_, f64>, v: MatRef<'_, f64>) -> Mat<f64> {
     let mut out = Mat::<f64>::zeros(a.nrows(), u.ncols());
-    let one = |mut o: faer::MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>| {
+    let one = |mut o: MatMut<'_, f64>, a: MatRef<'_, f64>, b: MatRef<'_, f64>| {
         matmul(o.as_mut(), Accum::Replace, a, u, 1.0, Par::Seq);
         matmul(o, Accum::Add, b, v, -1.0, Par::Seq);
     };
@@ -177,7 +205,7 @@ fn project_out_once(v: &mut Mat<f64>, mv: MatRef<'_, f64>, q: &[MatRef<'_, f64>]
             let mut at = 0;
             for q in q {
                 let q = q.subrows(start, rows);
-                matmul(c.as_mut().subrows_mut(at, q.ncols()), Accum::Replace, q.transpose(), mv, 1.0, Par::Seq);
+                tmul_narrow(c.as_mut().subrows_mut(at, q.ncols()), Accum::Replace, q, mv, 1.0);
                 at += q.ncols();
             }
             c
